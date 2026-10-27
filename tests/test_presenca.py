@@ -187,3 +187,78 @@ def test_lancador_preserva_o_diretorio_de_trabalho_do_cliente(repo, tmp_path):
 
     online = asyncio.run(roteiro())
     assert [a["cwd"] for a in online] == [str(trabalho.resolve())]
+
+
+# ── ponte wait: acordar quem espera, sem renovar reserva de ninguém ─────────────────────────
+
+
+def _db_com_review(repo, tmp_path):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    commitar(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", agora=T0)
+    return db, con, r
+
+
+def test_wait_reviews_volta_na_hora_se_ja_ha_review_pendente(repo, tmp_path, capsys):
+    db, con, r = _db_com_review(repo, tmp_path)
+    con.close()
+    base = ["--repo", str(repo), "--db", str(db)]
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "5", "--intervalo", "0.1"]) == 0
+    saida = capsys.readouterr().out
+    assert '"reviews_pendentes"' in saida and f'"review": {r["review"]}' in saida
+
+
+def test_wait_sem_nada_esgota_o_tempo_com_saida_2(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    core.abrir(db).close()
+    base = ["--repo", str(repo), "--db", str(db)]
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "0.3", "--intervalo", "0.1"]) == 2
+    assert "tempo esgotado" in capsys.readouterr().err
+
+
+def test_wait_exige_dizer_o_que_esperar(repo, tmp_path, capsys):
+    assert cli.main(["--repo", str(repo), "--db", str(tmp_path / "s.db"), "wait"]) == 1
+    assert "diga o que esperar" in capsys.readouterr().err
+
+
+def test_wait_acorda_quando_o_review_chega_durante_a_espera(repo, tmp_path, capsys):
+    import threading
+
+    db, con, r = _db_com_review(repo, tmp_path)
+    con.execute("UPDATE reviews SET status='CLAIMED', claimed_by='c1', claim_until=? WHERE id=?",
+                (time.time() + 9999, r["review"]))  # fmt: skip
+    base = ["--repo", str(repo), "--db", str(db)]
+
+    def liberar():
+        time.sleep(0.4)
+        c2 = core.abrir(db)  # o SQLite não aceita a conexão de outra thread
+        c2.execute(
+            "UPDATE reviews SET status='PENDING', claimed_by=NULL WHERE id=?", (r["review"],)
+        )
+        c2.close()
+
+    fio = threading.Thread(target=liberar)
+    fio.start()
+    inicio = time.time()
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "10", "--intervalo", "0.1"]) == 0
+    fio.join()
+    assert 0.3 < time.time() - inicio < 5  # esperou a liberação e acordou logo depois
+    con.close()
+
+
+def test_wait_inbox_espera_veredito_sem_renovar_a_reserva_do_agente(repo, tmp_path, capsys):
+    db, con, r = _db_com_review(repo, tmp_path)
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
+    antes = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
+    con.close()
+    base = ["--repo", str(repo), "--db", str(db)]
+    assert cli.main([*base, "wait", "--inbox", "g1", "--timeout", "5", "--intervalo", "0.1"]) == 0
+    assert '"blocked"' in capsys.readouterr().out
+    con = core.abrir(db)
+    depois = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
+    assert depois == antes  # esperar por fora não mantém viva a fase de outro agente

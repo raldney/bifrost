@@ -701,10 +701,14 @@ def submit_review(  # noqa: PLR0913
     return {"review": review_id, "fase": f["id"], "veredito": verdict}
 
 
-def inbox(con: sqlite3.Connection, agent: str, agora: float | None = None) -> list[dict[str, Any]]:
+def inbox(
+    con: sqlite3.Connection, agent: str, agora: float | None = None, *, renovar: bool = True
+) -> list[dict[str, Any]]:
     """Vereditos ainda não lidos. A leitura não os remove: só o `ack` (a mensagem não some se a
-    sessão cair no meio)."""
-    _renovar(con, agent, _agora(agora))
+    sessão cair no meio). `renovar=False` consulta sem tocar na reserva do agente (quem espera por
+    fora, como o `ponte wait`, não pode manter vivas as fases de outro)."""
+    if renovar:
+        _renovar(con, agent, _agora(agora))
     linhas = con.execute(
         "SELECT * FROM reviews WHERE implemented_by=? AND verdict IS NOT NULL AND acked=0"
         " ORDER BY id",

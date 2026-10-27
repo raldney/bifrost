@@ -85,6 +85,30 @@ def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
         time.sleep(args.intervalo)
 
 
+def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+    """Bloqueia até haver o que o chamador espera e imprime o achado (saída 0), ou até o tempo
+    acabar (saída 2). Pensado para rodar em segundo plano: quando termina, quem o lançou é acordado.
+    Só consulta; nunca renova reserva nem assume nada."""
+    if not args.reviews and not args.inbox:
+        raise core.ErroPonte("diga o que esperar: --reviews e/ou --inbox AGENTE")
+    limite = time.time() + args.timeout if args.timeout else None
+    while True:
+        achado: dict[str, Any] = {}
+        if args.reviews and (pendentes := core.list_pending(con)):
+            achado["reviews_pendentes"] = pendentes
+        if args.inbox and (msgs := core.inbox(con, args.inbox, renovar=False)):
+            achado["inbox"] = {args.inbox: msgs}
+        if achado:
+            return achado
+        if limite is not None and time.time() >= limite:
+            raise _TempoEsgotado
+        time.sleep(args.intervalo)
+
+
+class _TempoEsgotado(Exception):
+    """O `wait` chegou ao fim do tempo sem achar nada (saída 2, não é erro)."""
+
+
 def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     match args.comando:
         case "status":
@@ -116,6 +140,8 @@ def _executar(args: argparse.Namespace) -> Any:
         match args.comando:
             case "status" | "pending" | "agents" | "watch":
                 return _leitura(con, args)
+            case "wait":
+                return _esperar(con, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
                 return core.semear(con, repo, fases, fetch=not args.sem_fetch)
@@ -152,6 +178,14 @@ def montar_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
+    esp = sub.add_parser(
+        "wait",
+        help="espera por review pendente e/ou veredito no inbox; saída 0 achou, 2 tempo esgotado",
+    )
+    esp.add_argument("--reviews", action="store_true", help="espera um review pendente de revisor")
+    esp.add_argument("--inbox", metavar="AGENTE", help="espera um veredito no inbox desse agente")
+    esp.add_argument("--timeout", type=float, default=0, help="segundos (0 = sem limite)")
+    esp.add_argument("--intervalo", type=float, default=2.0, help="segundos entre consultas")
     w = sub.add_parser("watch", help="acompanha eventos (conexões, reviews); Ctrl+C sai")
     w.add_argument("--notify", action="store_true", help="avisa por notify-send")
     w.add_argument("--desde", type=int, help="id do último evento já visto (padrão: só os novos)")
@@ -184,6 +218,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = montar_parser().parse_args(argv)
     try:
         resultado = _executar(args)
+    except _TempoEsgotado:
+        print("ponte: tempo esgotado sem nada novo", file=sys.stderr)  # noqa: T201
+        return 2
     except core.ErroPonte as e:
         print(f"ponte: {e}", file=sys.stderr)  # noqa: T201
         return 1
