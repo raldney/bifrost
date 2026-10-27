@@ -70,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 78 passando = instalação saudável
+uv run pytest -q                # 98 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -120,6 +120,35 @@ Formato de uma fase no JSON (os campos opcionais podem faltar):
 ---
 
 ## 4. Registrar o servidor nos clientes
+
+### 4.0 O jeito curto: `ponte connect`
+
+Ponha o comando `ponte` no PATH uma vez:
+
+```bash
+ln -s ~/Projects/ponte/bin/ponte ~/.local/bin/ponte
+```
+
+Depois, de dentro do repositório alvo:
+
+```bash
+cd ~/Projects/extrator-calculos
+ponte connect --dry-run      # mostra o que faria, sem executar
+ponte connect                # registra em todos os clientes instalados (claude, agy, gemini, codex)
+ponte doctor --sondar        # confere tudo, inclusive subindo o servidor e listando as ferramentas
+```
+
+O `connect` detecta quais clientes existem na máquina, usa o id de agente padrão de cada um (`claude-1`,
+`gemini-1` para `agy` e `gemini`, `codex-1`) e o repositório git do diretório atual. É idempotente: no Claude Code
+e no Codex ele compara com o registro existente e não refaz o que já está igual (use `--force` para refazer). Se um
+cliente falhar, ele diz qual e se o registro antigo foi removido. Opções: `--client claude --client agy`,
+`--agent <id>` (só com um cliente), `--repo <caminho>`. `ponte disconnect` desfaz.
+
+O `doctor` mostra, linha a linha, o que está de pé (lançador, `uv`, repositório com `origin`, banco com fases,
+registro em cada cliente) e, para cada falha, o comando que a conserta. Registro **desativado** (pastas não
+confiáveis no Gemini CLI) também aparece.
+
+Os passos manuais abaixo continuam valendo se você preferir registrar à mão.
 
 Cada agente ganha **o seu** registro, com **um `PONTE_AGENT` diferente**. O id é como o ponte sabe quem reservou
 a fase e quem pode revisar.
@@ -347,6 +376,7 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 ### CLI
 
 `uv run python -m ponte [--repo R] [--db D] <comando>` (ou `PONTE_REPO` / `PONTE_DB`):
+`connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
 `status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out arquivo]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
@@ -429,7 +459,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 78 testes
+uv run pytest -q                                          # 98 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 

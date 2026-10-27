@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# CLI do ponte: `ponte connect`, `ponte status`, `ponte watch`... de qualquer diretório.
+# Para ter o comando no PATH:  ln -s ~/Projects/ponte/bin/ponte ~/.local/bin/ponte
+set -euo pipefail
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec uv run --quiet --project "$DIR" --extra server python -m ponte "$@"

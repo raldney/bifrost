@@ -4,7 +4,7 @@
 # PRESERVA o diretório de trabalho do cliente (`--project`, não `--directory`): o servidor usa esse
 # diretório como padrão do `cwd` de `request_review`.
 set -euo pipefail
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # o projeto não é instalável (package = false): sem o cwd dele, o pacote `ponte` precisa do PYTHONPATH
 export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
 exec uv run --quiet --project "$DIR" --extra server python -m ponte.server

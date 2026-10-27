@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import core
+from ponte import conectar, core
 
 
 def _terminal_interativo() -> bool:
@@ -170,6 +170,64 @@ def _executar(args: argparse.Namespace) -> Any:
         con.close()
 
 
+_MARCA = {"conectado": "ok ", "ja_conectado": "ok ", "simulado": "-> ", "removido": "ok "}
+
+
+def _repo_ou_git(args: argparse.Namespace) -> Path:
+    """Para connect/disconnect/doctor: --repo, PONTE_REPO ou o repositório git do diretório."""
+    if args.repo or os.environ.get("PONTE_REPO"):
+        return _repo(args)
+    raiz = conectar.raiz_do_repo(Path.cwd())
+    if raiz is None:
+        raise core.ErroPonte("não achei o repositório: rode dentro dele ou use --repo")
+    return raiz
+
+
+def _clientes(args: argparse.Namespace) -> list[str]:
+    return args.client or conectar.detectar()
+
+
+def _imprimir_resultados(resultados: list[conectar.Resultado]) -> int:
+    texto = {
+        "conectado": "conectado", "ja_conectado": "já estava conectado", "simulado": "simulado",
+        "removido": "removido", "sem_registro": "não tinha registro", "ausente": "não instalado",
+        "falhou": "FALHOU",
+    }  # fmt: skip
+    for r in resultados:
+        marca = _MARCA.get(r.acao, "-- " if r.acao != "falhou" else "XX ")
+        print(f"{marca}{r.cliente:7} {texto[r.acao]}  {r.detalhe}".rstrip())  # noqa: T201
+        for cmd in r.comandos:
+            print(f"      {cmd}")  # noqa: T201
+    return 1 if any(r.acao == "falhou" for r in resultados) else 0
+
+
+def _gerenciar(args: argparse.Namespace) -> int:
+    """connect, disconnect e doctor: falam com os clientes, não com o banco."""
+    repo = _repo_ou_git(args)
+    if args.comando == "disconnect":
+        return _imprimir_resultados(conectar.desconectar(repo, _clientes(args)))
+    if args.comando == "connect":
+        clientes = _clientes(args)
+        if not clientes:
+            raise core.ErroPonte("nenhum cliente MCP encontrado (claude, agy, gemini, codex)")
+        try:
+            resultados = conectar.conectar(
+                repo, clientes, agente=args.agent, simular=args.dry_run, forcar=args.force
+            )
+        except ValueError as e:
+            raise core.ErroPonte(str(e)) from e
+        return _imprimir_resultados(resultados)
+    banco = Path(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
+    verificacoes = conectar.diagnosticar(repo, caminho_db=banco)
+    if args.sondar:
+        verificacoes.append(conectar.sondar_servidor(repo, banco=banco))
+    for v in verificacoes:
+        print(f"{'ok' if v.ok else 'XX'}  {v.nome:22} {v.detalhe}")  # noqa: T201
+        if not v.ok and v.dica:
+            print(f"      -> {v.dica}")  # noqa: T201
+    return 0 if all(v.ok for v in verificacoes) else 1
+
+
 def montar_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ponte", description=__doc__)
     p.add_argument("--repo", help="repositório alvo (ou PONTE_REPO)")
@@ -178,6 +236,17 @@ def montar_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
+    cx = sub.add_parser("connect", help="registra o ponte nos clientes MCP instalados")
+    cx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repetível")
+    cx.add_argument("--agent", help="id do agente (só com um --client; padrão por cliente)")
+    cx.add_argument("--dry-run", action="store_true", help="mostra os comandos sem executar")
+    cx.add_argument(
+        "--force", action="store_true", help="refaz o registro mesmo se já estiver igual"
+    )
+    dx = sub.add_parser("disconnect", help="remove o registro do ponte nos clientes")
+    dx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repetível")
+    dg = sub.add_parser("doctor", help="diagnostica a instalação e os registros")
+    dg.add_argument("--sondar", action="store_true", help="sobe o servidor e faz o handshake MCP")
     esp = sub.add_parser(
         "wait",
         help="espera por review pendente e/ou veredito no inbox; saída 0 achou, 2 tempo esgotado",
@@ -217,6 +286,8 @@ def montar_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = montar_parser().parse_args(argv)
     try:
+        if args.comando in ("connect", "disconnect", "doctor"):
+            return _gerenciar(args)
         resultado = _executar(args)
     except _TempoEsgotado:
         print("ponte: tempo esgotado sem nada novo", file=sys.stderr)  # noqa: T201
