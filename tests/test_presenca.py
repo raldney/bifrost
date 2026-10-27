@@ -251,7 +251,7 @@ def test_wait_acorda_quando_o_review_chega_durante_a_espera(repo, tmp_path, caps
 
 
 def test_wait_inbox_espera_veredito_sem_renovar_a_reserva_do_agente(repo, tmp_path, capsys):
-    # tempo REAL: com o relógio falso a reserva já nasce vencida e a renovação nunca seria observável
+    # tempo REAL: com o relógio falso a reserva já nasce vencida e não dá para ver a renovação
     ag = time.time() - 120
     db = tmp_path / "s.db"
     con = core.abrir(db)
