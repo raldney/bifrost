@@ -349,6 +349,7 @@ source = { virtual = "." }
 
 [package.optional-dependencies]
 server = [
+    { name = "anyio" },
     { name = "mcp" },
 ]
 
@@ -360,7 +361,10 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mcp", marker = "extra == 'server'", specifier = "==2.3.0" }]
+requires-dist = [
+    { name = "anyio", marker = "extra == 'server'", specifier = ">=4" },
+    { name = "mcp", marker = "extra == 'server'", specifier = "==2.3.0" },
+]
 provides-extras = ["server"]
 
 [package.metadata.requires-dev]

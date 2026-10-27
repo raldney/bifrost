@@ -5,18 +5,25 @@ Configuração pelo ambiente do cliente MCP (cada agente tem o seu):
   PONTE_AGENT  id do agente, por exemplo `gemini-1` ou `claude-1` (obrigatório)
   PONTE_DB     caminho do banco (opcional; padrão `core.caminho_estado(repo)`)
   PONTE_ADMIN  `1` expõe também `upsert_phase` (só para quem cadastra fases)
+  PONTE_CLIENT nome do cliente (opcional, aparece em `agents`), por exemplo `gemini-cli`
+  PONTE_BATIMENTO_S  segundos entre batimentos (padrão 20)
+
+Presença: ao subir, o servidor registra a sessão do agente, bate ponto a cada PONTE_BATIMENTO_S e se
+desregistra ao sair. Se o processo cair sem se despedir, a sessão é dada como perdida (pid morto ou
+90 s sem sinal). `ponte watch` (CLI) acompanha esses eventos.
 
 O `user_ok` do merge de fase crítica NÃO é exposto aqui: um agente não pode se autorizar. Quem dá o
 ok é o usuário, pela CLI (`ponte submit --user-ok`).
 """
 
 import os
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncGenerator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from sqlite3 import Connection
 from typing import Any
 
+import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
@@ -41,6 +48,7 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
             raise core.ErroPonte("defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP")
         caminho = Path(repo).resolve()
         con = core.abrir(os.environ.get("PONTE_DB") or core.caminho_estado(caminho))
+        core.agent_touch(con, agent)  # chamar uma ferramenta também é sinal de vida
         yield con, caminho, agent
     except core.ErroPonte as e:
         raise ToolError(str(e)) from e
@@ -49,8 +57,44 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
             con.close()
 
 
+async def _batimentos(caminho_db: str | Path, sessao: str, intervalo_s: float) -> None:
+    con = core.abrir(caminho_db)
+    try:
+        while True:
+            await anyio.sleep(intervalo_s)
+            core.agent_heartbeat(con, sessao)
+    finally:
+        con.close()
+
+
+@asynccontextmanager
+async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
+    """Presença: registra a sessão ao subir e a encerra ao sair. Sem PONTE_REPO/PONTE_AGENT não
+    registra nada (cada ferramenta já devolve o erro de configuração com o texto claro)."""
+    repo, agent = os.environ.get("PONTE_REPO"), os.environ.get("PONTE_AGENT")
+    if not repo or not agent:
+        yield
+        return
+    caminho_db = os.environ.get("PONTE_DB") or core.caminho_estado(Path(repo).resolve())
+    con = core.abrir(caminho_db)
+    sessao = core.agent_connect(
+        con, agent, pid=os.getpid(), cwd=os.getcwd(), client=os.environ.get("PONTE_CLIENT")
+    )
+    intervalo = float(os.environ.get("PONTE_BATIMENTO_S", "20"))
+    try:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_batimentos, caminho_db, sessao, intervalo)
+            try:
+                yield
+            finally:
+                tg.cancel_scope.cancel()
+    finally:
+        core.agent_disconnect(con, sessao)
+        con.close()
+
+
 def criar_servidor() -> MCPServer:
-    server = MCPServer("ponte", instructions=INSTRUCOES)
+    server = MCPServer("ponte", instructions=INSTRUCOES, lifespan=_ciclo_de_vida)
     _registrar_implementador(server)
     _registrar_revisor(server)
     if os.environ.get("PONTE_ADMIN") == "1":
@@ -98,6 +142,13 @@ def _registrar_implementador(server: MCPServer) -> None:
         """Visão geral: fases, status derivado, raias e agentes."""
         with _estado() as (con, _repo, _agent):
             return core.status(con)
+
+    @server.tool()
+    def agents() -> dict[str, Any]:
+        """Agentes conectados agora (id, cliente, há quanto tempo, último sinal). Útil para saber se
+        o revisor ou o implementador está de pé antes de pedir algo a ele."""
+        with _estado() as (con, _repo, _agent):
+            return {"online": core.agents_online(con)}
 
 
 def _registrar_revisor(server: MCPServer) -> None:

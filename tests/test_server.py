@@ -47,7 +47,7 @@ def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_p
     tools = {t.name: t for t in conversar(repo, tmp_path / "s.db", "g1", roteiro)}
     assert set(tools) == {
         "ready_work", "start_phase", "request_review", "list_pending", "claim_review",
-        "submit_review", "inbox", "ack", "status",
+        "submit_review", "inbox", "ack", "status", "agents",
     }  # fmt: skip
     assert "user_ok" not in tools["submit_review"].input_schema["properties"]
     assert "upsert_phase" not in tools  # administrativo: só com PONTE_ADMIN=1

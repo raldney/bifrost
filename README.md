@@ -17,7 +17,7 @@ compilador PJC (branch de integração, raias, escopo por fase, limite de agente
 4. [Registrar o servidor nos clientes](#4-registrar-o-servidor-nos-clientes)
 5. [Teste de fumaça](#5-teste-de-fumaça)
 6. [Passo a passo de uma fase, de ponta a ponta](#6-passo-a-passo-de-uma-fase-de-ponta-a-ponta)
-7. [Operação do dia a dia](#7-operação-do-dia-a-dia)
+7. [Operação do dia a dia](#7-operação-do-dia-a-dia) (inclui presença e avisos)
 8. [Referência](#8-referência)
 9. [Solução de problemas](#9-solução-de-problemas)
 10. [Limitações conhecidas](#10-limitações-conhecidas)
@@ -70,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 61 passando = instalação saudável
+uv run pytest -q                # 73 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -168,6 +168,8 @@ com as variáveis `PONTE_REPO` e `PONTE_AGENT` no ambiente (e `PONTE_AGENT` pró
 | `PONTE_AGENT` | id do agente (`gemini-1`, `claude-1`…). **Obrigatória.** |
 | `PONTE_DB` | caminho do banco. Padrão `~/.local/state/ponte/<repo>/state.db`. |
 | `PONTE_ADMIN` | `1` expõe também `upsert_phase`, só para quem cadastra fases. Não ligue para o Gemini. |
+| `PONTE_CLIENT` | Nome do cliente (opcional), mostrado em `agents`: `gemini-cli`, `claude-code`. |
+| `PONTE_BATIMENTO_S` | Segundos entre batimentos de presença (padrão 20). |
 
 ---
 
@@ -275,6 +277,26 @@ uv run python -m ponte --repo $R pending         # reviews esperando revisor
 uv run python -m ponte --repo $R export --out grafo.jsonl                       # leitura humana (nunca é relido)
 ```
 
+### Presença e avisos
+
+Cada servidor MCP registra uma **sessão** do agente ao subir, bate ponto a cada 20 s (e toda chamada de ferramenta
+também conta como sinal de vida) e se desregistra ao sair. Se o processo cair sem se despedir, a sessão é dada
+como **perdida**: o pid morreu ou passaram 90 s sem sinal.
+
+```bash
+uv run python -m ponte --repo $R agents                  # quem está conectado agora
+uv run python -m ponte --repo $R watch                   # acompanha eventos em tempo real (Ctrl+C sai)
+uv run python -m ponte --repo $R watch --notify          # idem, com notificação de desktop (notify-send)
+```
+
+O `watch` mostra conexões, desconexões, sessões perdidas, fase iniciada, review pedido, assumido e decidido, uma
+linha por evento. Sem `--desde`, só o que acontecer a partir de agora. Deixe-o rodando num terminal à parte (ou
+inicie-o na sessão do seu ambiente gráfico) para ser avisado quando o Gemini conectar, entregar ou decidir.
+
+No MCP, a ferramenta **`agents`** devolve a mesma lista (útil para o Claude saber se o Gemini está de pé antes de
+esperar uma entrega). Importante: o MCP **não consegue empurrar um aviso para dentro** do Claude Code ou do
+Gemini de forma confiável; o aviso ativo é o do `watch`, no seu terminal e no seu desktop.
+
 **Adicionar ou alterar fases:** edite o JSON e rode o `seed` de novo (idempotente; não mexe no estado). Ou, com
 `PONTE_ADMIN=1`, use a ferramenta `upsert_phase`.
 
@@ -300,6 +322,7 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 | `request_review(summary, tests, cwd?)` | implementador | Abre ou substitui o review da fase do branch do `cwd` |
 | `inbox` / `ack(review_id)` | implementador | Vereditos ainda não confirmados / confirma a leitura |
 | `list_pending` | revisor | Reviews esperando revisor |
+| `agents` | todos | Agentes conectados agora, com cliente, tempo de conexão e último sinal |
 | `claim_review(review_id)` | revisor | Assume, de forma atômica (nunca o autor; a reserva do revisor vale 2 h) |
 | `submit_review(review_id, verdict, notes?, findings?)` | revisor | `merged` \| `changes_requested` \| `blocked` |
 | `status` | todos | Fases, status e agentes |
@@ -308,7 +331,7 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 ### CLI
 
 `uv run python -m ponte [--repo R] [--db D] <comando>` (ou `PONTE_REPO` / `PONTE_DB`):
-`status`, `pending`, `seed <json> [--sem-fetch]`, `export [--out arquivo]`, `claim <review> --agent A`,
+`status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `seed <json> [--sem-fetch]`, `export [--out arquivo]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
 ### Travas
@@ -344,6 +367,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 | Sintoma | Causa e solução |
 |---|---|
 | `defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP` | O registro do cliente não passou as variáveis. Refaça o `mcp add` com os dois `-e`. |
+| `request_review` diz que o branch não é de nenhuma fase | Sem o `cwd` da fase, ele usa o diretório do servidor (onde o cliente foi aberto). Passe `cwd=<worktree da fase>`. |
 | O cliente mostra só *"Error executing tool …"*, sem a mensagem | Não deveria ocorrer: o servidor converte as recusas em `ToolError`. Se ocorrer, é bug; rode a CLI equivalente para ver o erro real. |
 | `ModuleNotFoundError: mcp` | O servidor foi iniciado sem o extra. Use `bin/ponte-server` (ele já usa `--extra server`) ou `uv sync --extra server`. |
 | Cliente não conecta / timeout na primeira chamada | O `uv` pode estar sincronizando dependências. Rode `uv sync --extra server` uma vez antes; no Gemini, `--timeout 30000`. |
@@ -389,7 +413,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 61 testes
+uv run pytest -q                                          # 73 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 

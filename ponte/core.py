@@ -10,9 +10,11 @@ respondem "o que está destravado agora" (`ready_work`).
 
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import time
+import uuid
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from fnmatch import fnmatch
@@ -26,6 +28,7 @@ BRANCHES_PROTEGIDAS = frozenset({"main", "master", "staging"})
 CAMINHOS_CRITICOS = ("backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py")
 VEREDITOS = frozenset({"merged", "changes_requested", "blocked"})
 STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED"})
+SESSAO_VENCIDA_S = 90  # sem batimento por tanto tempo, a sessão do agente é dada como perdida
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS phases (
@@ -69,6 +72,21 @@ CREATE INDEX IF NOT EXISTS idx_reviews_fase ON reviews(phase_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
     WHERE verdict IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_edges_destino ON edges(to_id);
+CREATE TABLE IF NOT EXISTS agents (
+    session TEXT PRIMARY KEY,
+    agent TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    cwd TEXT, client TEXT,
+    started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_agents_abertas ON agents(agent) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    agent TEXT, ref TEXT,
+    data TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 
@@ -416,6 +434,7 @@ def start_phase(  # noqa: PLR0913
         )
         raise
     con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destino), fase_id))
+    _evento(con, "phase_started", agent, fase_id, agora, branch=f["branch"])
     saida: dict[str, Any] = {
         "fase": fase_id,
         "branch": f["branch"],
@@ -533,6 +552,7 @@ def request_review(  # noqa: PLR0913
                 (f["id"], agent, *dados, agora),
             ).lastrowid
         _renovar(con, agent, agora)
+        _evento(con, "review_requested", agent, f["id"], agora, review=review_id, commits=commits)
     return {"review": review_id, "fase": f["id"], "head_sha": head, "commits": commits,
             "arquivos": arquivos, "criticidade": dados[-1]}  # fmt: skip
 
@@ -577,6 +597,7 @@ def claim_review(
             "UPDATE reviews SET status='CLAIMED', claimed_by=?, claim_until=? WHERE id=?",
             (agent, agora + CLAIM_REVIEW_S, review_id),
         )
+        _evento(con, "review_claimed", agent, r["phase_id"], agora, review=review_id)
 
 
 def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
@@ -676,6 +697,7 @@ def submit_review(  # noqa: PLR0913
             )
         if verdict == "merged":
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
+        _evento(con, "review_decided", agent, f["id"], agora, review=review_id, verdict=verdict)
     return {"review": review_id, "fase": f["id"], "veredito": verdict}
 
 
@@ -799,3 +821,123 @@ def semear(
             mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch)
             marcadas.append(f["id"])
     return {"fases": len(fases), "mescladas_verificadas": marcadas}
+
+
+# ── presença e eventos ───────────────────────────────────────────────────────────────────────
+
+
+def _evento(
+    con: sqlite3.Connection,
+    kind: str,
+    agent: str | None = None,
+    ref: str | None = None,
+    agora: float | None = None,
+    **dados: Any,
+) -> None:
+    """Registra um fato para `ponte watch` e para auditoria. Nunca é lido de volta pelas regras."""
+    con.execute(
+        "INSERT INTO events (ts, kind, agent, ref, data) VALUES (?,?,?,?,?)",
+        (_agora(agora), kind, agent, ref, json.dumps(dados, ensure_ascii=False)),
+    )
+
+
+def eventos_desde(
+    con: sqlite3.Connection, depois_de: int = 0, limite: int = 100
+) -> list[dict[str, Any]]:
+    linhas = con.execute(
+        "SELECT * FROM events WHERE id>? ORDER BY id LIMIT ?", (depois_de, limite)
+    ).fetchall()
+    return [
+        {"id": r["id"], "ts": r["ts"], "kind": r["kind"], "agent": r["agent"], "ref": r["ref"],
+         "data": json.loads(r["data"])}
+        for r in linhas
+    ]  # fmt: skip
+
+
+def agent_connect(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    agent: str,
+    *,
+    pid: int,
+    cwd: str | None = None,
+    client: str | None = None,
+    agora: float | None = None,
+) -> str:
+    """Abre uma sessão do agente (o servidor MCP chama ao subir) e devolve o id dela."""
+    agora = _agora(agora)
+    sessao = uuid.uuid4().hex[:12]
+    with _tx(con):
+        con.execute(
+            "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (sessao, agent, pid, cwd, client, agora, agora),
+        )
+        _evento(con, "agent_connected", agent, sessao, agora, pid=pid, client=client)
+    return sessao
+
+
+def agent_heartbeat(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
+    con.execute(
+        "UPDATE agents SET last_seen=? WHERE session=? AND ended_at IS NULL",
+        (_agora(agora), sessao),
+    )
+
+
+def agent_touch(con: sqlite3.Connection, agent: str, agora: float | None = None) -> None:
+    """Toda chamada de ferramenta também conta como sinal de vida do agente."""
+    con.execute(
+        "UPDATE agents SET last_seen=? WHERE agent=? AND ended_at IS NULL", (_agora(agora), agent)
+    )
+
+
+def agent_disconnect(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
+    agora = _agora(agora)
+    with _tx(con):
+        r = con.execute(
+            "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (sessao,)
+        ).fetchone()
+        if r is None:
+            return
+        con.execute("UPDATE agents SET ended_at=? WHERE session=?", (agora, sessao))
+        _evento(con, "agent_disconnected", r["agent"], sessao, agora)
+
+
+def _pid_vivo(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def agents_online(
+    con: sqlite3.Connection,
+    agora: float | None = None,
+    vencida_s: float = SESSAO_VENCIDA_S,
+    verificar_pid: bool = True,
+) -> list[dict[str, Any]]:
+    """Agentes conectados agora. Sessão sem batimento por `vencida_s`, ou cujo processo morreu, é
+    encerrada aqui mesmo e vira o evento `agent_lost` (o servidor caiu sem se despedir)."""
+    agora = _agora(agora)
+    online: list[dict[str, Any]] = []
+    abertas = con.execute(
+        "SELECT * FROM agents WHERE ended_at IS NULL ORDER BY started_at"
+    ).fetchall()
+    for r in abertas:
+        perdida = r["last_seen"] < agora - vencida_s or (verificar_pid and not _pid_vivo(r["pid"]))
+        if perdida:
+            with _tx(con):
+                con.execute(
+                    "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
+                    (r["last_seen"], r["session"]),
+                )
+                _evento(con, "agent_lost", r["agent"], r["session"], agora, pid=r["pid"])
+            continue
+        online.append(
+            {"agent": r["agent"], "session": r["session"], "pid": r["pid"], "cwd": r["cwd"],
+             "client": r["client"], "conectado_ha_s": int(agora - r["started_at"]),
+             "ultimo_sinal_ha_s": int(agora - r["last_seen"])}
+        )  # fmt: skip
+    return online

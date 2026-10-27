@@ -3,8 +3,11 @@
 import argparse
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -34,6 +37,67 @@ def _confirmar_ok_humano(con: sqlite3.Connection, review_id: int) -> None:
         raise core.ErroPonte("a confirmação não confere com a fase; nada foi gravado")
 
 
+_AVISAR = {
+    "agent_connected",
+    "agent_disconnected",
+    "agent_lost",
+    "review_requested",
+    "review_decided",
+}
+
+
+def _frase(e: dict[str, Any]) -> str:
+    """Uma linha legível para um evento, usada no terminal e na notificação."""
+    d, quem, ref = e["data"], e["agent"], e["ref"]
+    textos = {
+        "agent_connected": f"{quem} conectou",
+        "agent_disconnected": f"{quem} desconectou",
+        "agent_lost": f"{quem} sumiu (sessão perdida)",
+        "phase_started": f"{quem} iniciou {ref}",
+        "review_requested": f"{quem} pediu review de {ref}",
+        "review_claimed": f"{quem} assumiu o review de {ref}",
+        "review_decided": f"{quem} decidiu {ref}: {d.get('verdict')}",
+    }
+    return textos.get(e["kind"], f"{e['kind']} {quem or ''} {ref or ''}".strip())
+
+
+def _notificar(titulo: str, texto: str) -> None:
+    """Notificação de desktop (notify-send); sem ele, não faz nada."""
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "ponte", titulo, texto], check=False)
+
+
+def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
+    ultimo = args.desde
+    if ultimo is None:  # padrão: só o que acontecer daqui para a frente
+        linhas = core.eventos_desde(con, 0, 1_000_000)
+        ultimo = linhas[-1]["id"] if linhas else 0
+    while True:
+        for e in core.eventos_desde(con, ultimo):
+            ultimo = e["id"]
+            hora = time.strftime("%H:%M:%S", time.localtime(e["ts"]))
+            print(f"{hora}  {_frase(e)}", flush=True)  # noqa: T201
+            if args.notify and e["kind"] in _AVISAR:
+                _notificar("ponte", _frase(e))
+        if args.uma_vez:
+            return
+        core.agents_online(con)  # varre sessões perdidas: gera `agent_lost` sem depender de alguém
+        time.sleep(args.intervalo)
+
+
+def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+    match args.comando:
+        case "status":
+            return core.status(con)
+        case "pending":
+            return core.list_pending(con)
+        case "agents":
+            return core.agents_online(con)
+        case _:
+            _acompanhar(con, args)
+            return None
+
+
 def _repo(args: argparse.Namespace) -> Path:
     repo = args.repo or os.environ.get("PONTE_REPO")
     if not repo:
@@ -50,10 +114,8 @@ def _executar(args: argparse.Namespace) -> Any:
     con = core.abrir(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
     try:
         match args.comando:
-            case "status":
-                return core.status(con)
-            case "pending":
-                return core.list_pending(con)
+            case "status" | "pending" | "agents" | "watch":
+                return _leitura(con, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
                 return core.semear(con, repo, fases, fetch=not args.sem_fetch)
@@ -89,6 +151,12 @@ def montar_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="comando", required=True)
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
+    sub.add_parser("agents", help="agentes conectados agora")
+    w = sub.add_parser("watch", help="acompanha eventos (conexões, reviews); Ctrl+C sai")
+    w.add_argument("--notify", action="store_true", help="avisa por notify-send")
+    w.add_argument("--desde", type=int, help="id do último evento já visto (padrão: só os novos)")
+    w.add_argument("--intervalo", type=float, default=2.0, help="segundos entre consultas")
+    w.add_argument("--uma-vez", action="store_true", help="imprime o que há e sai (para testes)")
     s = sub.add_parser("seed", help="cadastra as fases de um JSON e verifica as já mescladas")
     s.add_argument("arquivo")
     s.add_argument("--sem-fetch", action="store_true", help="não buscar origin antes de verificar")
