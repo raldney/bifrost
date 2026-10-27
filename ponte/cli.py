@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core
+from ponte import conectar, core, plano
 
 
 def _terminal_interativo() -> bool:
@@ -109,6 +109,22 @@ class _TempoEsgotado(Exception):
     """O `wait` chegou ao fim do tempo sem achar nada (saída 2, não é erro)."""
 
 
+def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`plan sync`: as fichas do plano viram a fila e o estado volta para a tabela do plano."""
+    fichas = plano.ler_fichas(Path(args.dir))
+    if args.acao == "sync":
+        ref = str(Path(args.plan)) if args.plan else "plano"
+        resumo = plano.sincronizar(con, repo, fichas, base_branch=args.base_branch, plano=ref)
+        if args.plan:
+            resumo["plano_atualizado"] = plano.gravar_tabela(
+                Path(args.plan), plano.tabela(con, fichas)
+            )
+        return resumo
+    texto: str = plano.tabela(con, fichas)
+    print(texto)  # noqa: T201
+    return None
+
+
 def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     match args.comando:
         case "status":
@@ -148,6 +164,8 @@ def _executar(args: argparse.Namespace) -> Any:
                 return _leitura(con, args)
             case "wait":
                 return _esperar(con, args)
+            case "plan":
+                return _plano(con, repo, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
                 return core.semear(con, repo, fases, fetch=not args.sem_fetch)
@@ -236,6 +254,11 @@ def montar_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
+    pl = sub.add_parser("plan", help="o plano como fonte da fila (fichas ut-*.md com front matter)")
+    pl.add_argument("acao", choices=("sync", "show"), help="sync: fichas -> fila e estado -> plano")
+    pl.add_argument("dir", help="diretório das fichas (ut-*.md)")
+    pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
+    pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
     cx = sub.add_parser("connect", help="registra o ponte nos clientes MCP instalados")
     cx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repetível")
     cx.add_argument("--agent", help="id do agente (só com um --client; padrão por cliente)")

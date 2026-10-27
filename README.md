@@ -70,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 98 passando = instalação saudável
+uv run pytest -q                # 115 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -82,7 +82,45 @@ ls -l ~/Projects/ponte/bin/ponte-server    # deve ter o x
 
 ---
 
-## 3. Cadastrar as fases (seed)
+## 3. Cadastrar as fases
+
+### 3.0 O jeito certo: o plano é a fonte (`ponte plan sync`)
+
+Cada unidade do plano é uma **ficha** `ut-*.md` com os metadados em front matter TOML. Não existe seed separado
+nem "prompt": a ficha É a unidade (o que fazer, o escopo, o que provar) e o `ponte` a transforma na fila.
+
+```markdown
++++
+id = "pjc-1.4"
+titulo = "Pontos facultativos do template"
+raia = "C"
+prioridade = 1
+depende_de = ["pjc-0.6"]
+toca = ["backend/calculation/infrastructure/pjc/builder/build_geral.py"]
++++
+
+# Ficha da UT 1.4
+... o texto da unidade ...
+```
+
+O plano tem uma seção com os marcadores `<!-- ponte:fila:inicio -->` e `<!-- ponte:fila:fim -->`. Um comando faz
+os dois sentidos:
+
+```bash
+ponte plan sync docs/plans/unidades --plan docs/plans/meu-plano.md --base-branch refactor/minha-integracao
+ponte plan show docs/plans/unidades        # só imprime a tabela de estado
+```
+
+- **ficha -> fila:** cada ficha vira (ou atualiza) uma fase com dependências, escopo e a instrução "execute a
+  ficha X". Editar a ficha e rodar o `sync` muda a fila; o estado das fases nunca é tocado.
+- **estado -> plano:** a tabela entre os marcadores mostra cada unidade como ✅ mesclada, 🔄 em andamento, 👀 em
+  review, 🔁 em correção, ⏳ na fila ou 🔒 aguarda <dependências>. Unidade pendente com as dependências prontas já
+  está na fila do agente.
+
+Campos do front matter: `id` e `titulo` (obrigatórios), `raia`, `prioridade` (1 primeiro), `depende_de`, `toca`
+(padrões de arquivo que a fase pode alterar), `branch`, `critica`, `plano`.
+
+### 3.1 Alternativa antiga: seed em JSON
 
 As fases vêm de um JSON. O do refactor PJC está em `seeds/pjc-refactor.json` (22 fases).
 
@@ -459,7 +497,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 98 testes
+uv run pytest -q                                          # 115 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 

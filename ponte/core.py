@@ -285,6 +285,11 @@ def _bloqueadores_pendentes(con: sqlite3.Connection, fase_id: str, agora: float)
     return [i for i in ids if status_da_fase(con, i, agora) != "MERGED"]
 
 
+def bloqueios(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> list[str]:
+    """Ids das dependências da fase que ainda não estão mescladas."""
+    return _bloqueadores_pendentes(con, fase_id, _agora(agora))
+
+
 def _conflito(con: sqlite3.Connection, fase: sqlite3.Row, agora: float) -> str | None:
     """Raia ou arquivos já em uso por uma fase ativa (as UT da mesma raia não rodam juntas)."""
     meus = json.loads(fase["touches"])

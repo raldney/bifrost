@@ -1,0 +1,186 @@
+"""O plano é a fonte da fila: cada unidade é uma ficha `ut-*.md` com metadados em front matter TOML.
+
+`sincronizar` lê as fichas e cadastra/atualiza as fases no banco (a fila); `tabela` devolve o estado
+de cada unidade para voltar a uma seção do plano, entre marcadores. Não há seed separado:
+editar a ficha é editar a fila.
+
+Formato do front matter (TOML entre linhas `+++`):
+
+    +++
+    id = "pjc-1.4"
+    titulo = "Pontos facultativos do template"
+    raia = "C"
+    prioridade = 1
+    depende_de = ["pjc-0.6"]
+    toca = ["backend/calculation/infrastructure/pjc/builder/build_geral.py"]
+    +++
+"""
+
+import sqlite3
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ponte import core
+
+MARCA_INICIO = "<!-- ponte:fila:inicio -->"
+MARCA_FIM = "<!-- ponte:fila:fim -->"
+_CAMPOS = {"id", "titulo", "raia", "prioridade", "depende_de", "toca", "branch", "critica", "plano"}
+_OBRIGATORIOS = {"id", "titulo"}
+
+_SELO = {
+    "MERGED": "✅ mesclada",
+    "IN_PROGRESS": "🔄 em andamento",
+    "IN_REVIEW": "👀 em review",
+    "CHANGES_REQUESTED": "🔁 em correção",
+    "BLOCKED": "⛔ bloqueada",
+    "ABANDONED": "♻️ abandonada",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Ficha:
+    arquivo: Path
+    id: str
+    titulo: str
+    raia: str | None
+    prioridade: int
+    depende_de: tuple[str, ...]
+    toca: tuple[str, ...]
+    branch: str | None
+    critica: bool
+    plano: str | None
+
+    @property
+    def fase(self) -> str:
+        return (
+            self.id.removeprefix("pjc-")
+            if self.id.startswith("pjc-")
+            else self.id.split("-", 1)[-1]
+        )
+
+
+def ler_ficha(arquivo: Path) -> Ficha | None:
+    """A ficha de um arquivo, ou None se ele não tem front matter (não é uma unidade do plano)."""
+    texto = arquivo.read_text(encoding="utf-8")
+    if not texto.startswith("+++\n"):
+        return None
+    fim = texto.find("\n+++\n", 4)
+    if fim < 0:
+        raise core.ErroPonte(f"{arquivo.name}: front matter sem a linha de fechamento '+++'")
+    try:
+        meta: dict[str, Any] = tomllib.loads(texto[4:fim])
+    except tomllib.TOMLDecodeError as e:
+        raise core.ErroPonte(f"{arquivo.name}: front matter inválido ({e})") from e
+    desconhecidos = set(meta) - _CAMPOS
+    if desconhecidos:
+        raise core.ErroPonte(
+            f"{arquivo.name}: campo desconhecido: {', '.join(sorted(desconhecidos))}"
+        )
+    faltam = _OBRIGATORIOS - set(meta)
+    if faltam:
+        raise core.ErroPonte(f"{arquivo.name}: falta {', '.join(sorted(faltam))}")
+    return Ficha(
+        arquivo=arquivo, id=str(meta["id"]), titulo=str(meta["titulo"]), raia=meta.get("raia"),
+        prioridade=int(meta.get("prioridade", 2)), depende_de=tuple(meta.get("depende_de", ())),
+        toca=tuple(meta.get("toca", ())), branch=meta.get("branch"),
+        critica=bool(meta.get("critica", False)), plano=meta.get("plano"),
+    )  # fmt: skip
+
+
+def ler_fichas(diretorio: Path) -> list[Ficha]:
+    """Todas as fichas `ut-*.md` do diretório, ordenadas pelo id; id repetido é erro."""
+    fichas = [f for a in sorted(diretorio.glob("ut-*.md")) if (f := ler_ficha(a)) is not None]
+    vistos: dict[str, Path] = {}
+    for f in fichas:
+        if f.id in vistos:
+            raise core.ErroPonte(f"id repetido: {f.id} em {vistos[f.id].name} e {f.arquivo.name}")
+        vistos[f.id] = f.arquivo
+    return fichas
+
+
+def _instrucao(ficha: Ficha, comum: Path) -> str:
+    return (
+        f"Execute a unidade descrita na ficha {ficha.arquivo}. Antes, leia as regras de "
+        f"execução em {comum}. A ficha e as regras são parte do plano e ficam no worktree "
+        "fixo da branch de integração: leia-as por esse caminho absoluto, mesmo que o seu "
+        "worktree seja mais antigo e não as tenha."
+    )
+
+
+def sincronizar(
+    con: sqlite3.Connection,
+    repo: Path,
+    fichas: list[Ficha],
+    *,
+    base_branch: str,
+    plano: str,
+) -> dict[str, Any]:
+    """Cadastra/atualiza no banco as fases das fichas (a fila). Estado de fase não é tocado."""
+    if not fichas:
+        raise core.ErroPonte("nenhuma ficha ut-*.md com front matter no diretório")
+    comum = fichas[0].arquivo.parent / "_comum.md"
+    dados: list[dict[str, Any]] = []
+    for f in fichas:
+        prefixo, _, fase = f.id.partition("-")
+        dados.append(
+            {"id": f.id, "plan": prefixo, "phase": fase or f.id, "slug": f.arquivo.stem,
+             "title": f.titulo, "instructions": _instrucao(f, comum), "base_branch": base_branch,
+             "plan_path": f.plano or plano, "priority": f.prioridade, "critical": f.critica,
+             "lane": f.raia, "touches": list(f.toca), "blocked_by": list(f.depende_de),
+             **({"branch": f.branch} if f.branch else {})}
+        )  # fmt: skip
+    resumo = core.semear(con, repo, dados, fetch=False)
+    return {"fases": resumo["fases"]}
+
+
+def _relativo(arquivo: Path) -> Path:
+    """O caminho a partir de `docs/`, para a tabela não carregar o caminho da máquina."""
+    partes = arquivo.parts
+    return Path(*partes[partes.index("docs") :]) if "docs" in partes else Path(arquivo.name)
+
+
+def _estado(con: sqlite3.Connection, ficha: Ficha, agora: float) -> str:
+    existe = con.execute("SELECT 1 FROM phases WHERE id=?", (ficha.id,)).fetchone()
+    if existe is None:
+        return "? não sincronizada"
+    st = core.status_da_fase(con, ficha.id, agora)
+    if st != "OPEN":
+        return _SELO[st]
+    pendentes = core.bloqueios(con, ficha.id, agora)
+    if pendentes:
+        return "🔒 aguarda " + ", ".join(p.removeprefix("pjc-") for p in pendentes)
+    return "⏳ na fila"
+
+
+def tabela(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = None) -> str:
+    """A tabela de estado, para ficar entre os marcadores do plano."""
+    t = time.time() if agora is None else agora
+    linhas = ["| Estado | UT | Título | Raia | Depende de | Ficha |", "|---|---|---|---|---|---|"]
+    for f in fichas:
+        deps = ", ".join(d.removeprefix("pjc-") for d in f.depende_de) or "-"
+        rel = _relativo(f.arquivo)
+        linhas.append(
+            f"| {_estado(con, f, t)} | {f.fase} | {f.titulo} | {f.raia or '-'} | {deps} | `{rel}` |"
+        )
+    mescladas = sum(1 for f in fichas if _estado(con, f, t) == _SELO["MERGED"])
+    linhas.append("")
+    linhas.append(f"_{mescladas} de {len(fichas)} unidades mescladas._")
+    return "\n".join(linhas)
+
+
+def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
+    """Troca o que está entre os marcadores do plano. Devolve True se o arquivo mudou."""
+    texto = plano_md.read_text(encoding="utf-8")
+    i, j = texto.find(MARCA_INICIO), texto.find(MARCA_FIM)
+    if i < 0 or j < 0 or j < i:
+        raise core.ErroPonte(
+            f"{plano_md.name}: faltam os marcadores {MARCA_INICIO} e {MARCA_FIM} da fila"
+        )
+    novo = texto[: i + len(MARCA_INICIO)] + "\n" + conteudo + "\n" + texto[j:]
+    if novo == texto:
+        return False
+    plano_md.write_text(novo, encoding="utf-8")
+    return True

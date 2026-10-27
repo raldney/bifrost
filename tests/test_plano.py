@@ -1,0 +1,175 @@
+"""O plano como fonte da fila: fichas com front matter -> fases; estado -> tabela do plano."""
+
+from pathlib import Path
+
+import pytest
+
+from ponte import cli, core, plano
+from ponte.core import ErroPonte
+
+
+def ficha(dir_: Path, nome: str, **meta) -> Path:
+    corpo = "\n".join(f"{k} = {v}" for k, v in meta.items())
+    arq = dir_ / f"ut-{nome}.md"
+    arq.write_text(f"+++\n{corpo}\n+++\n\n# Ficha da UT {nome}\n\nTexto da ficha.\n")
+    return arq
+
+
+@pytest.fixture
+def docs(tmp_path: Path) -> Path:
+    d = tmp_path / "docs" / "plans" / "unidades"
+    d.mkdir(parents=True)
+    (d / "_comum.md").write_text("# Regras de execução\n")
+    ficha(d, "0-1", id='"pjc-0.1"', titulo='"Base"', raia='"A"', prioridade=1)
+    ficha(d, "1-4", id='"pjc-1.4"', titulo='"Pontos"', raia='"C"', depende_de='["pjc-0.1"]',
+          toca='["backend/x.py", "backend/y/**"]')  # fmt: skip
+    ficha(d, "9", id='"pjc-9"', titulo='"Depois"', depende_de='["pjc-1.4"]', prioridade=3)
+    return d
+
+
+def test_le_a_ficha_com_todos_os_campos(docs):
+    f = plano.ler_ficha(docs / "ut-1-4.md")
+    assert f is not None
+    assert (f.id, f.titulo, f.raia, f.depende_de, f.toca, f.fase) == (
+        "pjc-1.4", "Pontos", "C", ("pjc-0.1",), ("backend/x.py", "backend/y/**"), "1.4",
+    )  # fmt: skip
+    assert f.prioridade == 2 and f.critica is False
+
+
+def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
+    arq = tmp_path / "ut-x.md"
+    arq.write_text("# só um texto\n")
+    assert plano.ler_ficha(arq) is None
+
+
+@pytest.mark.parametrize(
+    ("conteudo", "msg"),
+    [
+        ('+++\nid = "a"\ntitulo = "b"\n', "sem a linha de fechamento"),
+        ('+++\nid = "a\n+++\n', "front matter inválido"),
+        ('+++\nid = "a"\ntitulo = "b"\nfoo = 1\n+++\n', "campo desconhecido: foo"),
+        ('+++\nid = "a"\n+++\n', "falta titulo"),
+    ],
+)
+def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, conteudo, msg):
+    arq = tmp_path / "ut-z.md"
+    arq.write_text(conteudo)
+    with pytest.raises(ErroPonte, match=msg):
+        plano.ler_ficha(arq)
+
+
+def test_id_repetido_e_recusado(docs):
+    ficha(docs, "dup", id='"pjc-1.4"', titulo='"Outra"')
+    with pytest.raises(ErroPonte, match=r"id repetido: pjc-1\.4"):
+        plano.ler_fichas(docs)
+
+
+def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, docs):
+    fichas = plano.ler_fichas(docs)
+    assert plano.sincronizar(con, repo, fichas, base_branch="integ", plano="docs/plano.md") == {
+        "fases": 3
+    }
+    f = con.execute("SELECT * FROM phases WHERE id='pjc-1.4'").fetchone()
+    assert f["lane"] == "C" and f["base_branch"] == "integ" and f["branch"] == "feat/pjc-1-4"
+    assert f["touches"] == '["backend/x.py", "backend/y/**"]'
+    assert (
+        str(docs / "ut-1-4.md") in f["instructions"]
+        and str(docs / "_comum.md") in f["instructions"]
+    )
+    assert core.bloqueios(con, "pjc-1.4") == ["pjc-0.1"]
+    assert [x["fase"] for x in core.ready_work(con, "g1")["fila"]] == ["pjc-0.1"]
+
+
+def test_sincronizar_e_idempotente_e_nao_toca_no_estado(con, repo, docs):
+    fichas = plano.ler_fichas(docs)
+    plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
+    core.start_phase(con, repo, "g1", "pjc-0.1", agora=1_000_000.0, fetch=False)
+    plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
+    assert core.status_da_fase(con, "pjc-0.1", 1_000_000.0) == "IN_PROGRESS"
+
+
+def test_editar_a_ficha_muda_a_fila(con, repo, docs):
+    plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    ficha(docs, "1-4", id='"pjc-1.4"', titulo='"Pontos v2"', raia='"D"', depende_de="[]")
+    plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    f = con.execute("SELECT title, lane FROM phases WHERE id='pjc-1.4'").fetchone()
+    assert (f["title"], f["lane"]) == ("Pontos v2", "D")
+    assert core.bloqueios(con, "pjc-1.4") == []
+
+
+def test_dependencia_fora_das_fichas_e_erro(con, repo, docs):
+    ficha(docs, "7", id='"pjc-7"', titulo='"X"', depende_de='["pjc-nao-existe"]')
+    with pytest.raises(ErroPonte, match=r"depende de 'pjc-nao-existe'"):
+        plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+
+
+def test_tabela_mostra_o_estado_de_cada_unidade(con, repo, docs):
+    fichas = plano.ler_fichas(docs)
+    antes = plano.tabela(con, fichas)
+    assert antes.count("? não sincronizada") == 3
+    plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
+    t = plano.tabela(con, fichas)
+    linhas = {
+        ln.split("|")[2].strip(): ln.split("|")[1].strip()
+        for ln in t.splitlines()
+        if ln.startswith("| ") and "UT" not in ln
+    }
+    assert linhas == {"0.1": "⏳ na fila", "1.4": "🔒 aguarda 0.1", "9": "🔒 aguarda 1.4"}
+    assert "docs/plans/unidades/ut-1-4.md" in t and str(docs.parent.parent.parent) not in t
+    con.execute("UPDATE phases SET merged_sha='abc' WHERE id='pjc-0.1'")
+    t2 = plano.tabela(con, fichas)
+    assert "✅ mesclada" in t2 and "⏳ na fila" in t2  # a 1.4 destravou
+    assert t2.splitlines()[-1] == "_1 de 3 unidades mescladas._"
+
+
+def test_tabela_distingue_andamento_review_e_correcao(con, repo, docs):
+    fichas = plano.ler_fichas(docs)
+    plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
+    core.start_phase(con, repo, "g1", "pjc-0.1", agora=1_000_000.0, fetch=False)
+    assert "🔄 em andamento" in plano.tabela(con, fichas, 1_000_000.0)
+    con.execute(
+        "INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests, changed_files,"
+        " commits, created_at) VALUES ('pjc-0.1','g1','h','s','t','[]',1,1)"
+    )
+    assert "👀 em review" in plano.tabela(con, fichas, 1_000_000.0)
+    con.execute("UPDATE reviews SET verdict='changes_requested', status='DONE', findings='[]'")
+    assert "🔁 em correção" in plano.tabela(con, fichas, 1_000_000.0)
+
+
+def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
+    md = tmp_path / "plano.md"
+    md.write_text(f"# Plano\n\nantes\n\n{plano.MARCA_INICIO}\nvelho\n{plano.MARCA_FIM}\n\ndepois\n")
+    assert plano.gravar_tabela(md, "NOVA TABELA") is True
+    assert (
+        md.read_text()
+        == f"# Plano\n\nantes\n\n{plano.MARCA_INICIO}\nNOVA TABELA\n{plano.MARCA_FIM}\n\ndepois\n"
+    )
+    assert plano.gravar_tabela(md, "NOVA TABELA") is False  # idempotente
+
+
+def test_gravar_tabela_sem_marcadores_diz_o_que_falta(tmp_path):
+    md = tmp_path / "plano.md"
+    md.write_text("# Plano sem fila\n")
+    with pytest.raises(ErroPonte, match="faltam os marcadores"):
+        plano.gravar_tabela(md, "x")
+
+
+def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
+    md = tmp_path / "plano.md"
+    md.write_text(f"# Plano\n{plano.MARCA_INICIO}\n{plano.MARCA_FIM}\n")
+    db = tmp_path / "s.db"
+    base = ["--repo", str(repo), "--db", str(db)]
+    assert (
+        cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
+        == 0
+    )
+    assert '"plano_atualizado": true' in capsys.readouterr().out
+    texto = md.read_text()
+    assert "⏳ na fila" in texto and "🔒 aguarda 0.1" in texto
+    assert cli.main([*base, "plan", "show", str(docs)]) == 0
+    assert "| Estado | UT |" in capsys.readouterr().out
+    assert (
+        cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
+        == 0
+    )
+    assert '"plano_atualizado": false' in capsys.readouterr().out  # nada mudou
