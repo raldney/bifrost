@@ -16,6 +16,7 @@ Formato do front matter (TOML entre linhas `+++`):
     +++
 """
 
+import re
 import sqlite3
 import time
 import tomllib
@@ -90,9 +91,15 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
     )  # fmt: skip
 
 
+def _natural(texto: str) -> list[tuple[int, str]]:
+    """Ordem natural: 3.2 antes de 3.10 e 4.1r depois de 4.1."""
+    return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", texto) if p]
+
+
 def ler_fichas(diretorio: Path) -> list[Ficha]:
-    """Todas as fichas `ut-*.md` do diretório, ordenadas pelo id; id repetido é erro."""
-    fichas = [f for a in sorted(diretorio.glob("ut-*.md")) if (f := ler_ficha(a)) is not None]
+    """Todas as fichas `ut-*.md` do diretório em ordem natural do id; id repetido é erro."""
+    fichas = [f for a in diretorio.glob("ut-*.md") if (f := ler_ficha(a)) is not None]
+    fichas.sort(key=lambda f: _natural(f.id))
     vistos: dict[str, Path] = {}
     for f in fichas:
         if f.id in vistos:

@@ -173,3 +173,10 @@ def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
         == 0
     )
     assert '"plano_atualizado": false' in capsys.readouterr().out  # nada mudou
+
+
+def test_fichas_saem_em_ordem_natural_do_id(tmp_path):
+    for nome in ("3-10", "3-2", "3-1", "4-1r", "4-1w", "10"):
+        ficha(tmp_path, nome, id=f'"pjc-{nome.replace("-", ".")}"', titulo='"x"')
+    ids = [f.id for f in plano.ler_fichas(tmp_path)]
+    assert ids == ["pjc-3.1", "pjc-3.2", "pjc-3.10", "pjc-4.1r", "pjc-4.1w", "pjc-10"]
