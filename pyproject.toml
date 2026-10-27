@@ -1,0 +1,36 @@
+[project]
+name = "ponte"
+version = "0.1.0"
+description = "Coordenação de agentes de código sobre um repositório git: grafo de fases, reviews e travas."
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.optional-dependencies]
+# Só a camada do servidor MCP precisa do SDK; o núcleo (ponte/core.py) não importa `mcp`.
+server = ["mcp==2.3.0"]
+
+[dependency-groups]
+dev = ["pytest>=8.3", "ruff>=0.14", "pyright>=1.1.400"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "T20", "C901", "PLR0913"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.pyright]
+pythonVersion = "3.14"
+typeCheckingMode = "strict"
+include = ["ponte"]

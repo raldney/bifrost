@@ -1,0 +1,603 @@
+"""Núcleo do ponte: grafo de fases, reviews e travas de git, sem dependência do SDK MCP.
+
+Tudo recebe a conexão SQLite e, quando precisa de git, o caminho do repositório alvo. O estado vive
+fora do repositório (`caminho_estado`). `agora` (epoch, em segundos) é injetável para os testes.
+
+Papéis: quem implementa pede review (`request_review`); outro agente o assume (`claim_review`) e
+decide (`submit_review`). O ponte não chama LLM nenhum: é um banco mais regras determinísticas que
+respondem "o que está destravado agora" (`ready_work`).
+"""
+
+import json
+import sqlite3
+import subprocess
+import time
+from collections.abc import Generator, Iterable
+from contextlib import contextmanager
+from fnmatch import fnmatch
+from pathlib import Path
+from typing import Any
+
+LEASE_FASE_S = 30 * 60
+CLAIM_REVIEW_S = 2 * 60 * 60
+LIMITE_AGENTES = 3
+BRANCHES_PROTEGIDAS = frozenset({"main", "master", "staging"})
+CAMINHOS_CRITICOS = ("backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py")
+VEREDITOS = frozenset({"merged", "changes_requested", "blocked"})
+STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED"})
+
+ESQUEMA = """
+CREATE TABLE IF NOT EXISTS phases (
+    id TEXT PRIMARY KEY,
+    plan TEXT NOT NULL, phase TEXT NOT NULL, slug TEXT NOT NULL, title TEXT NOT NULL,
+    instructions TEXT NOT NULL,
+    plan_path TEXT,
+    priority INTEGER NOT NULL DEFAULT 2,
+    critical INTEGER NOT NULL DEFAULT 0,
+    lane TEXT,
+    touches TEXT NOT NULL DEFAULT '[]',
+    branch TEXT NOT NULL UNIQUE,
+    base_branch TEXT NOT NULL,
+    worktree TEXT,
+    started INTEGER NOT NULL DEFAULT 0,
+    merged_sha TEXT,
+    claimed_by TEXT,
+    lease_until REAL
+);
+CREATE TABLE IF NOT EXISTS edges (
+    from_id TEXT NOT NULL REFERENCES phases(id),
+    to_id TEXT NOT NULL REFERENCES phases(id),
+    relation TEXT NOT NULL DEFAULT 'blocks',
+    PRIMARY KEY (from_id, to_id, relation)
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phase_id TEXT NOT NULL REFERENCES phases(id),
+    implemented_by TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    summary TEXT NOT NULL, tests TEXT NOT NULL,
+    changed_files TEXT NOT NULL, commits INTEGER NOT NULL, stat TEXT NOT NULL DEFAULT '',
+    criticality TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'PENDING',
+    claimed_by TEXT, claim_until REAL,
+    verdict TEXT, notes TEXT, findings TEXT,
+    acked INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reviews_fase ON reviews(phase_id, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
+    WHERE verdict IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edges_destino ON edges(to_id);
+"""
+
+
+class ErroPonte(Exception):
+    """Operação recusada por uma trava; a mensagem diz o que corrigir."""
+
+
+def caminho_estado(repo: Path) -> Path:
+    """`~/.local/state/ponte/<nome do repositório>/state.db`: fora da árvore, igual para todos os
+    worktrees e sem versionar."""
+    return Path.home() / ".local" / "state" / "ponte" / repo.name / "state.db"
+
+
+def abrir(caminho: Path | str) -> sqlite3.Connection:
+    if str(caminho) != ":memory:":
+        Path(caminho).parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(caminho, isolation_level=None, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA foreign_keys=ON")
+    con.executescript(ESQUEMA)
+    return con
+
+
+@contextmanager
+def _tx(con: sqlite3.Connection) -> Generator[None]:
+    """Transação que já trava a escrita (dois agentes não vencem a mesma disputa)."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    con.execute("COMMIT")
+
+
+def _agora(agora: float | None) -> float:
+    return time.time() if agora is None else agora
+
+
+# ── git ──────────────────────────────────────────────────────────────────────────────────────
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+    if check and r.returncode != 0:
+        raise ErroPonte(f"git {' '.join(args)} falhou: {(r.stderr or r.stdout).strip()}")
+    return r
+
+
+def _ref_base(cwd: Path, base_branch: str) -> str:
+    for ref in (f"origin/{base_branch}", base_branch):
+        if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+            return ref
+    raise ErroPonte(f"base '{base_branch}' não existe (nem origin/{base_branch}) neste repositório")
+
+
+def _prefixo(padrao: str) -> str:
+    cortes = [i for i, c in enumerate(padrao) if c in "*?["]
+    return padrao[: cortes[0]] if cortes else padrao
+
+
+def _sobrepoe(a: Iterable[str], b: Iterable[str]) -> bool:
+    return any(
+        _prefixo(x).startswith(_prefixo(y)) or _prefixo(y).startswith(_prefixo(x))
+        for x in a
+        for y in b
+    )
+
+
+# ── fases e arestas ──────────────────────────────────────────────────────────────────────────
+
+
+def _fase(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row:
+    f = con.execute("SELECT * FROM phases WHERE id=?", (fase_id,)).fetchone()
+    if f is None:
+        raise ErroPonte(f"fase '{fase_id}' não existe")
+    return f
+
+
+def _alcanca(con: sqlite3.Connection, origem: str, alvo: str) -> bool:
+    """Existe caminho `origem -> ... -> alvo` pelas arestas (quem bloqueia -> quem é bloqueado)?"""
+    visto: set[str] = set()
+    pilha = [origem]
+    while pilha:
+        atual = pilha.pop()
+        if atual == alvo:
+            return True
+        if atual in visto:
+            continue
+        visto.add(atual)
+        pilha += [
+            r["to_id"]
+            for r in con.execute("SELECT to_id FROM edges WHERE from_id=?", (atual,)).fetchall()
+        ]
+    return False
+
+
+def upsert_phase(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    id: str,
+    *,
+    plan: str,
+    phase: str,
+    slug: str,
+    title: str,
+    instructions: str,
+    base_branch: str,
+    branch: str | None = None,
+    plan_path: str | None = None,
+    priority: int = 2,
+    critical: bool = False,
+    lane: str | None = None,
+    touches: Iterable[str] = (),
+    blocked_by: Iterable[str] = (),
+) -> None:
+    """Cadastra ou atualiza uma fase e as suas dependências (`blocked_by`). O estado (iniciada,
+    mesclada, reserva) nunca é tocado por um upsert. Ciclos são recusados."""
+    blocked_by = list(blocked_by)
+    branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
+    with _tx(con):
+        for b in blocked_by:
+            _fase(con, b)
+            if b == id or _alcanca(con, id, b):
+                raise ErroPonte(f"ciclo: '{b}' já depende de '{id}'")
+        con.execute(
+            """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
+                                   critical, lane, touches, branch, base_branch)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+               ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
+                 slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
+                 plan_path=excluded.plan_path, priority=excluded.priority,
+                 critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
+                 branch=excluded.branch, base_branch=excluded.base_branch""",
+            (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
+             json.dumps(sorted(touches)), branch, base_branch),
+        )  # fmt: skip
+        con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
+        con.executemany(
+            "INSERT INTO edges (from_id, to_id, relation) VALUES (?,?, 'blocks')",
+            [(b, id) for b in blocked_by],
+        )
+
+
+def _ultimo_review(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row | None:
+    return con.execute(
+        "SELECT * FROM reviews WHERE phase_id=? ORDER BY id DESC LIMIT 1", (fase_id,)
+    ).fetchone()
+
+
+def status_da_fase(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> str:
+    """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, BLOCKED, ABANDONED (reserva vencida) ou
+    MERGED. Derivado, nunca gravado: não há estado duplicado entre `phases` e `reviews`."""
+    agora = _agora(agora)
+    f = _fase(con, fase_id)
+    if f["merged_sha"]:
+        return "MERGED"
+    r = _ultimo_review(con, fase_id)
+    if r is not None:
+        if r["verdict"] == "changes_requested":
+            return "CHANGES_REQUESTED"
+        if r["verdict"] == "blocked":
+            return "BLOCKED"
+        if r["verdict"] is None:
+            return "IN_REVIEW"
+    if not f["started"]:
+        return "OPEN"
+    return "IN_PROGRESS" if (f["lease_until"] or 0) >= agora else "ABANDONED"
+
+
+def _fases(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    return con.execute("SELECT * FROM phases ORDER BY priority, id").fetchall()
+
+
+def _bloqueadores_pendentes(con: sqlite3.Connection, fase_id: str, agora: float) -> list[str]:
+    ids = [
+        r["from_id"]
+        for r in con.execute(
+            "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (fase_id,)
+        ).fetchall()
+    ]
+    return [i for i in ids if status_da_fase(con, i, agora) != "MERGED"]
+
+
+def _conflito(con: sqlite3.Connection, fase: sqlite3.Row, agora: float) -> str | None:
+    """Raia ou arquivos já em uso por uma fase ativa (as UT da mesma raia não rodam juntas)."""
+    meus = json.loads(fase["touches"])
+    for outra in _fases(con):
+        if (
+            outra["id"] == fase["id"]
+            or status_da_fase(con, outra["id"], agora) not in STATUS_ATIVOS
+        ):
+            continue
+        if fase["lane"] and fase["lane"] == outra["lane"]:
+            return f"raia {fase['lane']} ocupada por {outra['id']}"
+        if _sobrepoe(meus, json.loads(outra["touches"])):
+            return f"arquivos em disputa com {outra['id']}"
+    return None
+
+
+def _ativas(con: sqlite3.Connection, agora: float) -> list[str]:
+    return [f["id"] for f in _fases(con) if status_da_fase(con, f["id"], agora) in STATUS_ATIVOS]
+
+
+def _motivo_inelegivel(
+    con: sqlite3.Connection, fase: sqlite3.Row, agora: float, limite: int
+) -> str | None:
+    pend = _bloqueadores_pendentes(con, fase["id"], agora)
+    if pend:
+        return "aguarda " + ", ".join(pend)
+    if (c := _conflito(con, fase, agora)) is not None:
+        return c
+    if len(_ativas(con, agora)) >= limite:
+        return f"limite de {limite} agentes em paralelo"
+    return None
+
+
+def _renovar(con: sqlite3.Connection, agent: str, agora: float) -> None:
+    """Cada chamada do agente renova a reserva das fases dele que ainda estão de pé."""
+    con.execute(
+        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL"
+        " AND lease_until>=?",
+        (agora + LEASE_FASE_S, agent, agora),
+    )
+
+
+def ready_work(
+    con: sqlite3.Connection,
+    agent: str,
+    agora: float | None = None,
+    limite: int = LIMITE_AGENTES,
+) -> dict[str, Any]:
+    """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar fase destravada (todas as
+    dependências MERGED, sem disputa de raia ou de arquivos, dentro do limite de agentes)."""
+    agora = _agora(agora)
+    _renovar(con, agent, agora)
+    fila: list[dict[str, Any]] = []
+    aguardando: list[dict[str, str]] = []
+    for f in _fases(con):
+        st = status_da_fase(con, f["id"], agora)
+        if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
+            r = _ultimo_review(con, f["id"])
+            n = len(json.loads(r["findings"] or "[]")) if r else 0
+            fila.append({"prioridade": 1, "acao": "corrigir", "fase": f["id"], "achados": n})
+        elif st in ("OPEN", "ABANDONED"):
+            motivo = _motivo_inelegivel(con, f, agora, limite)
+            if motivo is None:
+                acao = "assumir" if st == "ABANDONED" else "iniciar"
+                fila.append({"prioridade": 2, "acao": acao, "fase": f["id"], "titulo": f["title"]})
+            else:
+                aguardando.append({"fase": f["id"], "motivo": motivo})
+    fila.sort(key=lambda x: x["prioridade"])
+    todas = _fases(con)
+    mescladas = sum(1 for f in todas if f["merged_sha"])
+    return {
+        "agent": agent,
+        "fila": fila,
+        "aguardando": aguardando[:10],
+        "ativas": _ativas(con, agora),
+        "mescladas": f"{mescladas}/{len(todas)}",
+    }
+
+
+def _nome_worktree(branch: str) -> str:
+    return branch.replace("/", "-")
+
+
+def start_phase(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    repo: Path,
+    agent: str,
+    fase_id: str,
+    *,
+    agora: float | None = None,
+    fetch: bool = True,
+    limite: int = LIMITE_AGENTES,
+) -> dict[str, Any]:
+    """Reserva a fase e cria o worktree `<repo>/.claude/worktrees/<branch>` a partir da base dela
+    (não da `staging`). Devolve as variáveis de isolamento do agente."""
+    agora = _agora(agora)
+    with _tx(con):
+        f = _fase(con, fase_id)
+        st = status_da_fase(con, fase_id, agora)
+        if st not in ("OPEN", "ABANDONED"):
+            raise ErroPonte(f"fase '{fase_id}' está {st}; só OPEN ou ABANDONED pode ser iniciada")
+        motivo = _motivo_inelegivel(con, f, agora, limite)
+        if motivo is not None:
+            raise ErroPonte(f"fase '{fase_id}' não está destravada: {motivo}")
+        con.execute(
+            "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
+            (agent, agora + LEASE_FASE_S, fase_id),
+        )
+    if fetch:
+        _git(repo, "fetch", "-q", "origin", f["base_branch"], check=False)
+    destino = repo / ".claude" / "worktrees" / _nome_worktree(f["branch"])
+    reaproveitado = destino.exists()
+    if not reaproveitado:
+        ref = _ref_base(repo, f["base_branch"])
+        existe = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
+        if existe.returncode == 0:
+            _git(repo, "worktree", "add", "-q", str(destino), f["branch"])
+        else:
+            _git(repo, "worktree", "add", "-q", str(destino), "-b", f["branch"], ref)
+    con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destino), fase_id))
+    return {
+        "fase": fase_id,
+        "branch": f["branch"],
+        "base_branch": f["base_branch"],
+        "worktree": str(destino),
+        "reaproveitado": reaproveitado,
+        "lane": f["lane"],
+        "touches": json.loads(f["touches"]),
+        "plan_path": f["plan_path"],
+        "instructions": f["instructions"],
+        "env": {"PONTE_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
+    }
+
+
+# ── review ───────────────────────────────────────────────────────────────────────────────────
+
+
+def _fase_do_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
+    f = con.execute("SELECT * FROM phases WHERE branch=?", (branch,)).fetchone()
+    if f is None:
+        raise ErroPonte(f"o branch '{branch}' não é de nenhuma fase cadastrada")
+    return f
+
+
+def request_review(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    cwd: Path,
+    agent: str,
+    summary: str,
+    tests: str,
+    *,
+    agora: float | None = None,
+) -> dict[str, Any]:
+    """Abre (ou substitui, na mesma rodada) o review da fase do branch atual. Recusa: árvore suja,
+    zero commits sobre a base, branch protegido ou de integração, arquivos fora do `touches`."""
+    agora = _agora(agora)
+    if not summary.strip() or not tests.strip():
+        raise ErroPonte("summary e tests são obrigatórios (tests: comandos rodados e resultado)")
+    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    bases = {r["base_branch"] for r in _fases(con)}
+    if branch in BRANCHES_PROTEGIDAS or branch in bases:
+        raise ErroPonte(
+            f"'{branch}' é branch protegido ou de integração; peça review do branch da fase"
+        )
+    f = _fase_do_branch(con, branch)
+    if f["claimed_by"] != agent:
+        raise ErroPonte(
+            f"a fase '{f['id']}' está reservada para {f['claimed_by']}, não para {agent}"
+        )
+    sujo = _git(cwd, "status", "--porcelain").stdout.strip()
+    if sujo:
+        raise ErroPonte("há arquivos sem commit; commite no branch antes do review:\n" + sujo)
+    ref = _ref_base(cwd, f["base_branch"])
+    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
+    if commits == 0:
+        raise ErroPonte(f"0 commits em {ref}..HEAD: não há nada para revisar")
+    arquivos = _git(cwd, "diff", "--name-only", f"{ref}...HEAD").stdout.split()
+    escopo = json.loads(f["touches"])
+    fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
+    if fora:
+        raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
+    critica = f["critical"] or any(a.startswith(CAMINHOS_CRITICOS) for a in arquivos)
+    stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
+    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
+    dados = (head, summary.strip(), tests.strip(), json.dumps(arquivos), commits, stat,
+             "critica" if critica else "normal")  # fmt: skip
+    with _tx(con):
+        pend = con.execute(
+            "SELECT id FROM reviews WHERE phase_id=? AND verdict IS NULL", (f["id"],)
+        ).fetchone()
+        if pend is not None:
+            con.execute(
+                """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
+                   stat=?, criticality=?, status='PENDING', claimed_by=NULL, claim_until=NULL
+                   WHERE id=?""",
+                (*dados, pend["id"]),
+            )
+            review_id = pend["id"]
+        else:
+            review_id = con.execute(
+                """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
+                   changed_files, commits, stat, criticality, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (f["id"], agent, *dados, agora),
+            ).lastrowid
+        _renovar(con, agent, agora)
+    return {"review": review_id, "fase": f["id"], "head_sha": head, "commits": commits,
+            "arquivos": arquivos, "criticidade": dados[-1]}  # fmt: skip
+
+
+def list_pending(con: sqlite3.Connection, agora: float | None = None) -> list[dict[str, Any]]:
+    """Reviews esperando revisor (PENDING, ou assumidos com a reserva vencida). Só o resumo."""
+    agora = _agora(agora)
+    linhas = con.execute(
+        """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
+           JOIN phases p ON p.id = r.phase_id
+           WHERE r.verdict IS NULL AND (r.status='PENDING' OR r.claim_until < ?)
+           ORDER BY r.id""",
+        (agora,),
+    ).fetchall()
+    return [
+        {"review": r["id"], "fase": r["phase_id"], "titulo": r["title"],
+         "implementado_por": r["implemented_by"], "branch": r["branch"],
+         "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
+         "tests": r["tests"], "arquivos": json.loads(r["changed_files"]), "stat": r["stat"],
+         "criticidade": r["criticality"]}
+        for r in linhas
+    ]  # fmt: skip
+
+
+def claim_review(
+    con: sqlite3.Connection, agent: str, review_id: int, agora: float | None = None
+) -> None:
+    """Assume o review de forma atômica; recusa quando o revisor é o autor."""
+    agora = _agora(agora)
+    with _tx(con):
+        r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+        if r is None:
+            raise ErroPonte(f"review {review_id} não existe")
+        if r["implemented_by"] == agent:
+            raise ErroPonte("o revisor não pode ser o autor da fase")
+        livre = r["verdict"] is None and (
+            r["status"] == "PENDING" or (r["claim_until"] or 0) < agora
+        )
+        if not livre:
+            raise ErroPonte(f"review {review_id} não está disponível (já assumido ou decidido)")
+        con.execute(
+            "UPDATE reviews SET status='CLAIMED', claimed_by=?, claim_until=? WHERE id=?",
+            (agent, agora + CLAIM_REVIEW_S, review_id),
+        )
+
+
+def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not findings:
+        raise ErroPonte("changes_requested exige `findings` não vazio")
+    for i, a in enumerate(findings):
+        faltam = {"file", "line", "problem", "expected"} - set(a)
+        if faltam:
+            raise ErroPonte(f"finding {i} sem: {', '.join(sorted(faltam))}")
+    return findings
+
+
+def _verificar_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> None:
+    if fetch:
+        _git(repo, "fetch", "-q", "origin", base_branch, check=False)
+    ref = _ref_base(repo, base_branch)
+    if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
+        raise ErroPonte(f"{head_sha[:8]} não é ancestral de {ref}: o merge não foi verificado")
+
+
+def submit_review(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    repo: Path,
+    agent: str,
+    review_id: int,
+    verdict: str,
+    *,
+    notes: str = "",
+    findings: list[dict[str, Any]] | None = None,
+    user_ok: bool = False,
+    fetch: bool = True,
+) -> dict[str, Any]:
+    """Grava o veredito. `merged` só vale se o head da fase já for ancestral do branch BASE dela
+    (não de `staging`), e fase crítica exige `user_ok`. `changes_requested` exige achados
+    estruturados (file, line, problem, expected); `blocked` exige notas."""
+    if verdict not in VEREDITOS:
+        raise ErroPonte(f"veredito '{verdict}' inválido; use {sorted(VEREDITOS)}")
+    r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+    if r is None:
+        raise ErroPonte(f"review {review_id} não existe")
+    if r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None:
+        raise ErroPonte(f"o review {review_id} não está assumido por {agent}")
+    f = _fase(con, r["phase_id"])
+    achados: list[dict[str, Any]] = []
+    if verdict == "changes_requested":
+        achados = _validar_achados(findings)
+    elif verdict == "blocked" and not notes.strip():
+        raise ErroPonte("blocked exige `notes` com o motivo")
+    elif verdict == "merged":
+        if r["criticality"] == "critica" and not user_ok:
+            raise ErroPonte("fase crítica: o merge exige user_ok=true (ok do usuário)")
+        _verificar_merge(repo, f["base_branch"], r["head_sha"], fetch)
+    with _tx(con):
+        con.execute(
+            "UPDATE reviews SET verdict=?, notes=?, findings=?, status='DONE', acked=0 WHERE id=?",
+            (verdict, notes, json.dumps(achados), review_id),
+        )
+        if verdict == "merged":
+            con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
+    return {"review": review_id, "fase": f["id"], "veredito": verdict}
+
+
+def inbox(con: sqlite3.Connection, agent: str, agora: float | None = None) -> list[dict[str, Any]]:
+    """Vereditos ainda não lidos. A leitura não os remove: só o `ack` (a mensagem não some se a
+    sessão cair no meio)."""
+    _renovar(con, agent, _agora(agora))
+    linhas = con.execute(
+        "SELECT * FROM reviews WHERE implemented_by=? AND verdict IS NOT NULL AND acked=0"
+        " ORDER BY id",
+        (agent,),
+    ).fetchall()
+    return [
+        {"review": r["id"], "fase": r["phase_id"], "veredito": r["verdict"], "notes": r["notes"],
+         "findings": json.loads(r["findings"] or "[]")}
+        for r in linhas
+    ]  # fmt: skip
+
+
+def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
+    n = con.execute(
+        "UPDATE reviews SET acked=1 WHERE id=? AND implemented_by=? AND verdict IS NOT NULL",
+        (review_id, agent),
+    ).rowcount
+    if n == 0:
+        raise ErroPonte(f"não há veredito do review {review_id} para {agent} confirmar")
+
+
+def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any]:
+    """Visão geral para o usuário (`ponte status`)."""
+    agora = _agora(agora)
+    fases = [
+        {"id": f["id"], "status": status_da_fase(con, f["id"], agora), "lane": f["lane"],
+         "agente": f["claimed_by"], "branch": f["branch"]}
+        for f in _fases(con)
+    ]  # fmt: skip
+    return {
+        "mescladas": f"{sum(1 for f in fases if f['status'] == 'MERGED')}/{len(fases)}",
+        "fases": fases,
+    }
