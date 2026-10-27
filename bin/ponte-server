@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Inicia o servidor MCP do ponte (stdio). A configuração vem do ambiente do cliente MCP:
+# PONTE_REPO, PONTE_AGENT e, se preciso, PONTE_DB e PONTE_ADMIN. Funciona de qualquer diretório.
+set -euo pipefail
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+exec uv --directory "$DIR" run --quiet --extra server python -m ponte.server
