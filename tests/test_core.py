@@ -35,7 +35,7 @@ def test_fase_so_destrava_quando_a_dependencia_esta_mesclada_na_base_nao_na_stag
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     mesclar(repo, "feat/t-a")
-    core.submit_review(con, repo, "c1", r["review"], "merged")
+    core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
 
     assert core.status_da_fase(con, "a", T0) == "MERGED"
     assert ids(core.ready_work(con, "g1", T0)) == ["b"]
@@ -194,8 +194,8 @@ def test_fase_critica_por_caminho_exige_user_ok_para_o_merge(con, repo):
     core.claim_review(con, "c1", r["review"], T0)
     mesclar(repo, "feat/t-a")
     with pytest.raises(ErroPonte, match="user_ok"):
-        core.submit_review(con, repo, "c1", r["review"], "merged")
-    core.submit_review(con, repo, "c1", r["review"], "merged", user_ok=True)
+        core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
+    core.submit_review(con, repo, "c1", r["review"], "merged", user_ok=True, agora=T0)
     assert core.status_da_fase(con, "a", T0) == "MERGED"
 
 
@@ -227,7 +227,7 @@ def test_merge_nao_verificado_e_recusado(con, repo):
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     with pytest.raises(ErroPonte, match="não é ancestral de origin/integ"):
-        core.submit_review(con, repo, "c1", r["review"], "merged")
+        core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) == "IN_REVIEW"
 
 
@@ -240,7 +240,7 @@ def test_merge_em_staging_nao_conta_a_base_da_fase_e_a_integ(con, repo):
     git(repo, "push", "-q", "origin", "staging")
     git(repo, "checkout", "-q", "main")
     with pytest.raises(ErroPonte, match="não é ancestral"):
-        core.submit_review(con, repo, "c1", r["review"], "merged")
+        core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
 
 
 def test_veredito_e_validado(con, repo):
@@ -248,18 +248,17 @@ def test_veredito_e_validado(con, repo):
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     with pytest.raises(ErroPonte, match="inválido"):
-        core.submit_review(con, repo, "c1", r["review"], "talvez")
+        core.submit_review(con, repo, "c1", r["review"], "talvez", agora=T0)
     with pytest.raises(ErroPonte, match="findings"):
-        core.submit_review(con, repo, "c1", r["review"], "changes_requested")
+        core.submit_review(con, repo, "c1", r["review"], "changes_requested", agora=T0)
     with pytest.raises(ErroPonte, match=r"sem: expected, line"):
         core.submit_review(
             con, repo, "c1", r["review"], "changes_requested",
-            findings=[{"file": "a", "problem": "p"}],
-        )  # fmt: skip
+            findings=[{"file": "a", "problem": "p"}], agora=T0)  # fmt: skip
     with pytest.raises(ErroPonte, match="notes"):
-        core.submit_review(con, repo, "c1", r["review"], "blocked")
+        core.submit_review(con, repo, "c1", r["review"], "blocked", agora=T0)
     with pytest.raises(ErroPonte, match="não está assumido por g9"):
-        core.submit_review(con, repo, "g9", r["review"], "blocked", notes="x")
+        core.submit_review(con, repo, "g9", r["review"], "blocked", notes="x", agora=T0)
 
 
 def test_changes_requested_vira_p1_para_quem_implementou_e_o_ciclo_recomeca(con, repo):
@@ -267,7 +266,9 @@ def test_changes_requested_vira_p1_para_quem_implementou_e_o_ciclo_recomeca(con,
     wt, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     achados = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
-    core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=achados)
+    core.submit_review(
+        con, repo, "c1", r["review"], "changes_requested", findings=achados, agora=T0
+    )
     assert core.status_da_fase(con, "a", T0) == "CHANGES_REQUESTED"
     assert core.ready_work(con, "g1", T0)["fila"] == [
         {"prioridade": 1, "acao": "corrigir", "fase": "a", "achados": 1}
@@ -285,7 +286,7 @@ def test_inbox_nao_consome_a_mensagem_so_o_ack(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    core.submit_review(con, repo, "c1", r["review"], "blocked", notes="depende de X")
+    core.submit_review(con, repo, "c1", r["review"], "blocked", notes="depende de X", agora=T0)
     primeira = core.inbox(con, "g1", T0)
     assert primeira == core.inbox(con, "g1", T0)  # ler de novo não some
     assert primeira[0]["veredito"] == "blocked" and primeira[0]["notes"] == "depende de X"
@@ -306,7 +307,8 @@ def test_inbox_consulta_por_indice_e_nao_varre_diretorio(con):
 def test_estado_vive_fora_do_repositorio(repo, monkeypatch, tmp_path):
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
     caminho = core.caminho_estado(repo)
-    assert caminho == tmp_path / "home" / ".local/state/ponte/projeto/state.db"
+    assert caminho.parent.parent == tmp_path / "home" / ".local/state/ponte"
+    assert caminho.parent.name.startswith("projeto-") and caminho.name == "state.db"
     assert repo not in caminho.parents
 
 

@@ -3,12 +3,35 @@
 import argparse
 import json
 import os
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ponte import core
+
+
+def _terminal_interativo() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _confirmar_ok_humano(con: sqlite3.Connection, review_id: int) -> None:
+    """O `--user-ok` só vale digitado por uma pessoa num terminal: exige stdin e stdout interativos
+    e que a pessoa digite o id da fase. Barra o agente que chama a CLI por um shell sem terminal;
+    NÃO é fronteira de segurança contra quem já tem o mesmo usuário do sistema (README, §10)."""
+    if not _terminal_interativo():
+        raise core.ErroPonte(
+            "o ok do usuário exige um terminal interativo: rode este comando você mesmo"
+        )
+    r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
+    if r is None:
+        raise core.ErroPonte(f"review {review_id} não existe")
+    digitado = input(
+        f"Autoriza o merge crítico do review {review_id}? Digite o id da fase ({r[0]}): "
+    )
+    if digitado.strip() != r[0]:
+        raise core.ErroPonte("a confirmação não confere com a fase; nada foi gravado")
 
 
 def _repo(args: argparse.Namespace) -> Path:
@@ -47,6 +70,8 @@ def _executar(args: argparse.Namespace) -> Any:
                 return {"review": args.review, "assumido_por": args.agent}
             case "submit":
                 findings = json.loads(args.findings) if args.findings else None
+                if args.user_ok:
+                    _confirmar_ok_humano(con, args.review)
                 return core.submit_review(
                     con, repo, args.agent, args.review, args.verdict, notes=args.notes,
                     findings=findings, user_ok=args.user_ok, fetch=not args.sem_fetch,
@@ -78,7 +103,11 @@ def montar_parser() -> argparse.ArgumentParser:
     v.add_argument("--verdict", required=True)
     v.add_argument("--notes", default="")
     v.add_argument("--findings", help="JSON: lista de {file, line, problem, expected}")
-    v.add_argument("--user-ok", action="store_true", help="o usuário autoriza o merge crítico")
+    v.add_argument(
+        "--user-ok",
+        action="store_true",
+        help="o usuário autoriza o merge crítico (pede confirmação)",
+    )
     v.add_argument("--sem-fetch", action="store_true")
     return p
 

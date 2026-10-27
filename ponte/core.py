@@ -8,6 +8,7 @@ decide (`submit_review`). O ponte não chama LLM nenhum: é um banco mais regras
 respondem "o que está destravado agora" (`ready_work`).
 """
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -75,10 +76,24 @@ class ErroPonte(Exception):
     """Operação recusada por uma trava; a mensagem diz o que corrigir."""
 
 
+def _identidade_repo(repo: Path) -> str:
+    """`<nome>-<hash>`: o hash vem do diretório git COMUM (o mesmo para o checkout principal e para
+    todos os worktrees), então dois repositórios com o mesmo nome em pastas diferentes não dividem o
+    banco, e um worktree usa o mesmo banco do repositório dele."""
+    r = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    comum = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else repo
+    comum = comum.resolve()
+    nome = comum.parent.name if comum.name == ".git" else comum.name.removesuffix(".git")
+    return f"{nome}-{hashlib.sha1(str(comum).encode()).hexdigest()[:8]}"
+
+
 def caminho_estado(repo: Path) -> Path:
-    """`~/.local/state/ponte/<nome do repositório>/state.db`: fora da árvore, igual para todos os
-    worktrees e sem versionar."""
-    return Path.home() / ".local" / "state" / "ponte" / repo.name / "state.db"
+    """`~/.local/state/ponte/<nome>-<hash>/state.db`: fora da árvore, igual para todos os worktrees
+    do repositório e sem versionar."""
+    return Path.home() / ".local" / "state" / "ponte" / _identidade_repo(repo) / "state.db"
 
 
 def abrir(caminho: Path | str) -> sqlite3.Connection:
@@ -384,23 +399,24 @@ def start_phase(  # noqa: PLR0913
         motivo = _motivo_inelegivel(con, f, agora, limite)
         if motivo is not None:
             raise ErroPonte(f"fase '{fase_id}' não está destravada: {motivo}")
+        anterior = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"])
         con.execute(
             "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
             (agent, agora + LEASE_FASE_S, fase_id),
         )
-    if fetch:
-        _git(repo, "fetch", "-q", "origin", f["base_branch"], check=False)
-    destino = repo / ".claude" / "worktrees" / _nome_worktree(f["branch"])
-    reaproveitado = destino.exists()
-    if not reaproveitado:
-        ref = _ref_base(repo, f["base_branch"])
-        existe = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
-        if existe.returncode == 0:
-            _git(repo, "worktree", "add", "-q", str(destino), f["branch"])
-        else:
-            _git(repo, "worktree", "add", "-q", str(destino), "-b", f["branch"], ref)
+    try:
+        destino, reaproveitado, aviso = _preparar_worktree(repo, f, fetch)
+    except BaseException:
+        # o git falhou depois de a reserva ser gravada: devolve a fase ao estado de antes, para a
+        # raia e a vaga de agente não ficarem presas até a reserva expirar
+        con.execute(
+            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?"
+            " WHERE id=? AND claimed_by=?",
+            (*anterior, fase_id, agent),
+        )
+        raise
     con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destino), fase_id))
-    return {
+    saida: dict[str, Any] = {
         "fase": fase_id,
         "branch": f["branch"],
         "base_branch": f["base_branch"],
@@ -412,6 +428,30 @@ def start_phase(  # noqa: PLR0913
         "instructions": f["instructions"],
         "env": {"PONTE_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
     }
+    if aviso:
+        saida["aviso"] = aviso
+    return saida
+
+
+def _preparar_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
+    """Cria (ou reaproveita) o worktree da fase. O fetch que falha não impede o trabalho, mas vira
+    aviso: o branch nasce da referência local da base, que pode estar atrás do remoto."""
+    aviso = None
+    if fetch and (erro := _atualizar_base(repo, f["base_branch"])) is not None:
+        aviso = (
+            f"fetch de origin/{f['base_branch']} falhou ({erro}); o branch usa a referência local, "
+            "que pode estar desatualizada"
+        )
+    destino = repo / ".claude" / "worktrees" / _nome_worktree(f["branch"])
+    reaproveitado = destino.exists()
+    if not reaproveitado:
+        ref = _ref_base(repo, f["base_branch"])
+        existe = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
+        if existe.returncode == 0:
+            _git(repo, "worktree", "add", "-q", str(destino), f["branch"])
+        else:
+            _git(repo, "worktree", "add", "-q", str(destino), "-b", f["branch"], ref)
+    return destino, reaproveitado, aviso
 
 
 # ── review ───────────────────────────────────────────────────────────────────────────────────
@@ -468,8 +508,15 @@ def request_review(  # noqa: PLR0913
              "critica" if critica else "normal")  # fmt: skip
     with _tx(con):
         pend = con.execute(
-            "SELECT id FROM reviews WHERE phase_id=? AND verdict IS NULL", (f["id"],)
+            "SELECT id, status, claimed_by, claim_until FROM reviews"
+            " WHERE phase_id=? AND verdict IS NULL",
+            (f["id"],),
         ).fetchone()
+        if pend is not None and pend["status"] == "CLAIMED" and (pend["claim_until"] or 0) >= agora:
+            raise ErroPonte(
+                f"o review {pend['id']} está sendo revisado por {pend['claimed_by']}; "
+                "aguarde o veredito (ou a reserva do revisor expirar) antes de pedir de novo"
+            )
         if pend is not None:
             con.execute(
                 """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
@@ -542,12 +589,45 @@ def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, An
     return findings
 
 
+def _atualizar_base(repo: Path, base_branch: str) -> str | None:
+    """`git fetch` da base. Devolve a mensagem de erro, ou None se deu certo."""
+    r = _git(repo, "fetch", "-q", "origin", base_branch, check=False)
+    return None if r.returncode == 0 else (r.stderr or r.stdout).strip() or "falha sem mensagem"
+
+
 def _verificar_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> None:
-    if fetch:
-        _git(repo, "fetch", "-q", "origin", base_branch, check=False)
+    """Falha fechada: se o fetch foi pedido e falhou, não confirma o merge contra uma referência
+    local que pode estar velha. Quem quer a referência local pede `fetch=False` de propósito."""
+    if fetch and (erro := _atualizar_base(repo, base_branch)) is not None:
+        raise ErroPonte(
+            f"não consegui atualizar origin/{base_branch} ({erro}); o merge não pode ser "
+            "verificado contra uma referência local possivelmente desatualizada"
+        )
     ref = _ref_base(repo, base_branch)
     if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
         raise ErroPonte(f"{head_sha[:8]} não é ancestral de {ref}: o merge não foi verificado")
+
+
+def _checar_veredito(  # noqa: PLR0913
+    r: sqlite3.Row,
+    f: sqlite3.Row,
+    repo: Path,
+    verdict: str,
+    notes: str,
+    findings: list[dict[str, Any]] | None,
+    user_ok: bool,
+    fetch: bool,
+) -> list[dict[str, Any]]:
+    """Exigências de cada veredito; devolve os achados a gravar (vazio se não houver)."""
+    if verdict == "changes_requested":
+        return _validar_achados(findings)
+    if verdict == "blocked" and not notes.strip():
+        raise ErroPonte("blocked exige `notes` com o motivo")
+    if verdict == "merged":
+        if r["criticality"] == "critica" and not user_ok:
+            raise ErroPonte("fase crítica: o merge exige user_ok=true (ok do usuário)")
+        _verificar_merge(repo, f["base_branch"], r["head_sha"], fetch)
+    return []
 
 
 def submit_review(  # noqa: PLR0913
@@ -561,10 +641,16 @@ def submit_review(  # noqa: PLR0913
     findings: list[dict[str, Any]] | None = None,
     user_ok: bool = False,
     fetch: bool = True,
+    agora: float | None = None,
 ) -> dict[str, Any]:
     """Grava o veredito. `merged` só vale se o head da fase já for ancestral do branch BASE dela
     (não de `staging`), e fase crítica exige `user_ok`. `changes_requested` exige achados
-    estruturados (file, line, problem, expected); `blocked` exige notas."""
+    estruturados (file, line, problem, expected); `blocked` exige notas.
+
+    O git é conferido fora da transação, mas a gravação só acontece se o review continuar exatamente
+    como foi validado: assumido por este revisor, com a reserva ainda valendo e o mesmo head_sha. Se
+    mudou (novo pedido, outro revisor, reserva vencida), nada é gravado."""
+    agora = _agora(agora)
     if verdict not in VEREDITOS:
         raise ErroPonte(f"veredito '{verdict}' inválido; use {sorted(VEREDITOS)}")
     r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
@@ -572,21 +658,22 @@ def submit_review(  # noqa: PLR0913
         raise ErroPonte(f"review {review_id} não existe")
     if r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None:
         raise ErroPonte(f"o review {review_id} não está assumido por {agent}")
+    if (r["claim_until"] or 0) < agora:
+        raise ErroPonte(f"a reserva do review {review_id} expirou; assuma de novo para decidir")
     f = _fase(con, r["phase_id"])
-    achados: list[dict[str, Any]] = []
-    if verdict == "changes_requested":
-        achados = _validar_achados(findings)
-    elif verdict == "blocked" and not notes.strip():
-        raise ErroPonte("blocked exige `notes` com o motivo")
-    elif verdict == "merged":
-        if r["criticality"] == "critica" and not user_ok:
-            raise ErroPonte("fase crítica: o merge exige user_ok=true (ok do usuário)")
-        _verificar_merge(repo, f["base_branch"], r["head_sha"], fetch)
+    achados = _checar_veredito(r, f, repo, verdict, notes, findings, user_ok, fetch)
     with _tx(con):
-        con.execute(
-            "UPDATE reviews SET verdict=?, notes=?, findings=?, status='DONE', acked=0 WHERE id=?",
-            (verdict, notes, json.dumps(achados), review_id),
-        )
+        gravados = con.execute(
+            """UPDATE reviews SET verdict=?, notes=?, findings=?, status='DONE', acked=0
+               WHERE id=? AND status='CLAIMED' AND claimed_by=? AND head_sha=?
+                 AND verdict IS NULL AND claim_until>=?""",
+            (verdict, notes, json.dumps(achados), review_id, agent, r["head_sha"], agora),
+        ).rowcount
+        if gravados == 0:
+            raise ErroPonte(
+                f"o review {review_id} mudou desde que foi validado (novo pedido, outro revisor ou "
+                "reserva vencida); nada foi gravado. Releia com list_pending e assuma de novo"
+            )
         if verdict == "merged":
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
     return {"review": review_id, "fase": f["id"], "veredito": verdict}

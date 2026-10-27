@@ -50,8 +50,9 @@ Quatro papéis. Os dois primeiros são agentes; os outros dois são você.
  você: git merge --no-ff feat/pjc-0-4  →  branch de integração  →  o ponte confere no git e marca MERGED
 ```
 
-O estado fica em `~/.local/state/ponte/<nome-do-repo>/state.db`, fora de qualquer repositório, igual para todos
-os worktrees. Cada **fase** tem: instruções, `base_branch` (a branch de integração, não a `staging`), raia
+O estado fica em `~/.local/state/ponte/<nome>-<hash>/state.db`, fora de qualquer repositório. O hash vem do
+diretório git comum: todos os worktrees de um repositório usam o mesmo banco, e dois repositórios com o mesmo
+nome em pastas diferentes não se misturam. Cada **fase** tem: instruções, `base_branch` (a branch de integração, não a `staging`), raia
 (`lane`), escopo (`touches`), prioridade, dependências. O **status é derivado**, nunca gravado:
 
 ```
@@ -69,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 46 passando = instalação saudável
+uv run pytest -q                # 61 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -193,12 +194,16 @@ Exemplo com a fase `pjc-0.4`.
    `<repo>/.claude/worktrees/feat-pjc-0-4` a partir da branch de integração e devolve:
    `branch`, `worktree`, `touches` (o escopo), `instructions` (o prompt da unidade) e `env`
    (`S3_PREFIXO_CHAVES=dev-gemini-1`, para o trabalho não tocar o S3 de produção).
-   Se o worktree já existir (criado à mão), ele é reaproveitado.
+   Se o worktree já existir (criado à mão), ele é reaproveitado. Se o git falhar (base inexistente, por exemplo),
+   a reserva é **devolvida** e a fase volta ao estado de antes. Se só o `git fetch` falhar, a fase segue, mas o
+   retorno traz um `aviso`: o branch nasceu da referência local, que pode estar atrás do remoto.
 3. **Trabalha dentro do worktree**, só nos arquivos de `touches`, e **commita** (nada pode ficar sem commit).
 4. **`request_review(summary, tests, cwd=<worktree>)`** → `summary` resume o que mudou; `tests` traz os comandos
    rodados e o resultado (ex.: `make check: ok`). O ponte recusa se: faltar `summary` ou `tests`, houver arquivo
    sem commit, não houver commit novo sobre a base, o branch for protegido ou de integração, ou houver arquivo
-   fora de `touches`. Pedir de novo enquanto o review está `PENDING` **substitui** o pedido (mesma rodada).
+   fora de `touches`. Pedir de novo enquanto o review está `PENDING` **substitui** o pedido (mesma rodada). Se um revisor já
+   assumiu o review, o pedido novo é **recusado** ("está sendo revisado por …") até sair o veredito ou a reserva
+   do revisor (2 h) vencer.
 5. **`inbox`** (de tempos em tempos) → quando o veredito chegar, lê. **`ack(review_id)`** confirma. Ler o
    `inbox` não apaga a mensagem; só o `ack`.
    - `changes_requested` → vem com `findings` (arquivo, linha, problema, esperado). A fase aparece como **P1** no
@@ -210,11 +215,16 @@ Exemplo com a fase `pjc-0.4`.
 
 1. **`list_pending`** → reviews esperando, com resumo, arquivos e stat (nunca o diff inteiro; use `git diff`).
 2. **`claim_review(review_id)`** → assume de forma atômica. Recusa se o revisor for o autor.
-3. Revisa o branch (`git diff <base>...<branch>`, testes, escopo).
+3. Revisa o branch (`git diff <base>...<branch>`, testes, escopo). A reserva dura 2 h; depois disso o
+   `submit_review` é recusado ("a reserva expirou") e é preciso assumir de novo.
 4. **`submit_review(review_id, verdict, notes, findings)`**:
    - `changes_requested` exige `findings` não vazio, cada um com `file`, `line`, `problem`, `expected`;
    - `blocked` exige `notes`;
    - `merged` **só é aceito se o head da fase já estiver na branch de integração** (o ponte confere no git).
+
+   A gravação do veredito é atômica: só acontece se o review continuar exatamente como foi validado (mesmo
+   revisor, reserva valendo, mesmo `head_sha`). Se mudou no meio, nada é gravado ("o review mudou desde que foi
+   validado") e o revisor relê com `list_pending` e assume de novo.
 
 ### 6.3 Dono (você): o merge
 
@@ -230,19 +240,24 @@ git push origin refactor/pjc-compilador
 
 Em seguida o revisor chama `submit_review(..., verdict="merged")`. O ponte faz `git fetch` e confere que o head
 da fase é ancestral de `origin/refactor/pjc-compilador`. Se não for, recusa, e a fase não destrava as seguintes.
+Se o `fetch` falhar, o ponte **também recusa** (não confirma merge contra uma referência local que pode estar
+velha). Sem rede, e só se a referência local for confiável, a CLI aceita `submit ... --sem-fetch`.
 
 ### 6.4 Fase crítica
 
 Se a fase tocar `backend/migrations/`, `.github/workflows/`, `Dockerfile` ou `backend/server.py` (ou tiver
-`critical: true`), o `merged` exige o seu ok. O agente **não consegue** dar esse ok (não existe esse parâmetro
-no MCP); você dá pela CLI:
+`critical: true`), o `merged` exige o seu ok. Não existe esse parâmetro no MCP; o ok vem da CLI, que exige um
+**terminal interativo** (stdin e stdout) e que você **digite o id da fase** para confirmar:
 
 ```bash
 cd ~/Projects/ponte
 uv run python -m ponte --repo ~/Projects/extrator-calculos claim <review_id> --agent claude-1
 uv run python -m ponte --repo ~/Projects/extrator-calculos submit <review_id> --agent claude-1 \
   --verdict merged --user-ok
+# Autoriza o merge crítico do review 7? Digite o id da fase (pjc-1.4): pjc-1.4
 ```
+
+Isso barra o agente que chama a CLI por um shell sem terminal, mas **não é uma fronteira de segurança**: ver §10.
 
 ### 6.5 O que destrava depois
 
@@ -269,7 +284,7 @@ reaparece no `ready_work` de outro agente como `assumir`. O worktree e o branch 
 **Fase não aparece no `ready_work`:** olhe o campo `aguardando`, que traz o motivo (`aguarda pjc-1.1`,
 `mesma raia B de pjc-1.1`, `sem vaga`, `arquivos em disputa com …`).
 
-**Recomeçar do zero:** apague `~/.local/state/ponte/<repo>/state.db` e rode o `seed`. Branches e worktrees do git
+**Recomeçar do zero:** apague o diretório `~/.local/state/ponte/<nome>-<hash>/` do repositório e rode o `seed`. Branches e worktrees do git
 não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 
 ---
@@ -301,9 +316,11 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 | Trava | Onde |
 |---|---|
 | Duas fases da mesma raia, ou com `touches` sobrepostos, não rodam juntas; no máximo 3 agentes ao mesmo tempo | `ready_work`, `start_phase` |
-| Árvore suja, 0 commits sobre a base, branch protegido/de integração, arquivo fora de `touches`, fase reservada por outro agente | `request_review` |
-| `merged` só se o head da fase já for ancestral de `origin/<base_branch da fase>` | `submit_review` |
-| Caminho crítico exige `user_ok` (só pela CLI) | `submit_review` |
+| Árvore suja, 0 commits sobre a base, branch protegido/de integração, arquivo fora de `touches`, fase reservada por outro agente, review já em andamento com um revisor | `request_review` |
+| `merged` só se o head da fase já for ancestral de `origin/<base_branch da fase>`, com `fetch` bem-sucedido (falha fechada) | `submit_review`, `mark_merged`, `seed` |
+| O veredito só grava se o review não mudou (revisor, reserva, `head_sha`); a reserva do revisor também vale na submissão | `submit_review` |
+| Falha ao criar o worktree devolve a reserva da fase | `start_phase` |
+| Caminho crítico exige `user_ok`, só pela CLI, com terminal interativo e confirmação digitada | `submit_review`, CLI |
 | O revisor não pode ser o autor | `claim_review` |
 | A mensagem do revisor só some após o `ack` | `inbox` / `ack` |
 
@@ -335,6 +352,11 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 | `há arquivos sem commit` | Commite no branch da fase antes do review. |
 | `arquivos fora do escopo (touches)` | A fase tocou arquivo que não declarou. Reverta o arquivo, ou ajuste o `touches` no seed e rode o `seed`. |
 | `não é ancestral de origin/X: o merge não foi verificado` | O branch ainda não foi mesclado na branch de integração (ou o push não foi feito). Mescle, dê push e registre `merged` de novo. |
+| `não consegui atualizar origin/X (…)` | O `git fetch` falhou (rede, credencial, remoto). Corrija e tente de novo. Só use `--sem-fetch` se a referência local for confiável. |
+| `o review N mudou desde que foi validado` | Entre a conferência do git e a gravação, o review foi trocado (novo pedido, outro revisor ou reserva vencida). Nada foi gravado: `list_pending`, `claim_review` e decida de novo. |
+| `o review N está sendo revisado por X` | Um revisor está com o review. Espere o veredito (ou a reserva dele vencer, 2 h) antes de pedir de novo. |
+| `a reserva do review N expirou` | Passaram 2 h desde o `claim_review`. Assuma de novo. |
+| `o ok do usuário exige um terminal interativo` | O `--user-ok` precisa ser rodado por você num terminal, não por um agente. |
 | `raia B ocupada por pjc-1.1` | Outra fase da mesma raia está em andamento. Espere ela ser mesclada. |
 | `fase crítica: o merge exige user_ok=true` | Use a CLI com `--user-ok` (§6.4). |
 | `a fase 'X' está reservada para gemini-1, não para …` | Dois agentes com ids diferentes na mesma fase. Use o mesmo `PONTE_AGENT` de quem iniciou. |
@@ -347,6 +369,12 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
   vários sub-agentes pelo mesmo registro, todos aparecem como `gemini-1`: funciona (as travas de raia e de
   escopo continuam valendo), mas o ponte não os distingue entre si. Para identidades separadas, registre
   outro nome (`gemini-2`) em outra instância do cliente.
+- **O `--user-ok` não é uma fronteira de segurança.** A confirmação por terminal interativo barra o agente
+  que chama a CLI por um shell sem terminal, mas um processo com o mesmo usuário do sistema ainda poderia
+  simular um terminal ou gravar no SQLite direto. Se os agentes têm acesso de shell à sua conta, trate a
+  aprovação de merge crítico como um combinado de fluxo, não como controle de acesso. Para uma garantia
+  real: rode os agentes num sandbox sem acesso a `~/.local/state/ponte` nem à CLI, ou aprove a partir de outro
+  usuário do sistema.
 - **Sem comando para desistir ou reatribuir** uma fase que está `IN_REVIEW`, `CHANGES_REQUESTED` ou `BLOCKED`:
   nesses estados a reserva não expira. Hoje se resolve pelo próprio implementador (novo `request_review`) ou
   apagando o banco (§7).
@@ -361,7 +389,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 46 testes
+uv run pytest -q                                          # 61 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 
