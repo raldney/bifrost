@@ -251,10 +251,19 @@ def test_wait_acorda_quando_o_review_chega_durante_a_espera(repo, tmp_path, caps
 
 
 def test_wait_inbox_espera_veredito_sem_renovar_a_reserva_do_agente(repo, tmp_path, capsys):
-    db, con, r = _db_com_review(repo, tmp_path)
-    core.claim_review(con, "c1", r["review"], T0)
-    core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
+    # tempo REAL: com o relógio falso a reserva já nasce vencida e a renovação nunca seria observável
+    ag = time.time() - 120
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=ag)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    commitar(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", agora=ag)
+    core.claim_review(con, "c1", r["review"], ag)
+    core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=ag)
     antes = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
+    assert antes > time.time()  # a reserva ainda vale, então uma renovação indevida apareceria
     con.close()
     base = ["--repo", str(repo), "--db", str(db)]
     assert cli.main([*base, "wait", "--inbox", "g1", "--timeout", "5", "--intervalo", "0.1"]) == 0
