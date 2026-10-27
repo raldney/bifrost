@@ -123,7 +123,7 @@ def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
 
 
 def _repo(args: argparse.Namespace) -> Path:
-    """`--repo`, `PONTE_REPO` ou o repositório git do diretório atual (vale também dentro de um worktree)."""
+    """`--repo`, `PONTE_REPO` ou o repositório git do diretório atual (também num worktree)."""
     repo = args.repo or os.environ.get("PONTE_REPO")
     if repo:
         return Path(repo).resolve()
