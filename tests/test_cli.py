@@ -65,6 +65,7 @@ def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypa
 
 def test_parser_exige_repo(monkeypatch, tmp_path):
     monkeypatch.delenv("PONTE_REPO", raising=False)
+    monkeypatch.chdir(tmp_path)  # fora de qualquer repositório git
     assert cli.main(["--db", str(tmp_path / "s.db"), "status"]) == 1
 
 

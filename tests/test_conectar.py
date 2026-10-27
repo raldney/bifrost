@@ -211,6 +211,21 @@ def test_cli_sem_repo_fora_de_um_repositorio_git_diz_o_que_fazer(tmp_path, monke
     monkeypatch.delenv("PONTE_REPO", raising=False)
     assert cli.main(["doctor"]) == 1
     assert "não achei o repositório" in capsys.readouterr().err
+    assert cli.main(["status"]) == 1  # os demais comandos têm o mesmo padrão
+    assert "não achei o repositório" in capsys.readouterr().err
+
+
+def test_comandos_acham_o_repositorio_pelo_diretorio_atual_mesmo_num_worktree(
+    con, repo, tmp_path, monkeypatch, capsys
+):
+    """O agente roda `ponte wait` de dentro do worktree da fase, sem --repo nem PONTE_REPO."""
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=1_000_000.0)
+    monkeypatch.chdir(repo / ".claude/worktrees/feat-t-a")
+    monkeypatch.delenv("PONTE_REPO", raising=False)
+    monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
+    assert cli.main(["wait", "--reviews", "--timeout", "0.2", "--intervalo", "0.05"]) == 2
+    assert "tempo esgotado" in capsys.readouterr().err  # chegou ao banco do repositório certo
 
 
 def test_raiz_do_repo_resolve_o_checkout_principal_a_partir_de_um_worktree(con, repo):

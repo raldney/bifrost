@@ -123,10 +123,16 @@ def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
 
 
 def _repo(args: argparse.Namespace) -> Path:
+    """`--repo`, `PONTE_REPO` ou o repositório git do diretório atual (vale também dentro de um worktree)."""
     repo = args.repo or os.environ.get("PONTE_REPO")
-    if not repo:
-        raise core.ErroPonte("informe --repo ou defina PONTE_REPO")
-    return Path(repo).resolve()
+    if repo:
+        return Path(repo).resolve()
+    raiz = conectar.raiz_do_repo(Path.cwd())
+    if raiz is None:
+        raise core.ErroPonte(
+            "não achei o repositório: rode dentro dele, use --repo ou defina PONTE_REPO"
+        )
+    return raiz.resolve()
 
 
 def _imprimir(dado: Any) -> None:
@@ -174,13 +180,7 @@ _MARCA = {"conectado": "ok ", "ja_conectado": "ok ", "simulado": "-> ", "removid
 
 
 def _repo_ou_git(args: argparse.Namespace) -> Path:
-    """Para connect/disconnect/doctor: --repo, PONTE_REPO ou o repositório git do diretório."""
-    if args.repo or os.environ.get("PONTE_REPO"):
-        return _repo(args)
-    raiz = conectar.raiz_do_repo(Path.cwd())
-    if raiz is None:
-        raise core.ErroPonte("não achei o repositório: rode dentro dele ou use --repo")
-    return raiz
+    return _repo(args)
 
 
 def _clientes(args: argparse.Namespace) -> list[str]:
