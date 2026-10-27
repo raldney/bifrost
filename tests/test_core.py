@@ -318,3 +318,23 @@ def test_status_resume_as_fases(con, repo):
     assert s["mescladas"] == "0/2"
     assert [(f["id"], f["status"]) for f in s["fases"]] == [("a", "IN_PROGRESS"), ("b", "OPEN")]
     assert isinstance(json.dumps(s), str) and isinstance(con, sqlite3.Connection)
+
+
+def test_fila_traz_uma_fase_por_raia_e_so_as_vagas_livres(con):
+    fase(con, "a1", lane="A")
+    fase(con, "a2", lane="A")
+    fase(con, "b1", lane="B")
+    fase(con, "c1", lane="C")
+    fase(con, "d1", lane="D")
+    fila = core.ready_work(con, "g1", T0)
+    assert ids(fila) == ["a1", "b1", "c1"]  # uma por raia, no máximo 3 (limite de agentes)
+    motivos = {x["fase"]: x["motivo"] for x in fila["aguardando"]}
+    assert motivos["a2"] == "mesma raia A de a1"
+    assert motivos["d1"].startswith("sem vaga")
+
+
+def test_fila_respeita_as_vagas_quando_ja_ha_agentes_ativos(con, repo):
+    for n in "abcd":
+        fase(con, n, lane=n.upper())
+    core.start_phase(con, repo, "g-a", "a", agora=T0)
+    assert ids(core.ready_work(con, "g1", T0)) == ["b", "c"]  # 1 ativa: sobram 2 vagas

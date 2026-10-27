@@ -294,6 +294,27 @@ def _renovar(con: sqlite3.Connection, agent: str, agora: float) -> None:
     )
 
 
+def _limitar_candidatas(
+    candidatas: list[dict[str, Any]], lanes: dict[str, str | None], vagas: int
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Das fases que podem começar, só uma por raia (as da mesma raia não rodam juntas) e no máximo
+    as vagas livres de agente. As demais viram `aguardando`, com o motivo."""
+    fila: list[dict[str, Any]] = []
+    adiadas: list[dict[str, str]] = []
+    raias: dict[str, str] = {}
+    for c in candidatas:
+        raia = lanes[c["fase"]]
+        if raia and raia in raias:
+            adiadas.append({"fase": c["fase"], "motivo": f"mesma raia {raia} de {raias[raia]}"})
+        elif len(fila) >= vagas:
+            adiadas.append({"fase": c["fase"], "motivo": f"sem vaga: cabem mais {vagas} agente(s)"})
+        else:
+            fila.append(c)
+            if raia:
+                raias[raia] = c["fase"]
+    return fila, adiadas
+
+
 def ready_work(
     con: sqlite3.Connection,
     agent: str,
@@ -301,31 +322,38 @@ def ready_work(
     limite: int = LIMITE_AGENTES,
 ) -> dict[str, Any]:
     """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar fase destravada (todas as
-    dependências MERGED, sem disputa de raia ou de arquivos, dentro do limite de agentes)."""
+    dependências MERGED, sem disputa de raia ou de arquivos). A P2 traz no máximo uma fase por raia
+    e só as vagas que ainda cabem no limite de agentes em paralelo."""
     agora = _agora(agora)
     _renovar(con, agent, agora)
-    fila: list[dict[str, Any]] = []
+    p1: list[dict[str, Any]] = []
+    candidatas: list[dict[str, Any]] = []
+    lanes: dict[str, str | None] = {}
     aguardando: list[dict[str, str]] = []
     for f in _fases(con):
         st = status_da_fase(con, f["id"], agora)
         if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
             r = _ultimo_review(con, f["id"])
             n = len(json.loads(r["findings"] or "[]")) if r else 0
-            fila.append({"prioridade": 1, "acao": "corrigir", "fase": f["id"], "achados": n})
+            p1.append({"prioridade": 1, "acao": "corrigir", "fase": f["id"], "achados": n})
         elif st in ("OPEN", "ABANDONED"):
             motivo = _motivo_inelegivel(con, f, agora, limite)
-            if motivo is None:
-                acao = "assumir" if st == "ABANDONED" else "iniciar"
-                fila.append({"prioridade": 2, "acao": acao, "fase": f["id"], "titulo": f["title"]})
-            else:
+            if motivo is not None:
                 aguardando.append({"fase": f["id"], "motivo": motivo})
-    fila.sort(key=lambda x: x["prioridade"])
+                continue
+            acao = "assumir" if st == "ABANDONED" else "iniciar"
+            candidatas.append(
+                {"prioridade": 2, "acao": acao, "fase": f["id"], "titulo": f["title"]}
+            )
+            lanes[f["id"]] = f["lane"]
+    vagas = max(limite - len(_ativas(con, agora)), 0)
+    p2, adiadas = _limitar_candidatas(candidatas, lanes, vagas)
     todas = _fases(con)
     mescladas = sum(1 for f in todas if f["merged_sha"])
     return {
         "agent": agent,
-        "fila": fila,
-        "aguardando": aguardando[:10],
+        "fila": p1 + p2,
+        "aguardando": (aguardando + adiadas)[:10],
         "ativas": _ativas(con, agora),
         "mescladas": f"{mescladas}/{len(todas)}",
     }
@@ -601,3 +629,86 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
         "mescladas": f"{sum(1 for f in fases if f['status'] == 'MERGED')}/{len(fases)}",
         "fases": fases,
     }
+
+
+# ── administração: merge já feito, exportação e seed ─────────────────────────────────────────
+
+
+def mark_merged(
+    con: sqlite3.Connection, repo: Path, fase_id: str, sha: str, *, fetch: bool = True
+) -> None:
+    """Marca a fase como mesclada (fases que já entraram na base antes do ponte existir). O SHA só
+    vale se for ancestral da base da fase: o mesmo teste do `submit_review(merged)`."""
+    f = _fase(con, fase_id)
+    _verificar_merge(repo, f["base_branch"], sha, fetch)
+    with _tx(con):
+        con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, fase_id))
+
+
+def exportar(con: sqlite3.Connection, agora: float | None = None) -> list[dict[str, Any]]:
+    """Uma linha por fase (JSON serializável) para leitura humana ou commit voluntário. Nunca é lido
+    de volta: o banco é a única fonte da verdade."""
+    agora = _agora(agora)
+    saida: list[dict[str, Any]] = []
+    for f in _fases(con):
+        bloqueada_por = [
+            r["from_id"]
+            for r in con.execute(
+                "SELECT from_id FROM edges WHERE to_id=? ORDER BY from_id", (f["id"],)
+            ).fetchall()
+        ]
+        reviews = [
+            {"review": r["id"], "head_sha": r["head_sha"], "autor": r["implemented_by"],
+             "veredito": r["verdict"], "criticidade": r["criticality"]}
+            for r in con.execute(
+                "SELECT * FROM reviews WHERE phase_id=? ORDER BY id", (f["id"],)
+            ).fetchall()
+        ]  # fmt: skip
+        saida.append(
+            {"id": f["id"], "titulo": f["title"], "status": status_da_fase(con, f["id"], agora),
+             "branch": f["branch"], "base_branch": f["base_branch"], "lane": f["lane"],
+             "touches": json.loads(f["touches"]), "bloqueada_por": bloqueada_por,
+             "agente": f["claimed_by"], "merged_sha": f["merged_sha"], "reviews": reviews}
+        )  # fmt: skip
+    return saida
+
+
+_CAMPOS_SEED = frozenset(
+    {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
+     "priority", "critical", "lane", "touches", "blocked_by", "merged_sha"}
+)  # fmt: skip
+
+
+def semear(
+    con: sqlite3.Connection, repo: Path, fases: list[dict[str, Any]], *, fetch: bool = True
+) -> dict[str, Any]:
+    """Cadastra um conjunto de fases (em ordem topológica, porque o upsert exige que a dependência
+    já exista) e marca como mescladas as que trazem `merged_sha`, verificando no git.
+    Idempotente."""
+    por_id = {f["id"]: f for f in fases}
+    for f in fases:
+        extras = set(f) - _CAMPOS_SEED
+        if extras:
+            raise ErroPonte(f"fase '{f['id']}' com campo desconhecido: {', '.join(sorted(extras))}")
+        for b in f.get("blocked_by", []):
+            if b not in por_id:
+                raise ErroPonte(f"fase '{f['id']}' depende de '{b}', que não está no seed")
+    feitas: list[str] = []
+    pendentes = list(fases)
+    while pendentes:
+        prontas = [f for f in pendentes if all(b in feitas for b in f.get("blocked_by", []))]
+        if not prontas:
+            raise ErroPonte(
+                "ciclo entre as fases do seed: " + ", ".join(f["id"] for f in pendentes)
+            )
+        for f in prontas:
+            dados = {k: v for k, v in f.items() if k not in ("merged_sha", "id")}
+            upsert_phase(con, f["id"], **dados)
+            feitas.append(f["id"])
+        pendentes = [f for f in pendentes if f["id"] not in feitas]
+    marcadas: list[str] = []
+    for f in fases:
+        if f.get("merged_sha"):
+            mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch)
+            marcadas.append(f["id"])
+    return {"fases": len(fases), "mescladas_verificadas": marcadas}

@@ -1,0 +1,153 @@
+"""O servidor MCP de verdade: um subprocesso por stdio e um cliente MCP falando com ele."""
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from ponte import core
+from tests.conftest import commitar
+
+RAIZ = Path(__file__).resolve().parent.parent
+
+
+def fase(fid, **kw):
+    return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": f"Fase {fid}",
+            "instructions": "faça", "base_branch": "integ", **kw}  # fmt: skip
+
+
+async def _sessao(env: dict[str, str], roteiro) -> Any:
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+    )
+    async with stdio_client(params) as (leitura, escrita), ClientSession(leitura, escrita) as s:
+        await s.initialize()
+        return await roteiro(s)
+
+
+def conversar(repo, db, agent, roteiro, admin=False):
+    env = {"PONTE_REPO": str(repo), "PONTE_DB": str(db), "PONTE_AGENT": agent}
+    if admin:
+        env["PONTE_ADMIN"] = "1"
+    return asyncio.run(_sessao(env, roteiro))
+
+
+def dados(resultado) -> Any:
+    return resultado.structured_content
+
+
+def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_path):
+    async def roteiro(s):
+        return (await s.list_tools()).tools
+
+    tools = {t.name: t for t in conversar(repo, tmp_path / "s.db", "g1", roteiro)}
+    assert set(tools) == {
+        "ready_work", "start_phase", "request_review", "list_pending", "claim_review",
+        "submit_review", "inbox", "ack", "status",
+    }  # fmt: skip
+    assert "user_ok" not in tools["submit_review"].input_schema["properties"]
+    assert "upsert_phase" not in tools  # administrativo: só com PONTE_ADMIN=1
+
+
+def test_upsert_phase_so_existe_para_o_admin(repo, tmp_path):
+    async def roteiro(s):
+        return {t.name for t in (await s.list_tools()).tools}
+
+    assert "upsert_phase" in conversar(repo, tmp_path / "s.db", "c1", roteiro, admin=True)
+
+
+def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core.semear(con, repo, [fase("a", lane="A", touches=["a.txt"]), fase("b", blocked_by=["a"])])
+    con.close()
+
+    async def implementar(s):
+        fila = dados(await s.call_tool("ready_work", {}))["fila"]
+        assert [x["fase"] for x in fila] == ["a"]
+        ini = dados(await s.call_tool("start_phase", {"phase_id": "a"}))
+        assert ini["env"]["S3_PREFIXO_CHAVES"] == "dev-g1" and ini["touches"] == ["a.txt"]
+        commitar(Path(ini["worktree"]), "a.txt")
+        pedido = dados(
+            await s.call_tool(
+                "request_review",
+                {"summary": "fiz a", "tests": "pytest: ok", "cwd": ini["worktree"]},
+            )
+        )
+        return pedido["review"]
+
+    review = conversar(repo, db, "g1", implementar)
+
+    async def revisar(s):
+        pend = dados(await s.call_tool("list_pending", {}))["reviews"]
+        assert [p["review"] for p in pend] == [review]
+        await s.call_tool("claim_review", {"review_id": review})
+        return await s.call_tool(
+            "submit_review",
+            {"review_id": review, "verdict": "blocked", "notes": "falta decidir X"},
+        )
+
+    assert dados(conversar(repo, db, "c1", revisar))["veredito"] == "blocked"
+
+    async def ler(s):
+        msgs = dados(await s.call_tool("inbox", {}))["mensagens"]
+        await s.call_tool("ack", {"review_id": review})
+        depois = dados(await s.call_tool("inbox", {}))["mensagens"]
+        return msgs, depois
+
+    msgs, depois = conversar(repo, db, "g1", ler)
+    assert msgs[0]["veredito"] == "blocked" and depois == []
+
+
+def test_trava_do_core_chega_ao_cliente_como_erro_legivel(repo, tmp_path):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core.semear(con, repo, [fase("a")])
+    con.close()
+
+    async def roteiro(s):
+        return await s.call_tool("request_review", {"summary": "x", "tests": "y", "cwd": str(repo)})
+
+    r = conversar(repo, db, "g1", roteiro)
+    assert r.is_error is True
+    assert "protegido ou de integração" in r.content[0].text
+
+
+def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
+    async def roteiro(s):
+        return await s.call_tool("status", {})
+
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "ponte.server"], env={"PONTE_DB": "x"}, cwd=RAIZ
+    )
+
+    async def rodar():
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            return await roteiro(s)
+
+    res = asyncio.run(rodar())
+    assert res.is_error is True and "PONTE_REPO e PONTE_AGENT" in res.content[0].text
+
+
+@pytest.mark.parametrize("campo", ["PONTE_REPO", "PONTE_AGENT"])
+def test_precisa_dos_dois(campo, repo, tmp_path):
+    async def roteiro(s):
+        return await s.call_tool("status", {})
+
+    env = {"PONTE_REPO": str(repo), "PONTE_AGENT": "g1", "PONTE_DB": str(tmp_path / "s.db")}
+    del env[campo]
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+    )
+
+    async def rodar():
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            return await roteiro(s)
+
+    assert asyncio.run(rodar()).is_error is True

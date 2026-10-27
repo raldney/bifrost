@@ -1,0 +1,166 @@
+"""Servidor MCP do ponte (stdio): casca fina sobre `ponte.core`, sem regra de negócio própria.
+
+Configuração pelo ambiente do cliente MCP (cada agente tem o seu):
+  PONTE_REPO   caminho do repositório alvo (obrigatório)
+  PONTE_AGENT  id do agente, por exemplo `gemini-1` ou `claude-1` (obrigatório)
+  PONTE_DB     caminho do banco (opcional; padrão `core.caminho_estado(repo)`)
+  PONTE_ADMIN  `1` expõe também `upsert_phase` (só para quem cadastra fases)
+
+O `user_ok` do merge de fase crítica NÃO é exposto aqui: um agente não pode se autorizar. Quem dá o
+ok é o usuário, pela CLI (`ponte submit --user-ok`).
+"""
+
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
+from sqlite3 import Connection
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from ponte import core
+
+INSTRUCOES = """Coordenação de fases entre agentes.
+Quem implementa: ready_work -> start_phase (devolve worktree, branch e o escopo `touches`) ->
+trabalhar só dentro do escopo -> commitar -> request_review (summary + tests) -> inbox até chegar
+o veredito -> ack.
+Quem revisa: list_pending -> claim_review -> submit_review.
+Nenhum agente faz merge: o dono do projeto mescla e o ponte verifica no git."""
+
+
+@contextmanager
+def _estado() -> Generator[tuple[Connection, Path, str]]:
+    """Abre o estado do agente. `ErroPonte` vira `ToolError`: no MCP 2.x qualquer outra exceção
+    chega ao cliente só como "Error executing tool", sem a mensagem da trava."""
+    con: Connection | None = None
+    try:
+        repo, agent = os.environ.get("PONTE_REPO"), os.environ.get("PONTE_AGENT")
+        if not repo or not agent:
+            raise core.ErroPonte("defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP")
+        caminho = Path(repo).resolve()
+        con = core.abrir(os.environ.get("PONTE_DB") or core.caminho_estado(caminho))
+        yield con, caminho, agent
+    except core.ErroPonte as e:
+        raise ToolError(str(e)) from e
+    finally:
+        if con is not None:
+            con.close()
+
+
+def criar_servidor() -> MCPServer:
+    server = MCPServer("ponte", instructions=INSTRUCOES)
+    _registrar_implementador(server)
+    _registrar_revisor(server)
+    if os.environ.get("PONTE_ADMIN") == "1":
+        _registrar_admin(server)
+    return server
+
+
+def _registrar_implementador(server: MCPServer) -> None:
+    @server.tool()
+    def ready_work() -> dict[str, Any]:
+        """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar uma fase destravada
+        (dependências mescladas, sem disputa de raia ou arquivos, dentro do limite de agentes)."""
+        with _estado() as (con, _repo, agent):
+            return core.ready_work(con, agent)
+
+    @server.tool()
+    def start_phase(phase_id: str) -> dict[str, Any]:
+        """Reserva a fase e cria o worktree a partir da base dela. Devolve branch, worktree,
+        escopo (`touches`), instruções e as variáveis de ambiente de isolamento."""
+        with _estado() as (con, repo, agent):
+            return core.start_phase(con, repo, agent, phase_id)
+
+    @server.tool()
+    def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
+        """Pede review da fase do branch em que o worktree está. `tests`: comandos rodados e
+        resultado. `cwd`: o worktree da fase (padrão: o diretório do servidor)."""
+        with _estado() as (con, _repo, agent):
+            return core.request_review(con, Path(cwd or os.getcwd()), agent, summary, tests)
+
+    @server.tool()
+    def inbox() -> dict[str, Any]:
+        """Vereditos ainda não confirmados. Ler não os remove; só o `ack`."""
+        with _estado() as (con, _repo, agent):
+            return {"mensagens": core.inbox(con, agent)}
+
+    @server.tool()
+    def ack(review_id: int) -> dict[str, Any]:
+        """Confirma a leitura do veredito de um review seu."""
+        with _estado() as (con, _repo, agent):
+            core.ack(con, agent, review_id)
+            return {"review": review_id, "confirmado": True}
+
+    @server.tool()
+    def status() -> dict[str, Any]:
+        """Visão geral: fases, status derivado, raias e agentes."""
+        with _estado() as (con, _repo, _agent):
+            return core.status(con)
+
+
+def _registrar_revisor(server: MCPServer) -> None:
+    @server.tool()
+    def list_pending() -> dict[str, Any]:
+        """Reviews esperando revisor, com resumo, arquivos e stat (nunca o diff inteiro)."""
+        with _estado() as (con, _repo, _agent):
+            return {"reviews": core.list_pending(con)}
+
+    @server.tool()
+    def claim_review(review_id: int) -> dict[str, Any]:
+        """Assume o review de forma atômica. Recusa se o revisor for o autor da fase."""
+        with _estado() as (con, _repo, agent):
+            core.claim_review(con, agent, review_id)
+            return {"review": review_id, "assumido_por": agent}
+
+    @server.tool()
+    def submit_review(
+        review_id: int,
+        verdict: str,
+        notes: str = "",
+        findings: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Veredito: `merged` (só vale se o head já estiver na base da fase), `changes_requested`
+        (exige findings com file, line, problem, expected) ou `blocked` (exige notes)."""
+        with _estado() as (con, repo, agent):
+            return core.submit_review(
+                con, repo, agent, review_id, verdict, notes=notes, findings=findings
+            )
+
+
+def _registrar_admin(server: MCPServer) -> None:
+    @server.tool()
+    def upsert_phase(  # noqa: PLR0913
+        id: str,
+        plan: str,
+        phase: str,
+        slug: str,
+        title: str,
+        instructions: str,
+        base_branch: str,
+        branch: str | None = None,
+        plan_path: str | None = None,
+        priority: int = 2,
+        critical: bool = False,
+        lane: str | None = None,
+        touches: list[str] | None = None,
+        blocked_by: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Cadastra ou atualiza uma fase e as dependências dela. Não altera o estado da fase."""
+        with _estado() as (con, _repo, _agent):
+            core.upsert_phase(
+                con, id, plan=plan, phase=phase, slug=slug, title=title,
+                instructions=instructions, base_branch=base_branch, branch=branch,
+                plan_path=plan_path, priority=priority, critical=critical, lane=lane,
+                touches=touches or [], blocked_by=blocked_by or [],
+            )  # fmt: skip
+            return {"fase": id}
+
+
+def main() -> None:
+    criar_servidor().run("stdio")
+
+
+if __name__ == "__main__":
+    main()

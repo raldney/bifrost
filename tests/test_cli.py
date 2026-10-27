@@ -1,0 +1,72 @@
+import json
+
+import pytest
+
+from ponte import cli, core
+from tests.conftest import commitar, git, mesclar
+
+T0 = 1_000_000.0
+
+
+def rodar(repo, db, *args):
+    return cli.main(["--repo", str(repo), "--db", str(db), *args])
+
+
+def seed_json(tmp_path, fases):
+    arq = tmp_path / "seed.json"
+    arq.write_text(json.dumps({"fases": fases}))
+    return str(arq)
+
+
+def fase(fid, **kw):
+    return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": fid,
+            "instructions": "x", "base_branch": "integ", **kw}  # fmt: skip
+
+
+def test_seed_status_e_export(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    sha = git(repo, "rev-parse", "origin/integ")
+    arq = seed_json(tmp_path, [fase("a", merged_sha=sha), fase("b", blocked_by=["a"])])
+    assert rodar(repo, db, "seed", arq) == 0
+    assert json.loads(capsys.readouterr().out)["mescladas_verificadas"] == ["a"]
+    assert rodar(repo, db, "status") == 0
+    assert json.loads(capsys.readouterr().out)["mescladas"] == "1/2"
+    saida = tmp_path / "grafo.jsonl"
+    assert rodar(repo, db, "export", "--out", str(saida)) == 0
+    assert [json.loads(x)["id"] for x in saida.read_text().splitlines()] == ["a", "b"]
+
+
+def test_erro_vira_codigo_1_e_mensagem_no_stderr(repo, tmp_path, capsys):
+    arq = seed_json(tmp_path, [fase("a", blocked_by=["z"])])
+    assert rodar(repo, tmp_path / "s.db", "seed", arq) == 1
+    assert "depende de 'z'" in capsys.readouterr().err
+
+
+def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core.semear(con, repo, [fase("a")])
+    d = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    commitar(wt, "Dockerfile")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    assert d["fase"] == "a" and r["criticidade"] == "critica"
+    mesclar(repo, "feat/t-a")
+    con.close()
+    assert rodar(repo, db, "claim", str(r["review"]), "--agent", "c1") == 0
+    capsys.readouterr()
+    sub = ["submit", str(r["review"]), "--agent", "c1", "--verdict", "merged"]
+    assert rodar(repo, db, *sub) == 1 and "user_ok" in capsys.readouterr().err
+    assert rodar(repo, db, *sub, "--user-ok") == 0
+    assert json.loads(capsys.readouterr().out)["veredito"] == "merged"
+
+
+def test_parser_exige_repo(monkeypatch, tmp_path):
+    monkeypatch.delenv("PONTE_REPO", raising=False)
+    assert cli.main(["--db", str(tmp_path / "s.db"), "status"]) == 1
+
+
+@pytest.mark.parametrize("comando", ["status", "pending"])
+def test_comandos_de_leitura_em_banco_vazio(repo, tmp_path, comando, capsys):
+    assert rodar(repo, tmp_path / "s.db", comando) == 0
+    assert capsys.readouterr().out.strip() in ("[]", '{\n  "mescladas": "0/0",\n  "fases": []\n}')
