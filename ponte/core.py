@@ -358,12 +358,16 @@ def ready_work(
     agent: str,
     agora: float | None = None,
     limite: int = LIMITE_AGENTES,
+    *,
+    renovar: bool = True,
 ) -> dict[str, Any]:
     """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar fase destravada (todas as
     dependências MERGED, sem disputa de raia ou de arquivos). A P2 traz no máximo uma fase por raia
-    e só as vagas que ainda cabem no limite de agentes em paralelo."""
+    e só as vagas que ainda cabem no limite de agentes em paralelo. `renovar=False` só consulta
+    (quem espera por fora não pode manter vivas as fases de outro agente)."""
     agora = _agora(agora)
-    _renovar(con, agent, agora)
+    if renovar:
+        _renovar(con, agent, agora)
     p1: list[dict[str, Any]] = []
     candidatas: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}

@@ -271,3 +271,39 @@ def test_wait_inbox_espera_veredito_sem_renovar_a_reserva_do_agente(repo, tmp_pa
     con = core.abrir(db)
     depois = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
     assert depois == antes  # esperar por fora não mantém viva a fase de outro agente
+
+
+def test_wait_ready_acorda_quando_surge_trabalho_novo_e_nao_renova_reserva(repo, tmp_path, capsys):
+    import threading
+
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    fase(con, "a", lane="A")
+    fase(con, "b", blocked_by=["a"], lane="B")
+    ag = time.time() - 120
+    core.start_phase(con, repo, "g1", "a", agora=ag)  # `a` ativa; `b` aguarda
+    antes = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
+    base = ["--repo", str(repo), "--db", str(db)]
+
+    def liberar():
+        time.sleep(0.4)
+        c2 = core.abrir(db)  # a dependência é mesclada: a fase `b` passa a estar pronta
+        c2.execute("UPDATE phases SET merged_sha='x' WHERE id='a'")
+        c2.close()
+
+    fio = threading.Thread(target=liberar)
+    fio.start()
+    inicio = time.time()
+    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "10", "--intervalo", "0.1"]) == 0
+    fio.join()
+    assert 0.3 < time.time() - inicio < 5
+    assert '"fase": "b"' in capsys.readouterr().out
+    assert con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0] == antes
+    con.close()
+
+
+def test_wait_ready_sem_trabalho_esgota_o_tempo(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    core.abrir(db).close()
+    base = ["--repo", str(repo), "--db", str(db)]
+    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "0.3", "--intervalo", "0.1"]) == 2

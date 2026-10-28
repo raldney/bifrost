@@ -89,8 +89,8 @@ def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     """Bloqueia até haver o que o chamador espera e imprime o achado (saída 0), ou até o tempo
     acabar (saída 2). Pensado para rodar em segundo plano: quando termina, quem o lançou é acordado.
     Só consulta; nunca renova reserva nem assume nada."""
-    if not args.reviews and not args.inbox:
-        raise core.ErroPonte("diga o que esperar: --reviews e/ou --inbox AGENTE")
+    if not args.reviews and not args.inbox and not args.ready:
+        raise core.ErroPonte("diga o que esperar: --reviews, --inbox AGENTE e/ou --ready AGENTE")
     limite = time.time() + args.timeout if args.timeout else None
     while True:
         achado: dict[str, Any] = {}
@@ -98,6 +98,8 @@ def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
             achado["reviews_pendentes"] = pendentes
         if args.inbox and (msgs := core.inbox(con, args.inbox, renovar=False)):
             achado["inbox"] = {args.inbox: msgs}
+        if args.ready and (fila := core.ready_work(con, args.ready, renovar=False)["fila"]):
+            achado["fila"] = {args.ready: fila}
         if achado:
             return achado
         if limite is not None and time.time() >= limite:
@@ -276,6 +278,7 @@ def montar_parser() -> argparse.ArgumentParser:
     )
     esp.add_argument("--reviews", action="store_true", help="espera um review pendente de revisor")
     esp.add_argument("--inbox", metavar="AGENTE", help="espera um veredito no inbox desse agente")
+    esp.add_argument("--ready", metavar="AGENTE", help="espera trabalho novo na fila desse agente")
     esp.add_argument("--timeout", type=float, default=0, help="segundos (0 = sem limite)")
     esp.add_argument("--intervalo", type=float, default=2.0, help="segundos entre consultas")
     w = sub.add_parser("watch", help="acompanha eventos (conexões, reviews); Ctrl+C sai")

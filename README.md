@@ -70,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 115 passando = instalação saudável
+uv run pytest -q                # 118 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -370,6 +370,7 @@ termina (é assim que o Claude Code é acordado):
 uv run python -m ponte --repo $R wait --reviews                  # até chegar um review pendente
 uv run python -m ponte --repo $R wait --inbox gemini-1           # até chegar um veredito para o gemini-1
 uv run python -m ponte --repo $R wait --reviews --timeout 1800   # com limite (saída 2 se nada chegar)
+uv run python -m ponte --repo $R wait --ready gemini-1               # até surgir trabalho novo na fila do agente
 ```
 
 Imprime o que achou (JSON) e sai com 0; com `--timeout`, sai com 2 se nada chegar. Só consulta: não assume
@@ -415,7 +416,7 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 
 `uv run python -m ponte [--repo R] [--db D] <comando>` (ou `PONTE_REPO` / `PONTE_DB`):
 `connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
-`status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out arquivo]`, `claim <review> --agent A`,
+`status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out arquivo]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
 ### Travas
@@ -497,7 +498,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 115 testes
+uv run pytest -q                                          # 118 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 
