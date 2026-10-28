@@ -307,3 +307,36 @@ def test_wait_ready_sem_trabalho_esgota_o_tempo(repo, tmp_path, capsys):
     core.abrir(db).close()
     base = ["--repo", str(repo), "--db", str(db)]
     assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "0.3", "--intervalo", "0.1"]) == 2
+
+
+def test_batimento_mantem_a_reserva_da_fase_de_quem_esta_vivo_mesmo_sem_chamar_ferramenta(
+    con, repo
+):
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    s = core.agent_connect(con, "g1", pid=os.getpid(), agora=T0)
+    depois = (
+        T0 + core.LEASE_FASE_S + 600
+    )  # passou mais que a reserva, sem nenhuma chamada de ferramenta
+    assert core.status_da_fase(con, "a", depois) == "ABANDONED"
+    core.agent_heartbeat(con, s, depois)
+    assert core.status_da_fase(con, "a", depois + 60) == "IN_PROGRESS"
+
+
+def test_sem_batimento_a_reserva_expira_e_batimento_de_outro_agente_nao_a_renova(con, repo):
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    outro = core.agent_connect(con, "g2", pid=os.getpid(), agora=T0)
+    depois = T0 + core.LEASE_FASE_S + 600
+    core.agent_heartbeat(con, outro, depois)  # g2 está vivo, mas a fase é do g1
+    assert core.status_da_fase(con, "a", depois + 60) == "ABANDONED"
+
+
+def test_batimento_de_sessao_encerrada_nao_renova_nada(con, repo):
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    s = core.agent_connect(con, "g1", pid=os.getpid(), agora=T0)
+    core.agent_disconnect(con, s, T0 + 5)
+    depois = T0 + core.LEASE_FASE_S + 600
+    core.agent_heartbeat(con, s, depois)
+    assert core.status_da_fase(con, "a", depois + 60) == "ABANDONED"

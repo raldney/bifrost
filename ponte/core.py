@@ -890,9 +890,19 @@ def agent_connect(  # noqa: PLR0913
 
 
 def agent_heartbeat(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
+    """Sinal de vida da sessão. Enquanto o servidor MCP do agente bate ponto, as fases que ele
+    reservou continuam dele: quem passa mais de 30 min implementando, sem chamar nenhuma ferramenta,
+    não pode ser dado como sumido. Se a sessão cair, os batimentos param e a reserva expira."""
+    agora = _agora(agora)
+    r = con.execute(
+        "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (sessao,)
+    ).fetchone()
+    if r is None:
+        return
+    con.execute("UPDATE agents SET last_seen=? WHERE session=?", (agora, sessao))
     con.execute(
-        "UPDATE agents SET last_seen=? WHERE session=? AND ended_at IS NULL",
-        (_agora(agora), sessao),
+        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL",
+        (agora + LEASE_FASE_S, r["agent"]),
     )
 
 

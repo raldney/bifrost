@@ -70,7 +70,7 @@ repositório alvo precisa ter `origin` configurado e a branch de integração cr
 ```bash
 cd ~/Projects/ponte
 uv sync --extra server          # instala o núcleo e o SDK MCP (mcp==2.3.0)
-uv run pytest -q                # 118 passando = instalação saudável
+uv run pytest -q                # 121 passando = instalação saudável
 ```
 
 O lançador `bin/ponte-server` é o que os clientes MCP executam. Ele roda de qualquer diretório e não precisa de
@@ -384,7 +384,7 @@ Gemini de forma confiável; o aviso ativo é o do `watch`, no seu terminal e no 
 **Adicionar ou alterar fases:** edite o JSON e rode o `seed` de novo (idempotente; não mexe no estado). Ou, com
 `PONTE_ADMIN=1`, use a ferramenta `upsert_phase`.
 
-**Agente sumiu no meio de uma fase:** depois de 30 min sem nenhuma chamada dele, a fase vira `ABANDONED` e
+**Agente sumiu no meio de uma fase:** a reserva (30 min) é renovada a cada chamada de ferramenta **e a cada batimento do servidor MCP dele** (a cada 20 s); então quem passa horas implementando sem chamar o `ponte` continua dono da fase. Quando a sessão cai os batimentos param, e 30 min depois a fase vira `ABANDONED` e
 reaparece no `ready_work` de outro agente como `assumir`. O worktree e o branch existentes são reaproveitados.
 
 **Fase não aparece no `ready_work`:** olhe o campo `aguardando`, que traz o motivo (`aguarda pjc-1.1`,
@@ -498,7 +498,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ```bash
 uv sync --extra server
-uv run pytest -q                                          # 118 testes
+uv run pytest -q                                          # 121 testes
 uv run ruff check . && uv run ruff format --check . && uv run pyright
 ```
 
