@@ -172,7 +172,7 @@ def test_sondar_sobe_o_servidor_de_verdade(repo, tmp_path):
     banco = tmp_path / "s.db"
     core.abrir(banco).close()
     v = conectar.sondar_servidor(repo, banco=banco)
-    assert v.ok and "12 ferramentas" in v.detalhe
+    assert v.ok and "14 ferramentas" in v.detalhe
 
 
 def test_sondar_reporta_falha_do_servidor(repo, tmp_path):

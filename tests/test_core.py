@@ -383,3 +383,75 @@ def test_approved_nao_destrava_quem_depende_so_o_merge(con, repo):
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
     assert core.bloqueios(con, "b", T0) == ["a"]
+
+
+# ── teto de rodadas, severidade e estatísticas ──────────────────────────────────────────────
+
+
+ACHADO = {"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+
+
+def devolver(con, repo, wt, rid, severidade=None):
+    core.claim_review(con, "c1", rid, T0)
+    f = {**ACHADO, **({"severity": severidade} if severidade else {})}
+    core.submit_review(con, repo, "c1", rid, "changes_requested", findings=[f], agora=T0)
+    commitar(wt, "a.txt", f"v{rid}\n")
+
+
+def test_teto_de_rodadas_recusa_o_review_e_liberar_rodada_abre_mais_uma(con, repo):
+    fase(con, "a")
+    wt, r = entregar(con, repo, "g1", "a")
+    for _ in range(core.MAX_RODADAS):
+        devolver(con, repo, wt, r["review"])
+        if _ < core.MAX_RODADAS - 1:
+            r = core.request_review(con, wt, "g1", "r", "t", agora=T0)
+    with pytest.raises(ErroPonte, match="teto de 3 devoluções"):
+        core.request_review(con, wt, "g1", "r", "t", agora=T0)
+    assert core.liberar_rodada(con, "a")["teto"] == 4
+    assert core.request_review(con, wt, "g1", "r", "t", agora=T0)["review"]
+
+
+def test_approved_recusa_achado_grave_e_aceita_menor(con, repo):
+    fase(con, "a")
+    _, r = entregar(con, repo, "g1", "a")
+    core.claim_review(con, "c1", r["review"], T0)
+    with pytest.raises(ErroPonte, match="approved recusado"):
+        core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
+                           findings=[{**ACHADO, "severity": "IMPORTANTE"}])  # fmt: skip
+    with pytest.raises(ErroPonte, match="severity 'X' inválida"):
+        core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
+                           findings=[{**ACHADO, "severity": "X"}])  # fmt: skip
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
+                       findings=[{**ACHADO, "severity": "MENOR"}])  # fmt: skip
+    assert core.status_da_fase(con, "a", T0) == "APPROVED"
+
+
+def test_severidade_pelo_prefixo_do_problema_quando_nao_ha_campo():
+    assert core.severidade_do_achado({"problem": "BLOQUEANTE: x"}) == "BLOQUEANTE"
+    assert core.severidade_do_achado({"problem": "menor: x"}) == "MENOR"
+    assert core.severidade_do_achado({"problem": "sem prefixo"}) == "IMPORTANTE"
+    assert core.severidade_do_achado({"problem": "x", "severity": "MENOR"}) == "MENOR"
+
+
+def test_stats_conta_devolucoes_e_achados_por_severidade(con, repo):
+    fase(con, "a")
+    wt, r = entregar(con, repo, "g1", "a")
+    devolver(con, repo, wt, r["review"], "BLOQUEANTE")
+    r2 = core.request_review(con, wt, "g1", "r", "t", agora=T0)
+    core.claim_review(con, "c1", r2["review"], T0)
+    core.submit_review(con, repo, "c1", r2["review"], "approved", agora=T0)
+    s = core.stats(con)["g1"]
+    assert (s["reviews"], s["devolvidos"], s["aprovados"], s["fases"]) == (2, 1, 1, 1)
+    assert s["achados"]["BLOQUEANTE"] == 1 and s["devolucoes_por_fase"] == 1.0
+
+
+def test_banco_antigo_sem_extra_rounds_e_migrado(tmp_path):
+    caminho = tmp_path / "velho.db"
+    import sqlite3 as _s
+
+    c = _s.connect(caminho)
+    c.executescript(core.ESQUEMA)
+    c.commit()
+    c.close()
+    con = core.abrir(caminho)
+    assert "extra_rounds" in {r["name"] for r in con.execute("PRAGMA table_info(phases)")}

@@ -48,6 +48,7 @@ def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_p
     assert set(tools) == {
         "ready_work", "start_phase", "request_review", "list_pending", "claim_review",
         "submit_review", "inbox", "ack", "status", "agents", "remember", "prime",
+        "whoami", "wait_for",
     }  # fmt: skip
     assert "user_ok" not in tools["submit_review"].input_schema["properties"]
     assert "upsert_phase" not in tools  # administrativo: só com PONTE_ADMIN=1
@@ -151,3 +152,24 @@ def test_precisa_dos_dois(campo, repo, tmp_path):
             return await roteiro(s)
 
     assert asyncio.run(rodar()).is_error is True
+
+
+def test_whoami_diz_quem_sou_e_expoe_as_ferramentas(repo, tmp_path):
+    async def roteiro(s):
+        return await s.call_tool("whoami", {})
+
+    d = dados(conversar(repo, tmp_path / "s.db", "g7", roteiro))
+    assert d["agente"] == "g7" and d["repo"] == str(repo)
+    assert {"ready_work", "whoami", "wait_for"} <= set(d["ferramentas"])
+    assert isinstance(d["codigo_mudou"], bool) and d["versao"]
+
+
+def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo, tmp_path):
+    async def roteiro(s):
+        ok = await s.call_tool("wait_for", {"what": "inbox", "timeout_s": 1})
+        ruim = await s.call_tool("wait_for", {"what": "xyz"})
+        return ok, " ".join(getattr(c, "text", "") for c in ruim.content)
+
+    ok, erro = conversar(repo, tmp_path / "s.db", "g7", roteiro)
+    assert dados(ok) == {"achou": False, "dados": []}
+    assert "deve ser 'inbox'" in erro

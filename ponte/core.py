@@ -27,6 +27,10 @@ LIMITE_AGENTES = 3
 BRANCHES_PROTEGIDAS = frozenset({"main", "master", "staging"})
 CAMINHOS_CRITICOS = ("backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py")
 VEREDITOS = frozenset({"approved", "merged", "changes_requested", "blocked"})
+INTEGRAR = Path("docs/plans/unidades/ferramentas/integrar.sh")
+MAX_RODADAS = 3  # devoluções (changes_requested) por fase antes de parar e chamar o dono
+SEVERIDADES = frozenset({"BLOQUEANTE", "IMPORTANTE", "MENOR"})
+GRAVES = frozenset({"BLOQUEANTE", "IMPORTANTE"})
 STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSAO_VENCIDA_S = 90  # sem batimento por tanto tempo, a sessão do agente é dada como perdida
 
@@ -122,7 +126,15 @@ def abrir(caminho: Path | str) -> sqlite3.Connection:
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     con.executescript(ESQUEMA)
+    _migrar(con)
     return con
+
+
+def _migrar(con: sqlite3.Connection) -> None:
+    """Colunas novas em bancos já existentes (o `CREATE TABLE IF NOT EXISTS` não as acrescenta)."""
+    colunas = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
+    if "extra_rounds" not in colunas:
+        con.execute("ALTER TABLE phases ADD COLUMN extra_rounds INTEGER NOT NULL DEFAULT 0")
 
 
 @contextmanager
@@ -520,6 +532,14 @@ def request_review(  # noqa: PLR0913
         raise ErroPonte(
             f"a fase '{f['id']}' está reservada para {f['claimed_by']}, não para {agent}"
         )
+    devolvidas = con.execute(
+        "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
+    ).fetchone()[0]
+    if devolvidas >= MAX_RODADAS + f["extra_rounds"]:
+        raise ErroPonte(
+            f"teto de {MAX_RODADAS + f['extra_rounds']} devoluções atingido em '{f['id']}': pare e "
+            f"relate ao dono; ele libera mais uma com `ponte liberar-rodada {f['id']}`"
+        )
     sujo = _git(cwd, "status", "--porcelain").stdout.strip()
     if sujo:
         raise ErroPonte("há arquivos sem commit; commite no branch antes do review:\n" + sujo)
@@ -615,11 +635,26 @@ def claim_review(
 def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     if not findings:
         raise ErroPonte("changes_requested exige `findings` não vazio")
+    return _checar_achados(findings)
+
+
+def _checar_achados(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for i, a in enumerate(findings):
         faltam = {"file", "line", "problem", "expected"} - set(a)
         if faltam:
             raise ErroPonte(f"finding {i} sem: {', '.join(sorted(faltam))}")
+        sev = a.get("severity")
+        if sev is not None and sev not in SEVERIDADES:
+            raise ErroPonte(f"finding {i}: severity '{sev}' inválida; use {sorted(SEVERIDADES)}")
     return findings
+
+
+def severidade_do_achado(a: dict[str, Any]) -> str:
+    """O campo `severity`; sem ele, o prefixo `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` do problema."""
+    if a.get("severity") in SEVERIDADES:
+        return str(a["severity"])
+    prefixo = str(a.get("problem", "")).split(":", 1)[0].strip().upper()
+    return prefixo if prefixo in SEVERIDADES else "IMPORTANTE"
 
 
 def _atualizar_base(repo: Path, base_branch: str) -> str | None:
@@ -654,6 +689,15 @@ def _checar_veredito(  # noqa: PLR0913
     """Exigências de cada veredito; devolve os achados a gravar (vazio se não houver)."""
     if verdict == "changes_requested":
         return _validar_achados(findings)
+    if verdict == "approved":
+        achados = _checar_achados(findings or [])
+        graves = [a for a in achados if severidade_do_achado(a) in GRAVES]
+        if graves:
+            raise ErroPonte(
+                f"approved recusado: {len(graves)} achado(s) BLOQUEANTE/IMPORTANTE em aberto; "
+                "use changes_requested ou rebaixe a severidade"
+            )
+        return achados
     if verdict == "blocked" and not notes.strip():
         raise ErroPonte("blocked exige `notes` com o motivo")
     if verdict == "merged":
@@ -765,6 +809,45 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
         "mescladas": f"{sum(1 for f in fases if f['status'] == 'MERGED')}/{len(fases)}",
         "fases": fases,
     }
+
+
+def liberar_rodada(con: sqlite3.Connection, fase_id: str, n: int = 1) -> dict[str, Any]:
+    """O dono autoriza `n` devoluções a mais na fase (passou do teto de `MAX_RODADAS`)."""
+    _fase(con, fase_id)
+    con.execute("UPDATE phases SET extra_rounds = extra_rounds + ? WHERE id=?", (n, fase_id))
+    f = _fase(con, fase_id)
+    return {"fase": fase_id, "teto": MAX_RODADAS + f["extra_rounds"]}
+
+
+def stats(con: sqlite3.Connection) -> dict[str, Any]:
+    """Números por agente (quem implementou): fases, reviews, devoluções, achados por severidade."""
+    agentes: dict[str, dict[str, Any]] = {}
+    for r in con.execute("SELECT * FROM reviews ORDER BY id").fetchall():
+        a = agentes.setdefault(
+            r["implemented_by"],
+            {"reviews": 0, "aprovados": 0, "devolvidos": 0, "bloqueados": 0, "fases": set(),
+             "achados": {"BLOQUEANTE": 0, "IMPORTANTE": 0, "MENOR": 0}},
+        )  # fmt: skip
+        a["reviews"] += 1
+        a["fases"].add(r["phase_id"])
+        v = r["verdict"]
+        a["aprovados"] += v in ("approved", "merged")
+        a["devolvidos"] += v == "changes_requested"
+        a["bloqueados"] += v == "blocked"
+        if v == "changes_requested":
+            for ach in json.loads(r["findings"] or "[]"):
+                a["achados"][severidade_do_achado(ach)] += 1
+    saida: dict[str, Any] = {}
+    for nome, a in sorted(agentes.items()):
+        fases = len(a.pop("fases"))
+        mescladas = con.execute(
+            "SELECT COUNT(DISTINCT p.id) FROM phases p JOIN reviews r ON r.phase_id=p.id"
+            " WHERE r.implemented_by=? AND p.merged_sha IS NOT NULL",
+            (nome,),
+        ).fetchone()[0]
+        por_fase = round(a["devolvidos"] / fases, 2) if fases else 0.0
+        saida[nome] = {**a, "fases": fases, "mescladas": mescladas, "devolucoes_por_fase": por_fase}
+    return saida
 
 
 # ── administração: merge já feito, exportação e seed ─────────────────────────────────────────

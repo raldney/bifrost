@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -12,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, memoria, plano
+from ponte import conectar, core, estado, memoria, plano
 from ponte.log import registrar
 
 
@@ -220,12 +221,81 @@ def _imprimir(dado: Any) -> None:
     print(json.dumps(dado, ensure_ascii=False, indent=2))  # noqa: T201
 
 
+def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    match args.comando:
+        case "liberar-rodada":
+            return core.liberar_rodada(con, args.fase, args.n)
+        case "stats":
+            return _stats(con)
+        case "merge":
+            return _mesclar(con, repo, args)
+        case _:
+            return _estado(con, repo, args)
+
+
+def _stats(con: sqlite3.Connection) -> Any:
+    s = core.stats(con)
+    cab = (
+        f"{'agente':14} {'fases':>5} {'mesc.':>5} {'reviews':>7} {'devolv.':>7} {'dev/fase':>8}"
+        "  BLOQ IMPORT MENOR"
+    )
+    print(cab)  # noqa: T201
+    for nome, a in s.items():
+        x = a["achados"]
+        print(  # noqa: T201
+            f"{nome:14} {a['fases']:>5} {a['mescladas']:>5} {a['reviews']:>7} {a['devolvidos']:>7} "
+            f"{a['devolucoes_por_fase']:>8}  "
+            f"{x['BLOQUEANTE']:>4} {x['IMPORTANTE']:>6} {x['MENOR']:>5}"
+        )
+    return None
+
+
+def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`ponte merge FASE`: roda o integrar.sh da fase APROVADA com o review certo."""
+    f = con.execute("SELECT * FROM phases WHERE id=?", (args.fase,)).fetchone()
+    if f is None:
+        raise core.ErroPonte(f"fase '{args.fase}' não existe")
+    st = core.status_da_fase(con, args.fase)
+    if st != "APPROVED":
+        raise core.ErroPonte(f"a fase {args.fase} está {st}; só APPROVED pode ser mesclada")
+    r = con.execute(
+        "SELECT id, criticality FROM reviews WHERE phase_id=? AND verdict='approved'"
+        " ORDER BY id DESC LIMIT 1",
+        (args.fase,),
+    ).fetchone()
+    if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
+        raise core.ErroPonte("fase crítica: o merge exige --user-ok (o OK do dono)")
+    m = re.fullmatch(r"feat/[a-z]+-(.+)", f["branch"])
+    if m is None:
+        raise core.ErroPonte(f"branch {f['branch']!r} fora do padrão feat/<plano>-<fase>")
+    script = Path(args.script) if args.script else repo / core.INTEGRAR
+    msg = args.mensagem or f"merge: UT {f['phase']} {f['title']}"
+    registrar(f"merge {args.fase}: {script.name} {m.group(1)} {r['id']}")
+    rc = subprocess.run(
+        [str(script), m.group(1), str(r["id"]), msg], cwd=repo, check=False
+    ).returncode
+    if rc != 0:
+        raise core.ErroPonte(f"o integrar.sh terminou com código {rc}")
+    return {"fase": args.fase, "review": r["id"], "merge": "ok"}
+
+
+def _estado(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    arquivo = Path(args.arquivo) if args.arquivo else repo / estado.ARQUIVO
+    if args.acao == "export":
+        n = estado.exportar(con, arquivo)
+        registrar(f"state: {n} linhas gravadas em {arquivo}")
+        return {"linhas": n, "arquivo": str(arquivo)}
+    novos = estado.importar(con, arquivo)
+    registrar(f"state: importado de {arquivo}: {novos}")
+    return novos
+
+
 def _servicos(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """plan e memória: comandos que trabalham sobre o banco e o repositório."""
     return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
 
 
-def _executar(args: argparse.Namespace) -> Any:
+def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
     repo = _repo(args)
     con = core.abrir(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
     try:
@@ -236,6 +306,8 @@ def _executar(args: argparse.Namespace) -> Any:
                 return _esperar(con, args)
             case "plan" | "remember" | "forget" | "prime":
                 return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
+            case "liberar-rodada" | "stats" | "merge" | "state":
+                return _extras(con, repo, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
                 return core.semear(con, repo, fases, fetch=not args.sem_fetch)
@@ -341,6 +413,22 @@ def montar_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", help="só no `index`: arquivo onde gravar o índice")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
+    lr = sub.add_parser(
+        "liberar-rodada", help="autoriza mais devoluções numa fase que bateu o teto"
+    )
+    lr.add_argument("fase")
+    lr.add_argument("--n", type=int, default=1)
+    sub.add_parser("stats", help="números por agente: fases, devoluções, achados por severidade")
+    mg = sub.add_parser("merge", help="roda o integrar.sh da fase APROVADA (acha o review)")
+    mg.add_argument("fase")
+    mg.add_argument("--script", help="caminho do integrar.sh (padrão: o do repositório)")
+    mg.add_argument("--mensagem")
+    mg.add_argument("--user-ok", action="store_true", help="OK do dono para fase crítica")
+    stt = sub.add_parser(
+        "state", help="espelho do estado em .ponte/estado.jsonl (retomar em outro PC)"
+    )
+    stt.add_argument("acao", choices=("export", "import"))
+    stt.add_argument("--arquivo")
     rm = sub.add_parser("remember", help="guarda um fato durável do projeto")
     rm.add_argument("texto")
     rm.add_argument("--tag", help="agrupa o fato no `prime` (ex.: decisao, preferencia)")

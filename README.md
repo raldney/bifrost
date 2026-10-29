@@ -564,3 +564,12 @@ Todo comando escreve linhas com hora no **stderr** (o stdout fica para o JSON e 
 O **servidor MCP** loga cada ferramenta chamada, com o agente, os parâmetros e um resumo do retorno (`mcp[gemini-1]: ready_work() -> fila=0 itens`), no stderr e em
 `~/.local/state/ponte/<repo>-<hash>/servidor.log` (o stderr some dentro da sessão do cliente). É o jeito de ver o que um agente está fazendo: `tail -f` nesse arquivo.
 `PONTE_LOG_ARQUIVO` troca o arquivo; `PONTE_SILENCIO=1` desliga tudo (os testes usam).
+
+## Novidades (29/10/2026)
+
+- **Teto de rodadas no próprio ponte:** `request_review` recusa depois de 3 devoluções (`changes_requested`) da mesma fase e manda parar e relatar ao dono. `ponte liberar-rodada <fase> [--n 1]` autoriza mais uma (o teto fica em `phases.extra_rounds`; bancos antigos são migrados sozinhos).
+- **Severidade nos achados:** `findings[].severity` (`BLOQUEANTE`, `IMPORTANTE`, `MENOR`). Sem o campo, vale o prefixo do `problem` (`"BLOQUEANTE: ..."`). `approved` é **recusado** se houver achado BLOQUEANTE ou IMPORTANTE.
+- **`ponte stats`:** por agente: fases, mescladas, reviews, devoluções, devoluções por fase e achados por severidade. É a nota objetiva de cada agente.
+- **`ponte merge <fase>`:** roda o `integrar.sh` da fase `APPROVED` com o review certo (sem digitar sufixo nem id). Fase crítica exige `--user-ok`.
+- **`ponte state export|import`:** espelha fases, dependências e reviews em `.ponte/estado.jsonl` (versione no git) para retomar em outro computador; `import` só acrescenta e traz o `merged_sha` que faltava.
+- **Ferramentas MCP novas:** `whoami` (agente, repo, versão do código, ferramentas expostas e se o servidor está desatualizado) e `wait_for(what, timeout_s)` (`inbox`, `fila` ou `reviews`; até 25 s por chamada, repita se `achou` for falso). Toda resposta de ferramenta ganha um `aviso` quando o código do ponte mudou depois que o servidor subiu ("reinicie a sessão").

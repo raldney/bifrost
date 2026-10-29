@@ -18,6 +18,8 @@ ok é o usuário, pela CLI (`ponte submit --user-ok`).
 
 import functools
 import os
+import subprocess
+import time
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
@@ -95,6 +97,30 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
         con.close()
 
 
+_INICIO = time.time()
+_FERRAMENTAS: list[str] = []
+_AVISO_REINICIAR = (
+    "o código do ponte mudou depois que este servidor subiu: reinicie a sessão do cliente "
+    "para carregar as ferramentas novas"
+)
+
+
+def _codigo_mudou() -> bool:
+    """Algum .py do ponte foi alterado depois que este processo começou (servidor desatualizado)."""
+    try:
+        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _INICIO
+    except OSError:
+        return False
+
+
+def _versao_do_codigo() -> str:
+    r = subprocess.run(
+        ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    return r.stdout.strip() or "?"
+
+
 def _resumo(valor: Any) -> str:
     """Uma linha do que a ferramenta devolveu, para o log (sem despejar o conteúdo inteiro)."""
     if isinstance(valor, dict):
@@ -114,6 +140,8 @@ def _com_log(server: MCPServer) -> None:
         deco = registrar_tool(*a, **k)
 
         def embrulho(fn: Any) -> Any:
+            _FERRAMENTAS.append(fn.__name__)
+
             @functools.wraps(fn)
             def chamada(*args: Any, **kw: Any) -> Any:
                 quem = os.environ.get("PONTE_AGENT", "?")
@@ -124,6 +152,11 @@ def _com_log(server: MCPServer) -> None:
                     registrar(f"  {fn.__name__} FALHOU: {e}", quem=f"mcp[{quem}]")
                     raise
                 registrar(f"  {fn.__name__} -> {_resumo(r)}", quem=f"mcp[{quem}]")
+                if _codigo_mudou():
+                    if isinstance(r, dict):
+                        r = {**r, "aviso": _AVISO_REINICIAR}
+                    elif isinstance(r, str):
+                        r = f"{r}\n\nAVISO: {_AVISO_REINICIAR}"
                 return r
 
             return deco(chamada)
@@ -139,6 +172,7 @@ def criar_servidor() -> MCPServer:
     _registrar_implementador(server)
     _registrar_revisor(server)
     _registrar_memoria(server)
+    _registrar_diagnostico(server)
     if os.environ.get("PONTE_ADMIN") == "1":
         _registrar_admin(server)
     return server
@@ -191,6 +225,40 @@ def _registrar_implementador(server: MCPServer) -> None:
         o revisor ou o implementador está de pé antes de pedir algo a ele."""
         with _estado() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
+
+
+def _registrar_diagnostico(server: MCPServer) -> None:
+    @server.tool()
+    def whoami() -> dict[str, Any]:
+        """Quem sou eu para o ponte: agente, repositório, versão do código, se o servidor está
+        desatualizado (reinicie a sessão) e as ferramentas que este servidor expõe."""
+        with _estado() as (_con, repo, agent):
+            return {
+                "agente": agent, "repo": str(repo), "versao": _versao_do_codigo(),
+                "iniciado_em": time.strftime("%H:%M:%S", time.localtime(_INICIO)),
+                "codigo_mudou": _codigo_mudou(), "ferramentas": sorted(_FERRAMENTAS),
+            }  # fmt: skip
+
+    @server.tool()
+    def wait_for(what: str, timeout_s: int = 20) -> dict[str, Any]:
+        """Espera (até `timeout_s`, no máximo 25) por `inbox` (veredito para mim), `fila` (trabalho
+        novo para mim) ou `reviews` (review pendente para revisar). Devolve {achou, dados}. Se
+        `achou` for falso, chame de novo: o limite é curto porque o cliente MCP corta chamadas
+        longas (30 s). Só consulta; nunca renova reserva nem assume nada."""
+        if what not in ("inbox", "fila", "reviews"):
+            raise ToolError("what deve ser 'inbox', 'fila' ou 'reviews'")
+        limite = time.time() + max(1, min(timeout_s, 25))
+        with _estado() as (con, _repo, agent):
+            while True:
+                if what == "inbox":
+                    dados: Any = core.inbox(con, agent, renovar=False)
+                elif what == "fila":
+                    dados = core.ready_work(con, agent, renovar=False)["fila"]
+                else:
+                    dados = core.list_pending(con)
+                if dados or time.time() >= limite:
+                    return {"achou": bool(dados), "dados": dados}
+                time.sleep(2)
 
 
 def _registrar_memoria(server: MCPServer) -> None:
