@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import autorevisor, conectar, core, memoria, plano
+from ponte import conectar, core, memoria, plano
 from ponte.log import registrar
 
 
@@ -221,14 +221,7 @@ def _imprimir(dado: Any) -> None:
 
 
 def _servicos(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    """plan, memória e revisor automático: comandos que trabalham sobre o banco e o repositório."""
-    if args.comando == "autorevisor":
-        return autorevisor.rodar(
-            con, repo, agente=args.agente, modelo=args.modelo, intervalo=args.intervalo,
-            max_rodadas=args.max_rodadas, orcamento_review=args.orcamento_review,
-            orcamento_total=args.orcamento_total, uma_vez=args.uma_vez, dry_run=args.dry_run,
-            extras=frozenset(args.rodada_extra), mesclar_aprovadas=args.merge,
-        )  # fmt: skip
+    """plan e memória: comandos que trabalham sobre o banco e o repositório."""
     return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
 
 
@@ -361,30 +354,6 @@ def montar_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", help="só no `index`: arquivo onde gravar o índice")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
-    ar = sub.add_parser(
-        "autorevisor", help="revisa sozinho os reviews pendentes (claude -p) e grava o veredito"
-    )
-    ar.add_argument(
-        "--agente", default="claude-1", help="quem assina o veredito (o do integrar.sh)"
-    )
-    ar.add_argument("--modelo", default="sonnet", help="só Sonnet ou Haiku (regra do projeto)")
-    ar.add_argument("--intervalo", type=int, default=20)
-    ar.add_argument(
-        "--max-rodadas", type=int, default=3, help="devoluções por fase antes de blocked"
-    )
-    ar.add_argument("--orcamento-review", type=float, default=2.0, help="US$ por review")
-    ar.add_argument("--orcamento-total", type=float, default=15.0, help="US$ nesta execução")
-    ar.add_argument("--uma-vez", action="store_true", help="revisa o que há e sai")
-    ar.add_argument(
-        "--rodada-extra", action="append", default=[], metavar="FASE",
-        help="autoriza uma devolução a mais nessa fase (ex.: pjc-2.3), repetível",
-    )  # fmt: skip
-    ar.add_argument(
-        "--merge",
-        action="store_true",
-        help="roda o integrar.sh das fases aprovadas (delegação do dono; fase crítica nunca)",
-    )
-    ar.add_argument("--dry-run", action="store_true", help="só mostra o que faria")
     rm = sub.add_parser("remember", help="guarda um fato durável do projeto")
     rm.add_argument("texto")
     rm.add_argument("--tag", help="agrupa o fato no `prime` (ex.: decisao, preferencia)")

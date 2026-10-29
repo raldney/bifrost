@@ -564,14 +564,3 @@ Todo comando escreve linhas com hora no **stderr** (o stdout fica para o JSON e 
 O **servidor MCP** loga cada ferramenta chamada, com o agente, os parâmetros e um resumo do retorno (`mcp[gemini-1]: ready_work() -> fila=0 itens`), no stderr e em
 `~/.local/state/ponte/<repo>-<hash>/servidor.log` (o stderr some dentro da sessão do cliente). É o jeito de ver o que um agente está fazendo: `tail -f` nesse arquivo.
 `PONTE_LOG_ARQUIVO` troca o arquivo; `PONTE_SILENCIO=1` desliga tudo (os testes usam).
-
-## Revisor automático (`ponte autorevisor`)
-
-Espera reviews pendentes, assume cada um como `claude-1` e revisa com `claude -p --model sonnet` (prompt adversarial: testes, mutações numa cópia descartável, escopo, dado pessoal), grava o veredito e, com `--merge`, roda o `integrar.sh` das aprovadas.
-Guardas no código, não no revisor: nunca grava `merged` sozinho (só via `integrar.sh`, e só com `--merge`); `approved` com achado BLOQUEANTE/IMPORTANTE vira `changes_requested`; depois de `--max-rodadas` (3) devoluções da mesma fase grava `blocked` (use `--rodada-extra FASE` para
-autorizar mais uma); resposta sem o bloco JSON final não grava nada; fase crítica nunca é mesclada; o merge que falha para o loop. Orçamento: `--orcamento-review` (US$ 2) e `--orcamento-total` (US$ 15). A saída bruta de cada revisão fica em `~/.local/state/ponte/<repo>/autorevisor/review-<id>.md`.
-
-```bash
-ponte autorevisor --dry-run --uma-vez          # mostra o que faria
-ponte autorevisor --merge --rodada-extra pjc-2.3
-```
