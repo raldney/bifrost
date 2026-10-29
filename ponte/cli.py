@@ -225,7 +225,7 @@ def _servicos(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> 
     return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
 
 
-def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
+def _executar(args: argparse.Namespace) -> Any:
     repo = _repo(args)
     con = core.abrir(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
     try:
