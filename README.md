@@ -120,7 +120,7 @@ ponte plan show docs/plans/unidades        # só imprime a tabela de estado
 Campos do front matter: `id` e `titulo` (obrigatórios), `raia`, `prioridade` (1 primeiro), `depende_de`, `toca`
 (padrões de arquivo que a fase pode alterar), `branch`, `critica`, `plano`, `absorve`.
 
-**Specs (`--specs DIR`):** `SPEC-*.md` com o mesmo front matter. A spec manda na ficha de mesmo `id` e, com
+**Specs (`--specs DIR`, ou descobertas sozinhas em `docs/specs/<área>/` ao lado de `docs/plans`):** `SPEC-*.md` com o mesmo front matter. A spec manda na ficha de mesmo `id` e, com
 `absorve = ["pjc-1.6"]`, cobre outras unidades: as absorvidas saem da fila e da tabela (a dona aparece como
 `1.5 (+1.6)`), e quem dependia delas passa a depender da dona. Duas specs que se absorvem são erro.
 

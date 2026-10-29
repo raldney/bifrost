@@ -103,6 +103,17 @@ def _natural(texto: str) -> list[tuple[int, str]]:
     return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", texto) if p]
 
 
+def descobrir_specs(diretorio: Path) -> list[Path]:
+    """As pastas de specs ao lado do plano: `docs/plans/unidades` -> `docs/specs/<área>/`.
+
+    Sem isso, um `plan sync docs/plans/unidades` sem `--specs` traria de volta as fichas antigas
+    (já absorvidas) como fases da fila."""
+    raiz = diretorio.resolve().parent.parent / "specs"
+    if not raiz.is_dir():
+        return []
+    return sorted(p for p in raiz.iterdir() if p.is_dir() and any(p.glob("SPEC-*.md")))
+
+
 def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
     fichas = [f for a in arquivos if (f := ler_ficha(a)) is not None]
     vistos: dict[str, Path] = {}

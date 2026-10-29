@@ -123,7 +123,8 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             return {"indice": args.out}
         print(texto)  # noqa: T201
         return None
-    fichas = plano.ler_fichas(Path(args.dir), [Path(d) for d in args.specs or ()])
+    specs = [Path(d) for d in args.specs or ()] or plano.descobrir_specs(Path(args.dir))
+    fichas = plano.ler_fichas(Path(args.dir), specs)
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
         if args.prune:  # antes do sync: o sync recria as dependências do que sobrou

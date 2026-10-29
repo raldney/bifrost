@@ -274,3 +274,13 @@ def test_podar_preserva_fase_reservada_e_mesclada(con, repo, docs):
     con.execute("UPDATE phases SET merged_sha='abc' WHERE id='pjc-a'")
     core.start_phase(con, repo, "g1", "pjc-b", agora=1_000_000.0, fetch=False)
     assert plano.podar(con, plano.ler_fichas(docs), agora=1_000_000.0) == []
+
+
+def test_descobrir_specs_acha_as_pastas_de_area_ao_lado_do_plano(tmp_path):
+    unidades = tmp_path / "docs" / "plans" / "unidades"
+    unidades.mkdir(parents=True)
+    (tmp_path / "docs" / "specs" / "pjc").mkdir(parents=True)
+    (tmp_path / "docs" / "specs" / "pjc" / "SPEC-1.md").write_text("x")
+    (tmp_path / "docs" / "specs" / "vazia").mkdir()
+    assert plano.descobrir_specs(unidades) == [tmp_path / "docs" / "specs" / "pjc"]
+    assert plano.descobrir_specs(tmp_path / "outro" / "a") == []
