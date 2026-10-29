@@ -20,6 +20,7 @@ import re
 import sqlite3
 import time
 import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -44,6 +45,11 @@ _SELO = {
 }
 
 
+def _curto(id_: str) -> str:
+    """O id sem o prefixo do plano (`pjc-1.4` -> `1.4`), seja qual for o plano."""
+    return id_.split("-", 1)[-1]
+
+
 @dataclass(frozen=True, slots=True)
 class Ficha:
     arquivo: Path
@@ -60,11 +66,7 @@ class Ficha:
 
     @property
     def fase(self) -> str:
-        return (
-            self.id.removeprefix("pjc-")
-            if self.id.startswith("pjc-")
-            else self.id.split("-", 1)[-1]
-        )
+        return _curto(self.id)
 
 
 def ler_ficha(arquivo: Path) -> Ficha | None:
@@ -111,7 +113,7 @@ def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
     return fichas
 
 
-def ler_fichas(diretorio: Path, specs: Path | None = None) -> list[Ficha]:
+def ler_fichas(diretorio: Path, specs: Path | Sequence[Path] | None = None) -> list[Ficha]:
     """As unidades do plano em ordem natural: fichas `ut-*.md` e, se houver, specs `SPEC-*.md`.
 
     A spec manda na ficha de mesmo id e **absorve** outras unidades: as absorvidas saem da fila
@@ -119,8 +121,8 @@ def ler_fichas(diretorio: Path, specs: Path | None = None) -> list[Ficha]:
     diretório é erro.
     """
     fichas = {f.id: f for f in _ler_arquivos(sorted(diretorio.glob("ut-*.md")))}
-    if specs is not None:
-        fichas.update({f.id: f for f in _ler_arquivos(sorted(specs.glob("SPEC-*.md")))})
+    for pasta in [specs] if isinstance(specs, Path) else (specs or ()):
+        fichas.update({f.id: f for f in _ler_arquivos(sorted(pasta.glob("SPEC-*.md")))})
     dona = {a: f.id for f in fichas.values() for a in f.absorve}
     for a, d in dona.items():
         if d in dona or a == d:
@@ -187,7 +189,7 @@ def _estado(con: sqlite3.Connection, ficha: Ficha, agora: float) -> str:
         return _SELO[st]
     pendentes = core.bloqueios(con, ficha.id, agora)
     if pendentes:
-        return "🔒 aguarda " + ", ".join(p.removeprefix("pjc-") for p in pendentes)
+        return "🔒 aguarda " + ", ".join(_curto(p) for p in pendentes)
     return "⏳ na fila"
 
 
@@ -196,9 +198,9 @@ def tabela(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = N
     t = time.time() if agora is None else agora
     linhas = ["| Estado | UT | Título | Raia | Depende de | Ficha |", "|---|---|---|---|---|---|"]
     for f in fichas:
-        deps = ", ".join(d.removeprefix("pjc-") for d in f.depende_de) or "-"
+        deps = ", ".join(_curto(d) for d in f.depende_de) or "-"
         rel = _relativo(f.arquivo)
-        fase = f.fase + "".join(f" (+{a.removeprefix('pjc-')})" for a in f.absorve)
+        fase = f.fase + "".join(f" (+{_curto(a)})" for a in f.absorve)
         linhas.append(
             f"| {_estado(con, f, t)} | {fase} | {f.titulo} | {f.raia or '-'} | {deps} | `{rel}` |"
         )
@@ -221,3 +223,31 @@ def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
         return False
     plano_md.write_text(novo, encoding="utf-8")
     return True
+
+
+_ESTADO_SPEC = re.compile(r"^\|\s*\*\*Estado\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
+
+
+def indice(con: sqlite3.Connection, raiz: Path, agora: float | None = None) -> str:
+    """O índice de todas as specs de `raiz/<área>/SPEC-*.md`: área, estado da spec e da fase."""
+    t = time.time() if agora is None else agora
+    linhas = [
+        "| Área | Spec | Título | Estado da spec | Fase no ponte | Absorve |",
+        "|---|---|---|---|---|---|",
+    ]
+    total = 0
+    for pasta in sorted(p for p in raiz.iterdir() if p.is_dir()):
+        for arq in sorted(pasta.glob("SPEC-*.md"), key=lambda a: _natural(a.stem)):
+            f = ler_ficha(arq)
+            if f is None:
+                continue
+            m = _ESTADO_SPEC.search(arq.read_text(encoding="utf-8"))
+            ficha = replace(f, arquivo=arq)
+            linhas.append(
+                f"| {pasta.name} | [{arq.stem}]({pasta.name}/{arq.name}) | {f.titulo} | "
+                f"{m.group(1) if m else '-'} | {_estado(con, ficha, t)} | "
+                f"{', '.join(_curto(a) for a in f.absorve) or '-'} |"
+            )
+            total += 1
+    linhas += ["", f"_{total} specs._"]
+    return "\n".join(linhas)

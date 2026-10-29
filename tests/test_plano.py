@@ -224,3 +224,29 @@ def test_tabela_mostra_as_absorvidas_na_dona(docs, tmp_path):
     spec(s, "1.4", id='"pjc-1.4"', titulo='"Pontos"', absorve='["pjc-9"]')
     con = core.abrir(tmp_path / "x.db")
     assert "1.4 (+9)" in plano.tabela(con, plano.ler_fichas(docs, s))
+
+
+def test_varias_pastas_de_specs_e_prefixos_diferentes(docs, tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(), b.mkdir()
+    spec(a, "1.4", id='"pjc-1.4"', titulo='"Pontos"')
+    spec(b, "1.1", id='"ocr-1.1"', titulo='"OCR"', depende_de='["pjc-1.4"]')
+    fichas = plano.ler_fichas(docs, [a, b])
+    assert {f.id for f in fichas} == {"pjc-0.1", "pjc-1.4", "pjc-9", "ocr-1.1"}
+    con = core.abrir(tmp_path / "x.db")
+    t = plano.tabela(con, fichas)
+    assert "| 1.1 | OCR |" in t and "| 1.4 |" in t
+
+
+def test_indice_lista_as_specs_de_todas_as_areas(tmp_path):
+    raiz = tmp_path / "specs"
+    for area, id_ in (("pjc", "pjc-1.4"), ("ocr", "ocr-1.1")):
+        (raiz / area).mkdir(parents=True)
+        spec(raiz / area, id_.split("-")[1], id=f'"{id_}"', titulo=f'"T {area}"')
+        (raiz / area / f"SPEC-{id_.split('-')[1]}.md").write_text(
+            f'+++\nid = "{id_}"\ntitulo = "T {area}"\n+++\n\n| **Estado** | aprovada |\n'
+        )
+    con = core.abrir(tmp_path / "x.db")
+    t = plano.indice(con, raiz)
+    assert "| ocr | [SPEC-1.1](ocr/SPEC-1.1.md) | T ocr | aprovada |" in t
+    assert "| pjc | [SPEC-1.4]" in t and "_2 specs._" in t

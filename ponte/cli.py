@@ -111,9 +111,19 @@ class _TempoEsgotado(Exception):
     """O `wait` chegou ao fim do tempo sem achar nada (saída 2, não é erro)."""
 
 
+_CABECALHO_INDICE = "# Índice de specs\n\nGerado por `ponte plan index`; não edite à mão.\n\n"
+
+
 def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`plan sync`: as fichas do plano viram a fila e o estado volta para a tabela do plano."""
-    fichas = plano.ler_fichas(Path(args.dir), Path(args.specs) if args.specs else None)
+    if args.acao == "index":
+        texto = plano.indice(con, Path(args.dir))
+        if args.out:
+            Path(args.out).write_text(_CABECALHO_INDICE + texto + "\n", encoding="utf-8")
+            return {"indice": args.out}
+        print(texto)  # noqa: T201
+        return None
+    fichas = plano.ler_fichas(Path(args.dir), [Path(d) for d in args.specs or ()])
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
         resumo = plano.sincronizar(
@@ -264,9 +274,16 @@ def montar_parser() -> argparse.ArgumentParser:
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
     pl = sub.add_parser("plan", help="o plano como fonte da fila (fichas ut-*.md com front matter)")
-    pl.add_argument("acao", choices=("sync", "show"), help="sync: fichas -> fila e estado -> plano")
-    pl.add_argument("dir", help="diretório das fichas (ut-*.md)")
-    pl.add_argument("--specs", help="diretório das specs (SPEC-*.md): mandam na ficha e absorvem")
+    pl.add_argument(
+        "acao",
+        choices=("sync", "show", "index"),
+        help="sync: fichas -> fila e estado -> plano; index: índice de todas as specs",
+    )
+    pl.add_argument("dir", help="diretório das fichas (ut-*.md); no `index`, a raiz das specs")
+    pl.add_argument(
+        "--specs", action="append", help="pasta de specs (SPEC-*.md), repetível: mandam na ficha"
+    )
+    pl.add_argument("--out", help="só no `index`: arquivo onde gravar o índice")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
     cx = sub.add_parser("connect", help="registra o ponte nos clientes MCP instalados")

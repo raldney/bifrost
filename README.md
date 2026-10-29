@@ -125,8 +125,13 @@ Campos do front matter: `id` e `titulo` (obrigatórios), `raia`, `prioridade` (1
 `1.5 (+1.6)`), e quem dependia delas passa a depender da dona. Duas specs que se absorvem são erro.
 
 ```bash
-ponte plan sync docs/plans/unidades --specs docs/specs/pjc --plan docs/plans/meu-plano.md --base-branch refactor/x
+ponte plan sync docs/plans/unidades --specs docs/specs/pjc --specs docs/specs/ocr --plan docs/plans/meu-plano.md --base-branch staging
 ```
+
+`--specs` é repetível e o prefixo do `id` define o plano (`pjc-1.4`, `ocr-2.1`): a tabela mostra o id sem prefixo.
+
+**Índice de todas as specs:** `ponte plan index docs/specs --out docs/specs/INDEX.md` varre `docs/specs/<área>/SPEC-*.md`
+e lista área, título, o campo `| **Estado** |` da spec e o estado da fase no ponte. É gerado: não edite à mão.
 
 ### 3.1 Alternativa antiga: seed em JSON
 
