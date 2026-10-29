@@ -227,6 +227,7 @@ def rodar(  # noqa: PLR0913
 ) -> list[dict[str, Any]]:  # fmt: skip
     saida_dir = core.caminho_estado(repo).parent / "autorevisor"
     gasto, resultados, falhas = 0.0, [], {}
+    ultimo_batimento = time.time()
     registrar(
         f"autorevisor: agente {agente}, modelo {modelo}, orçamento US$ {orcamento_total}, teto {max_rodadas} rodadas, consulta a cada {intervalo}s",
         quem="autorevisor",
@@ -267,4 +268,10 @@ def rodar(  # noqa: PLR0913
                     return resultados
         if uma_vez:
             return resultados
+        if time.time() - ultimo_batimento >= 60:
+            ultimo_batimento = time.time()
+            registrar(
+                f"vivo: nenhum review pendente (revisados {len(resultados)}, gasto US$ {gasto:.2f})",
+                quem="autorevisor",
+            )
         dormir(intervalo)
