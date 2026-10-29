@@ -295,3 +295,14 @@ def test_sync_informa_novas_e_atualizadas(con, repo, docs):
     )
     r3 = plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
     assert r3["atualizadas"] == ["pjc-9"]
+
+
+def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
+    from tests.test_core import T0, entregar
+
+    fichas = plano.ler_fichas(docs)
+    plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
+    _, r = entregar(con, repo, "g1", "pjc-0.1")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    assert "aprovada" in plano.tabela(con, fichas, T0)

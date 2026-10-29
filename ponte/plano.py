@@ -41,6 +41,7 @@ _SELO = {
     "MERGED": "✅ mesclada",
     "IN_PROGRESS": "🔄 em andamento",
     "IN_REVIEW": "👀 em review",
+    "APPROVED": "☑️ aprovada (aguarda merge)",
     "CHANGES_REQUESTED": "🔁 em correção",
     "BLOCKED": "⛔ bloqueada",
     "ABANDONED": "♻️ abandonada",
