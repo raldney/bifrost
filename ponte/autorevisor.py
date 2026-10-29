@@ -52,7 +52,13 @@ Executar = Callable[[Sequence[str], Path, int], tuple[int, str]]
 
 def executar_real(cmd: Sequence[str], cwd: Path, timeout: int) -> tuple[int, str]:
     r = subprocess.run(
-        list(cmd), cwd=cwd, capture_output=True, text=True, check=False, timeout=timeout
+        list(cmd),
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+        stdin=subprocess.DEVNULL,
     )
     return r.returncode, r.stdout or r.stderr
 
