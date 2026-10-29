@@ -234,19 +234,6 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
                 return _leitura(con, args)
             case "wait":
                 return _esperar(con, args)
-            case "autorevisor":
-                return autorevisor.rodar(
-                    con,
-                    repo,
-                    agente=args.agente,
-                    modelo=args.modelo,
-                    intervalo=args.intervalo,
-                    max_rodadas=args.max_rodadas,
-                    orcamento_review=args.orcamento_review,
-                    orcamento_total=args.orcamento_total,
-                    uma_vez=args.uma_vez,
-                    dry_run=args.dry_run,
-                )
             case "plan" | "remember" | "forget" | "prime":
                 return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
             case "seed":
