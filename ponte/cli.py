@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, plano
+from ponte import conectar, core, memoria, plano
 
 
 def _terminal_interativo() -> bool:
@@ -144,6 +144,21 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
     return None
 
 
+def _memoria(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`remember`/`forget`/`prime`: a memória durável, espelhada em `.ponte/memoria.jsonl`."""
+    memoria.sincronizar(con, repo)
+    if args.comando == "prime":
+        print(memoria.prime(con, repo))  # noqa: T201
+        return None
+    if args.comando == "remember":
+        mid = memoria.lembrar(con, args.texto, tag=args.tag, autor=os.environ.get("PONTE_AGENT"))
+    else:
+        memoria.esquecer(con, args.id)
+        mid = args.id
+    memoria.sincronizar(con, repo)
+    return {"id": mid, "arquivo": str(memoria.ARQUIVO)}
+
+
 def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     match args.comando:
         case "status":
@@ -183,8 +198,8 @@ def _executar(args: argparse.Namespace) -> Any:
                 return _leitura(con, args)
             case "wait":
                 return _esperar(con, args)
-            case "plan":
-                return _plano(con, repo, args)
+            case "plan" | "remember" | "forget" | "prime":
+                return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
                 return core.semear(con, repo, fases, fetch=not args.sem_fetch)
@@ -286,6 +301,12 @@ def montar_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", help="só no `index`: arquivo onde gravar o índice")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
+    rm = sub.add_parser("remember", help="guarda um fato durável do projeto")
+    rm.add_argument("texto")
+    rm.add_argument("--tag", help="agrupa o fato no `prime` (ex.: decisao, preferencia)")
+    fg = sub.add_parser("forget", help="apaga um fato (o id aparece no `prime`)")
+    fg.add_argument("id")
+    sub.add_parser("prime", help="imprime a memória e o estado da fila para abrir uma sessão")
     cx = sub.add_parser("connect", help="registra o ponte nos clientes MCP instalados")
     cx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repetível")
     cx.add_argument("--agent", help="id do agente (só com um --client; padrão por cliente)")

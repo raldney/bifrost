@@ -525,3 +525,17 @@ Particularidades do SDK 2.x:
 Próximos passos possíveis: empilhamento de branch, `ESCALAR` após 3 rodadas de `changes_requested`,
 `wait_event` curto, comando para desistir/reatribuir fase, fila de merge (rebase + `make check` antes de cada
 merge).
+
+## Memória durável (`remember` / `prime`)
+
+Fatos curtos que valem para as próximas sessões (decisão, preferência, armadilha). Inspirado no `bd remember`/`bd prime` do beads, sem Dolt:
+o banco do ponte é local, então cada escrita também grava `.ponte/memoria.jsonl` no repositório (versione no git). Ao ler, o ponte junta o
+arquivo ao banco por id (o id vem do conteúdo; vence o `updated_at` maior; apagar deixa lápide). Assim a memória chega a outro computador por `git pull`.
+
+```bash
+ponte remember "Subagentes só Sonnet ou Haiku" --tag preferencia
+ponte prime            # fatos por tag + estado da fila: rode ao abrir uma sessão
+ponte forget <id>      # o id aparece no prime
+```
+
+No MCP são as ferramentas `remember(fact, tag)` e `prime()`. Nenhum agente deve guardar dado pessoal aqui: o arquivo vai para o git.

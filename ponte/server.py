@@ -27,7 +27,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ponte import core
+from ponte import core, memoria
 
 INSTRUCOES = """Coordenação de fases entre agentes.
 Quem implementa: ready_work -> start_phase (devolve worktree, branch e o escopo `touches`) ->
@@ -97,6 +97,7 @@ def criar_servidor() -> MCPServer:
     server = MCPServer("ponte", instructions=INSTRUCOES, lifespan=_ciclo_de_vida)
     _registrar_implementador(server)
     _registrar_revisor(server)
+    _registrar_memoria(server)
     if os.environ.get("PONTE_ADMIN") == "1":
         _registrar_admin(server)
     return server
@@ -149,6 +150,24 @@ def _registrar_implementador(server: MCPServer) -> None:
         o revisor ou o implementador está de pé antes de pedir algo a ele."""
         with _estado() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
+
+
+def _registrar_memoria(server: MCPServer) -> None:
+    @server.tool()
+    def remember(fact: str, tag: str | None = None) -> dict[str, Any]:
+        """Guarda um fato durável do projeto (decisão, preferência, armadilha) para as próximas
+        sessões. Versionado em `.ponte/memoria.jsonl`; o mesmo fato dito duas vezes é um só."""
+        with _estado() as (con, repo, agent):
+            memoria.sincronizar(con, repo)
+            mid = memoria.lembrar(con, fact, tag=tag, autor=agent)
+            memoria.sincronizar(con, repo)
+            return {"id": mid}
+
+    @server.tool()
+    def prime() -> str:
+        """A memória do projeto e o estado da fila: leia ao abrir uma sessão."""
+        with _estado() as (con, repo, _agent):
+            return memoria.prime(con, repo)
 
 
 def _registrar_revisor(server: MCPServer) -> None:
