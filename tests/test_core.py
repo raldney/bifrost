@@ -340,3 +340,46 @@ def test_fila_respeita_as_vagas_quando_ja_ha_agentes_ativos(con, repo):
         fase(con, n, lane=n.upper())
     core.start_phase(con, repo, "g-a", "a", agora=T0)
     assert ids(core.ready_work(con, "g1", T0)) == ["b", "c"]  # 1 ativa: sobram 2 vagas
+
+
+# ── approved: o autor sabe que passou e que só falta o merge do dono ────────────────────────
+
+
+def test_approved_avisa_o_autor_segura_a_raia_e_vira_merged_depois_do_merge(con, repo):
+    fase(con, "a", lane="A")
+    fase(con, "b", lane="A")
+    _, r = entregar(con, repo, "g1", "a")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", notes="ok", agora=T0)
+    assert core.status_da_fase(con, "a", T0) == "APPROVED"
+    msg = core.inbox(con, "g1", T0)
+    assert [(m["fase"], m["veredito"]) for m in msg] == [("a", "approved")]
+    core.ack(con, "g1", r["review"])
+    assert core.inbox(con, "g1", T0) == []
+    # a raia continua presa até o merge: g1 não recebe a outra fase da mesma raia
+    assert ids(core.ready_work(con, "g1", T0)) == []
+    mesclar(repo, "feat/t-a")
+    # o mesmo revisor fecha o ciclo, mesmo com a reserva do review vencida
+    core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 10**6)
+    assert core.status_da_fase(con, "a", T0) == "MERGED"
+    assert [m["veredito"] for m in core.inbox(con, "g1", T0)] == ["merged"]
+
+
+def test_approved_so_promove_para_merged_pelo_mesmo_revisor(con, repo):
+    fase(con, "a")
+    _, r = entregar(con, repo, "g1", "a")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    with pytest.raises(ErroPonte, match="não está assumido"):
+        core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0)
+    with pytest.raises(ErroPonte, match="não está assumido"):
+        core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
+
+
+def test_approved_nao_destrava_quem_depende_so_o_merge(con, repo):
+    fase(con, "a")
+    fase(con, "b", blocked_by=["a"])
+    _, r = entregar(con, repo, "g1", "a")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    assert core.bloqueios(con, "b", T0) == ["a"]

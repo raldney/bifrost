@@ -192,7 +192,8 @@ def _registrar_revisor(server: MCPServer) -> None:
         findings: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Veredito: `merged` (só vale se o head já estiver na base da fase), `changes_requested`
-        (exige findings com file, line, problem, expected) ou `blocked` (exige notes)."""
+        (exige findings com file, line, problem, expected), `blocked` (exige notes) ou `approved`
+        (passou: o autor é avisado e só falta o merge do dono, que fecha o ciclo com `merged`)."""
         with _estado() as (con, repo, agent):
             return core.submit_review(
                 con, repo, agent, review_id, verdict, notes=notes, findings=findings

@@ -26,8 +26,8 @@ CLAIM_REVIEW_S = 2 * 60 * 60
 LIMITE_AGENTES = 3
 BRANCHES_PROTEGIDAS = frozenset({"main", "master", "staging"})
 CAMINHOS_CRITICOS = ("backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py")
-VEREDITOS = frozenset({"merged", "changes_requested", "blocked"})
-STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED"})
+VEREDITOS = frozenset({"approved", "merged", "changes_requested", "blocked"})
+STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSAO_VENCIDA_S = 90  # sem batimento por tanto tempo, a sessão do agente é dada como perdida
 
 ESQUEMA = """
@@ -252,8 +252,9 @@ def _ultimo_review(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row | None:
 
 
 def status_da_fase(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> str:
-    """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, BLOCKED, ABANDONED (reserva vencida) ou
-    MERGED. Derivado, nunca gravado: não há estado duplicado entre `phases` e `reviews`."""
+    """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (aprovada, esperando o merge do
+    dono; segura a raia e os arquivos), BLOCKED, ABANDONED (reserva vencida) ou MERGED. Derivado,
+    nunca gravado: não há estado duplicado entre `phases` e `reviews`."""
     agora = _agora(agora)
     f = _fase(con, fase_id)
     if f["merged_sha"]:
@@ -264,6 +265,8 @@ def status_da_fase(con: sqlite3.Connection, fase_id: str, agora: float | None = 
             return "CHANGES_REQUESTED"
         if r["verdict"] == "blocked":
             return "BLOCKED"
+        if r["verdict"] == "approved":
+            return "APPROVED"
         if r["verdict"] is None:
             return "IN_REVIEW"
     if not f["started"]:
@@ -673,8 +676,10 @@ def submit_review(  # noqa: PLR0913
     fetch: bool = True,
     agora: float | None = None,
 ) -> dict[str, Any]:
-    """Grava o veredito. `merged` só vale se o head da fase já for ancestral do branch BASE dela
-    (não de `staging`), e fase crítica exige `user_ok`. `changes_requested` exige achados
+    """Grava o veredito. `approved` avisa o autor que o review passou e que só falta o merge do
+    dono (a fase segura a raia até lá); depois do merge o mesmo revisor grava `merged`. `merged` só
+    vale se o head da fase já for ancestral do branch BASE dela (não de `staging`), e fase crítica
+    exige `user_ok`. `changes_requested` exige achados
     estruturados (file, line, problem, expected); `blocked` exige notas.
 
     O git é conferido fora da transação, mas a gravação só acontece se o review continuar exatamente
@@ -686,18 +691,27 @@ def submit_review(  # noqa: PLR0913
     r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
         raise ErroPonte(f"review {review_id} não existe")
-    if r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None:
+    # approved -> merged: o mesmo revisor fecha o ciclo depois do merge do dono (reserva vencida)
+    promove = verdict == "merged" and r["verdict"] == "approved" and r["claimed_by"] == agent
+    if not promove and (
+        r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None
+    ):
         raise ErroPonte(f"o review {review_id} não está assumido por {agent}")
-    if (r["claim_until"] or 0) < agora:
+    if not promove and (r["claim_until"] or 0) < agora:
         raise ErroPonte(f"a reserva do review {review_id} expirou; assuma de novo para decidir")
     f = _fase(con, r["phase_id"])
     achados = _checar_veredito(r, f, repo, verdict, notes, findings, user_ok, fetch)
     with _tx(con):
+        condicao = (
+            "verdict='approved'"
+            if promove
+            else "status='CLAIMED' AND verdict IS NULL AND claim_until>=?"
+        )
+        args = (verdict, notes, json.dumps(achados), review_id, agent, r["head_sha"])
         gravados = con.execute(
-            """UPDATE reviews SET verdict=?, notes=?, findings=?, status='DONE', acked=0
-               WHERE id=? AND status='CLAIMED' AND claimed_by=? AND head_sha=?
-                 AND verdict IS NULL AND claim_until>=?""",
-            (verdict, notes, json.dumps(achados), review_id, agent, r["head_sha"], agora),
+            f"""UPDATE reviews SET verdict=?, notes=?, findings=?, status='DONE', acked=0
+                WHERE id=? AND claimed_by=? AND head_sha=? AND {condicao}""",
+            args if promove else (*args, agora),
         ).rowcount
         if gravados == 0:
             raise ErroPonte(

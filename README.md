@@ -45,7 +45,7 @@ Quatro papéis. Os dois primeiros são agentes; os outros dois são você.
    │                             review PENDING ───────────────▶ list_pending │
    │                                                            claim_review  │
    │                                                            submit_review │
-   │  inbox ◀──────── veredito: merged | changes_requested | blocked ─────────┘
+   │  inbox ◀──────── veredito: approved | merged | changes_requested | blocked ─────────┘
    │  ack
  você: git merge --no-ff feat/pjc-0-4  →  branch de integração  →  o ponte confere no git e marca MERGED
 ```
@@ -423,7 +423,7 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 | `list_pending` | revisor | Reviews esperando revisor |
 | `agents` | todos | Agentes conectados agora, com cliente, tempo de conexão e último sinal |
 | `claim_review(review_id)` | revisor | Assume, de forma atômica (nunca o autor; a reserva do revisor vale 2 h) |
-| `submit_review(review_id, verdict, notes?, findings?)` | revisor | `merged` \| `changes_requested` \| `blocked` |
+| `submit_review(review_id, verdict, notes?, findings?)` | revisor | `approved` \| `merged` \| `changes_requested` \| `blocked` |
 | `status` | todos | Fases, status e agentes |
 | `upsert_phase(...)` | admin (`PONTE_ADMIN=1`) | Cadastra ou atualiza fase e dependências; não mexe no estado |
 
@@ -550,3 +550,9 @@ arquivo e guarda uma cópia única em `opencode.json.ponte.bak`. Se o arquivo ti
 `PONTE_OPENCODE_CONFIG` troca o caminho (usado nos testes). `ponte doctor` confere a chave e se o `PONTE_REPO` bate.
 
 Os testes do ponte rodam com `HOME`/`XDG_*` temporários (`tests/conftest.py`): nenhum teste mexe nos registros reais dos clientes.
+
+## Veredito `approved`
+
+O revisor grava `approved` quando nada bloqueante sobra. O autor vê o veredito na `inbox` (para de esperar), dá `ack` e segue; a fase fica em `APPROVED`, que **segura a raia e os
+arquivos** (`touches`) e **não destrava quem depende dela**: só o merge faz isso. Depois do merge do dono, o mesmo revisor (ou o `integrar.sh`, que roda como esse revisor) grava `merged` no
+mesmo review (a reserva do review já pode ter vencido). Outro agente não pode promover o review.
