@@ -130,6 +130,8 @@ ponte plan sync docs/plans/unidades --specs docs/specs/pjc --specs docs/specs/oc
 
 `--specs` é repetível e o prefixo do `id` define o plano (`pjc-1.4`, `ocr-2.1`): a tabela mostra o id sem prefixo.
 
+**Limpeza:** `ponte plan sync ... --prune` apaga do banco as fases que saíram do plano (absorvidas, descartadas) nos planos cobertos pelas fichas. Nunca apaga fase mesclada, com review ou reservada.
+
 **Índice de todas as specs:** `ponte plan index docs/specs --out docs/specs/INDEX.md` varre `docs/specs/<área>/SPEC-*.md`
 e lista área, título, o campo `| **Estado** |` da spec e o estado da fase no ponte. É gerado: não edite à mão.
 

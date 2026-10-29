@@ -126,6 +126,8 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
     fichas = plano.ler_fichas(Path(args.dir), [Path(d) for d in args.specs or ()])
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
+        if args.prune:  # antes do sync: o sync recria as dependências do que sobrou
+            apagadas = plano.podar(con, fichas)
         resumo = plano.sincronizar(
             con,
             repo,
@@ -134,6 +136,8 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             plano=ref,
             comum=Path(args.dir) / "_comum.md",
         )
+        if args.prune:
+            resumo["podadas"] = apagadas
         if args.plan:
             resumo["plano_atualizado"] = plano.gravar_tabela(
                 Path(args.plan), plano.tabela(con, fichas)
@@ -298,6 +302,10 @@ def montar_parser() -> argparse.ArgumentParser:
     pl.add_argument(
         "--specs", action="append", help="pasta de specs (SPEC-*.md), repetível: mandam na ficha"
     )
+    pl.add_argument(
+        "--prune", action="store_true",
+        help="só no `sync`: apaga as fases que saíram do plano (sem merge, review ou reserva)",
+    )  # fmt: skip
     pl.add_argument("--out", help="só no `index`: arquivo onde gravar o índice")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")

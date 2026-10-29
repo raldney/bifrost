@@ -174,6 +174,28 @@ def sincronizar(  # noqa: PLR0913
     return {"fases": resumo["fases"]}
 
 
+def podar(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = None) -> list[str]:
+    """Apaga as fases do banco que saíram do plano (absorvidas, descartadas), nos planos que as
+    fichas cobrem. Nunca apaga fase mesclada, com review ou em andamento: essas ficam e são
+    ficam no banco."""
+    t = time.time() if agora is None else agora
+    no_plano = {f.id for f in fichas}
+    prefixos = {f.id.partition("-")[0] for f in fichas}
+    apagadas: list[str] = []
+    with core._tx(con):
+        for r in con.execute("SELECT id, plan, merged_sha FROM phases").fetchall():
+            if r["plan"] not in prefixos or r["id"] in no_plano or r["merged_sha"]:
+                continue
+            if con.execute("SELECT 1 FROM reviews WHERE phase_id=?", (r["id"],)).fetchone():
+                continue
+            if core.status_da_fase(con, r["id"], t) != "OPEN":
+                continue
+            con.execute("DELETE FROM edges WHERE from_id=? OR to_id=?", (r["id"], r["id"]))
+            con.execute("DELETE FROM phases WHERE id=?", (r["id"],))
+            apagadas.append(r["id"])
+    return sorted(apagadas, key=_natural)
+
+
 def _relativo(arquivo: Path) -> Path:
     """O caminho a partir de `docs/`, para a tabela não carregar o caminho da máquina."""
     partes = arquivo.parts

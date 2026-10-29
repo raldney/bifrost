@@ -250,3 +250,27 @@ def test_indice_lista_as_specs_de_todas_as_areas(tmp_path):
     t = plano.indice(con, raiz)
     assert "| ocr | [SPEC-1.1](ocr/SPEC-1.1.md) | T ocr | aprovada |" in t
     assert "| pjc | [SPEC-1.4]" in t and "_2 specs._" in t
+
+
+def test_podar_apaga_so_a_fase_que_saiu_do_plano_e_esta_livre(con, repo, docs):
+    plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    core.upsert_phase(con, "pjc-velha", plan="pjc", phase="velha", slug="v", title="V",
+                      instructions="i", base_branch="integ", blocked_by=["pjc-0.1"])  # fmt: skip
+    core.upsert_phase(con, "outro-1", plan="outro", phase="1", slug="o", title="O",
+                      instructions="i", base_branch="integ")  # fmt: skip
+    assert plano.podar(con, plano.ler_fichas(docs)) == ["pjc-velha"]
+    ids = {r["id"] for r in con.execute("SELECT id FROM phases")}
+    assert "pjc-velha" not in ids and "outro-1" in ids and "pjc-0.1" in ids
+    assert not con.execute(
+        "SELECT 1 FROM edges WHERE from_id='pjc-0.1' AND to_id='pjc-velha'"
+    ).fetchone()
+
+
+def test_podar_preserva_fase_reservada_e_mesclada(con, repo, docs):
+    plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    for i in ("a", "b"):
+        core.upsert_phase(con, f"pjc-{i}", plan="pjc", phase=i, slug=i, title=i,
+                          instructions="i", base_branch="integ")  # fmt: skip
+    con.execute("UPDATE phases SET merged_sha='abc' WHERE id='pjc-a'")
+    core.start_phase(con, repo, "g1", "pjc-b", agora=1_000_000.0, fetch=False)
+    assert plano.podar(con, plano.ler_fichas(docs), agora=1_000_000.0) == []
