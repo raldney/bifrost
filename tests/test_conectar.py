@@ -1,5 +1,6 @@
 """`ponte connect|disconnect|doctor`: os comandos de cada cliente, sem tocar em config real."""
 
+import json
 import os
 import stat
 from pathlib import Path
@@ -233,3 +234,59 @@ def test_raiz_do_repo_resolve_o_checkout_principal_a_partir_de_um_worktree(con, 
     core.start_phase(con, repo, "g1", "a", agora=1_000_000.0)
     wt = repo / ".claude/worktrees/feat-t-a"
     assert conectar.raiz_do_repo(wt) == repo.resolve() and os.access(repo, os.R_OK)
+
+
+# ── opencode: sem `mcp add`, o registro é a chave mcp.ponte do opencode.json ─────────────────
+
+
+def test_opencode_grava_a_entrada_e_preserva_o_resto(tmp_path, monkeypatch):
+    arq = tmp_path / "oc.json"
+    arq.write_text('{"autoupdate": false, "mcp": {"outro": {"type": "local", "command": ["x"]}}}')
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(arq))
+    r = conectar.conectar(tmp_path, ["opencode"], procurar=lambda c: f"/bin/{c}")
+    assert r[0].acao == "conectado"
+    dado = json.loads(arq.read_text())
+    assert dado["autoupdate"] is False and "outro" in dado["mcp"]
+    e = dado["mcp"]["ponte"]
+    assert e["type"] == "local" and e["command"] == [str(conectar.LANCADOR)]
+    assert e["environment"]["PONTE_REPO"] == str(tmp_path)
+    assert e["environment"]["PONTE_AGENT"] == "opencode-1"
+    assert (tmp_path / "oc.json.ponte.bak").exists()
+
+
+def test_opencode_e_idempotente_e_forcar_regrava(tmp_path, monkeypatch):
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(tmp_path / "oc.json"))
+    achar = lambda c: f"/bin/{c}"  # noqa: E731
+    assert conectar.conectar(tmp_path, ["opencode"], procurar=achar)[0].acao == "conectado"
+    assert conectar.conectar(tmp_path, ["opencode"], procurar=achar)[0].acao == "ja_conectado"
+    assert (
+        conectar.conectar(tmp_path, ["opencode"], procurar=achar, forcar=True)[0].acao
+        == "conectado"
+    )
+
+
+def test_opencode_com_comentarios_nao_e_reescrito(tmp_path, monkeypatch):
+    arq = tmp_path / "oc.json"
+    arq.write_text('{\n  // meu comentário\n  "mcp": {}\n}\n')
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(arq))
+    r = conectar.conectar(tmp_path, ["opencode"], procurar=lambda c: f"/bin/{c}")
+    assert r[0].acao == "falhou" and "registre à mão" in r[0].detalhe
+    assert "// meu comentário" in arq.read_text()
+
+
+def test_opencode_simulado_nao_escreve(tmp_path, monkeypatch):
+    arq = tmp_path / "oc.json"
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(arq))
+    r = conectar.conectar(tmp_path, ["opencode"], procurar=lambda c: f"/bin/{c}", simular=True)
+    assert r[0].acao == "simulado" and not arq.exists()
+
+
+def test_opencode_desconectar_e_diagnostico(tmp_path, monkeypatch):
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(tmp_path / "oc.json"))
+    achar = lambda c: f"/bin/{c}"  # noqa: E731
+    conectar.conectar(tmp_path, ["opencode"], procurar=achar)
+    assert conectar._registrado("opencode", tmp_path, None).ok  # type: ignore[arg-type]
+    outro = tmp_path / "outro"
+    assert "aponta para" in conectar._registrado("opencode", outro, None).detalhe  # type: ignore[arg-type]
+    assert conectar.desconectar(tmp_path, ["opencode"], procurar=achar)[0].acao == "removido"
+    assert not conectar._registrado("opencode", tmp_path, None).ok  # type: ignore[arg-type]

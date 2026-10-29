@@ -1,10 +1,12 @@
-"""Conecta o ponte aos clientes MCP (Claude Code, Antigravity, Gemini CLI, Codex) com um comando.
+"""Conecta o ponte aos clientes MCP (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
 
-Cada cliente tem o seu `mcp add`, com flags e escopos próprios; aqui ficam os quatro, a detecção do
-que está instalado e o diagnóstico. A execução dos comandos é injetável (`Executar`) para testar sem
+Cada cliente tem o seu `mcp add`, com flags e escopos próprios; aqui ficam os cinco (o opencode não
+tem `mcp add`: o registro é a chave `mcp.ponte` do `opencode.json`), a detecção do que está
+instalado e o diagnóstico. A execução dos comandos é injetável (`Executar`) para testar sem
 tocar na configuração real de ninguém."""
 
 import asyncio
+import json
 import os
 import shutil
 import sqlite3
@@ -14,9 +16,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 NOME = "ponte"
-CLIENTES = ("claude", "agy", "gemini", "codex")
-ID_PADRAO = {"claude": "claude-1", "agy": "gemini-1", "gemini": "gemini-1", "codex": "codex-1"}
-NOME_DO_CLIENTE = {"claude": "claude-code", "agy": "agy", "gemini": "gemini-cli", "codex": "codex"}
+CLIENTES = ("claude", "agy", "gemini", "codex", "opencode")
+ID_PADRAO = {"claude": "claude-1", "agy": "gemini-1", "gemini": "gemini-1", "codex": "codex-1",
+             "opencode": "opencode-1"}  # fmt: skip
+NOME_DO_CLIENTE = {"claude": "claude-code", "agy": "agy", "gemini": "gemini-cli", "codex": "codex",
+                    "opencode": "opencode"}  # fmt: skip
 LANCADOR = Path(__file__).resolve().parent.parent / "bin" / "ponte-server"
 
 Executar = Callable[[Sequence[str], Path | None], tuple[int, str]]
@@ -78,6 +82,72 @@ def _flags(flag: str, valores: Sequence[str]) -> list[str]:
     return [x for v in valores for x in (flag, v)]
 
 
+def arquivo_opencode() -> Path:
+    """A configuração GLOBAL do opencode (`PONTE_OPENCODE_CONFIG` sobrescreve, para teste)."""
+    if env := os.environ.get("PONTE_OPENCODE_CONFIG"):
+        return Path(env)
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "opencode" / "opencode.json"
+
+
+def _ler_opencode(arquivo: Path) -> dict:
+    if not arquivo.exists():
+        return {"$schema": "https://opencode.ai/config.json"}
+    try:
+        dado = json.loads(arquivo.read_text(encoding="utf-8"))
+    except ValueError as e:  # JSONC com comentário: reescrever apagaria os comentários
+        raise ValueError(f"{arquivo} não é JSON puro ({e}); registre à mão") from e
+    if not isinstance(dado, dict):
+        raise ValueError(f"{arquivo} não é um objeto JSON")
+    return dado
+
+
+def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict:
+    return {
+        "type": "local",
+        "command": [str(lancador)],
+        "environment": dict(e.split("=", 1) for e in _ambiente("opencode", repo, agente)),
+        "enabled": True,
+        "timeout": 30000,
+    }
+
+
+def _gravar_opencode(arquivo: Path, dado: dict) -> None:
+    """Escreve com cópia `.ponte.bak` do arquivo anterior (uma vez), sem tocar no resto."""
+    arquivo.parent.mkdir(parents=True, exist_ok=True)
+    bak = arquivo.with_name(arquivo.name + ".ponte.bak")
+    if arquivo.exists() and not bak.exists():
+        bak.write_text(arquivo.read_text(encoding="utf-8"), encoding="utf-8")
+    arquivo.write_text(json.dumps(dado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) -> Resultado:
+    arquivo = arquivo_opencode()
+    try:
+        dado = _ler_opencode(arquivo)
+    except ValueError as e:
+        return Resultado("opencode", "falhou", str(e))
+    novo = _entrada_opencode(repo, agente, lancador)
+    if not forcar and dado.get("mcp", {}).get(NOME) == novo:
+        return Resultado("opencode", "ja_conectado", f"agente {agente}")
+    dado.setdefault("mcp", {})[NOME] = novo
+    _gravar_opencode(arquivo, dado)
+    return Resultado("opencode", "conectado", f"agente {agente} ({arquivo})")
+
+
+def _desconectar_opencode() -> Resultado:
+    arquivo = arquivo_opencode()
+    try:
+        dado = _ler_opencode(arquivo)
+    except ValueError as e:
+        return Resultado("opencode", "sem_registro", str(e))
+    if NOME not in dado.get("mcp", {}):
+        return Resultado("opencode", "sem_registro", "ponte não está em mcp")
+    del dado["mcp"][NOME]
+    _gravar_opencode(arquivo, dado)
+    return Resultado("opencode", "removido")
+
+
 def comando_de_adicao(cliente: str, repo: Path, agente: str, lancador: Path) -> list[str]:
     """O `mcp add` de cada cliente (a ordem de flags e nome varia de um para o outro)."""
     env, bin_ = _ambiente(cliente, repo, agente), str(lancador)
@@ -89,6 +159,8 @@ def comando_de_adicao(cliente: str, repo: Path, agente: str, lancador: Path) -> 
         case "gemini":
             return ["gemini", "mcp", "add", NOME, bin_, "-s", "user", *_flags("-e", env),
                     "--timeout", "30000"]  # fmt: skip
+        case "opencode":  # sem `mcp add`: descrição do que `_conectar_opencode` grava no JSON
+            return ["opencode.json", f"mcp.{NOME}", "<-", bin_, *env]
         case _:  # codex
             return ["codex", "mcp", "add", *_flags("--env", env), NOME, "--", bin_]
 
@@ -128,6 +200,8 @@ def _ja_conectado(
 def _conectar_um(  # noqa: PLR0913
     cliente: str, repo: Path, agente: str, lancador: Path, executar: Executar, forcar: bool
 ) -> Resultado:
+    if cliente == "opencode":
+        return _conectar_opencode(repo, agente, lancador, forcar)
     if not forcar and _ja_conectado(cliente, repo, agente, lancador, executar):
         return Resultado(cliente, "ja_conectado", f"agente {agente}")
     cwd = _cwd(cliente, repo)
@@ -180,6 +254,9 @@ def desconectar(
         if not achar(c):
             saida.append(Resultado(c, "ausente", "cliente não instalado"))
             continue
+        if c == "opencode":
+            saida.append(_desconectar_opencode())
+            continue
         rc, texto = executar(comando_de_remocao(c), _cwd(c, repo))
         saida.append(
             Resultado(c, "removido") if rc == 0 else Resultado(c, "sem_registro", texto[:200])
@@ -191,6 +268,19 @@ def desconectar(
 
 
 def _registrado(cliente: str, repo: Path, executar: Executar) -> Verificacao:
+    if cliente == "opencode":
+        try:
+            entrada = _ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME)
+        except ValueError as e:
+            return Verificacao("opencode: registro", False, str(e)[:120])
+        env = (entrada or {}).get("environment", {})
+        ok = bool(entrada) and env.get("PONTE_REPO") == str(repo)
+        dica = "" if ok else "ponte connect --client opencode"
+        if entrada and not ok:
+            return Verificacao(
+                "opencode: registro", False, f"aponta para {env.get('PONTE_REPO')}", dica
+            )
+        return Verificacao("opencode: registro", ok, "registrado" if ok else "não registrado", dica)
     mostra = cliente in ("claude", "codex")  # os outros só listam todos os servidores
     cmd = [cliente, "mcp", "get", NOME] if mostra else [cliente, "mcp", "list"]
     rc, saida = executar(cmd, _cwd(cliente, repo))

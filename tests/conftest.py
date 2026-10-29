@@ -1,5 +1,6 @@
 """Repositório git de verdade (bare como `origin` + clone) e banco temporário para cada teste."""
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,25 @@ def commitar(cwd: Path, nome: str, conteudo: str = "x\n", msg: str = "mudança")
     arquivo.write_text(conteudo)
     git(cwd, "add", nome)
     git(cwd, "commit", "-q", "-m", msg)
+
+
+@pytest.fixture(autouse=True)
+def _casa_isolada(tmp_path_factory, monkeypatch):
+    """Nenhum teste escreve na configuração real dos clientes (~/.gemini, ~/.codex, ~/.config).
+
+    Já aconteceu: `ponte connect` rodado por um teste gravou um caminho de /tmp no registro real."""
+    real = Path.home()
+    casa = tmp_path_factory.mktemp("casa")
+    # o `uv` precisa achar o cache e os Pythons de verdade para subir o servidor MCP
+    monkeypatch.setenv("UV_CACHE_DIR", os.environ.get("UV_CACHE_DIR", str(real / ".cache" / "uv")))
+    monkeypatch.setenv(
+        "UV_PYTHON_INSTALL_DIR",
+        os.environ.get("UV_PYTHON_INSTALL_DIR", str(real / ".local" / "share" / "uv" / "python")),
+    )
+    monkeypatch.setenv("HOME", str(casa))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(casa / ".config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(casa / ".local" / "state"))
+    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(casa / "opencode.json"))
 
 
 @pytest.fixture

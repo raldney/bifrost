@@ -539,3 +539,12 @@ ponte forget <id>      # o id aparece no prime
 ```
 
 No MCP são as ferramentas `remember(fact, tag)` e `prime()`. Nenhum agente deve guardar dado pessoal aqui: o arquivo vai para o git.
+
+## opencode
+
+O opencode não tem `mcp add`: `ponte connect --client opencode` grava `mcp.ponte` no `~/.config/opencode/opencode.json`
+(`type: local`, `command: [ponte-server]`, `environment` com `PONTE_REPO`/`PONTE_AGENT=opencode-1`, `timeout: 30000`), preserva o resto do
+arquivo e guarda uma cópia única em `opencode.json.ponte.bak`. Se o arquivo tiver comentários (JSONC) o ponte **não reescreve**: registre à mão.
+`PONTE_OPENCODE_CONFIG` troca o caminho (usado nos testes). `ponte doctor` confere a chave e se o `PONTE_REPO` bate.
+
+Os testes do ponte rodam com `HOME`/`XDG_*` temporários (`tests/conftest.py`): nenhum teste mexe nos registros reais dos clientes.
