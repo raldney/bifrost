@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ponte import conectar, core, memoria, plano
+from ponte.log import registrar
 
 
 def _terminal_interativo() -> bool:
@@ -92,6 +93,14 @@ def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     if not args.reviews and not args.inbox and not args.ready:
         raise core.ErroPonte("diga o que esperar: --reviews, --inbox AGENTE e/ou --ready AGENTE")
     limite = time.time() + args.timeout if args.timeout else None
+    inicio = time.time()
+    quer = [n for n, v in (("reviews", args.reviews), (f"inbox {args.inbox}", args.inbox),
+                           (f"fila de {args.ready}", args.ready)) if v]  # fmt: skip
+    registrar(
+        f"wait: esperando {', '.join(quer)} (consulta a cada {args.intervalo}s; "
+        f"{'sem limite' if limite is None else f'limite {args.timeout}s'})"
+    )
+    ultimo_aviso = inicio
     while True:
         achado: dict[str, Any] = {}
         if args.reviews and (pendentes := core.list_pending(con)):
@@ -101,9 +110,14 @@ def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
         if args.ready and (fila := core.ready_work(con, args.ready, renovar=False)["fila"]):
             achado["fila"] = {args.ready: fila}
         if achado:
+            registrar(f"wait: achou {', '.join(achado)} depois de {int(time.time() - inicio)}s")
             return achado
         if limite is not None and time.time() >= limite:
+            registrar(f"wait: tempo esgotado ({int(time.time() - inicio)}s) sem novidade")
             raise _TempoEsgotado
+        if time.time() - ultimo_aviso >= 60:
+            ultimo_aviso = time.time()
+            registrar(f"wait: nada ainda ({int(ultimo_aviso - inicio)}s de espera)")
         time.sleep(args.intervalo)
 
 
@@ -124,11 +138,17 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
         print(texto)  # noqa: T201
         return None
     specs = [Path(d) for d in args.specs or ()] or plano.descobrir_specs(Path(args.dir))
+    registrar(
+        f"plan {args.acao}: fichas de {args.dir}; specs de "
+        f"{', '.join(str(s) for s in specs) if specs else '(nenhuma pasta de specs)'}"
+    )
     fichas = plano.ler_fichas(Path(args.dir), specs)
+    registrar(f"plan {args.acao}: {len(fichas)} unidades no plano")
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
         if args.prune:  # antes do sync: o sync recria as dependências do que sobrou
             apagadas = plano.podar(con, fichas)
+            registrar(f"plan sync: podadas {len(apagadas)} fases fora do plano {apagadas or ''}")
         resumo = plano.sincronizar(
             con,
             repo,
@@ -143,6 +163,10 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             resumo["plano_atualizado"] = plano.gravar_tabela(
                 Path(args.plan), plano.tabela(con, fichas)
             )
+            registrar(
+                f"plan sync: tabela do plano {args.plan} "
+                f"{'ATUALIZADA' if resumo['plano_atualizado'] else 'sem mudança'}"
+            )
         return resumo
     texto: str = plano.tabela(con, fichas)
     print(texto)  # noqa: T201
@@ -151,6 +175,7 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
 
 def _memoria(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`remember`/`forget`/`prime`: a memória durável, espelhada em `.ponte/memoria.jsonl`."""
+    registrar(f"{args.comando}: sincronizando {repo / memoria.ARQUIVO} com o banco")
     memoria.sincronizar(con, repo)
     if args.comando == "prime":
         print(memoria.prime(con, repo))  # noqa: T201
@@ -161,6 +186,7 @@ def _memoria(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         memoria.esquecer(con, args.id)
         mid = args.id
     memoria.sincronizar(con, repo)
+    registrar(f"{args.comando}: fato {mid} gravado e espelhado em {memoria.ARQUIVO}")
     return {"id": mid, "arquivo": str(memoria.ARQUIVO)}
 
 

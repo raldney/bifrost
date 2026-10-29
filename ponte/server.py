@@ -16,6 +16,7 @@ O `user_ok` do merge de fase crítica NÃO é exposto aqui: um agente não pode 
 ok é o usuário, pela CLI (`ponte submit --user-ok`).
 """
 
+import functools
 import os
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
@@ -28,6 +29,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ponte import core, memoria
+from ponte.log import registrar
 
 INSTRUCOES = """Coordenação de fases entre agentes.
 Quem implementa: ready_work -> start_phase (devolve worktree, branch e o escopo `touches`) ->
@@ -93,8 +95,47 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
         con.close()
 
 
+def _resumo(valor: Any) -> str:
+    """Uma linha do que a ferramenta devolveu, para o log (sem despejar o conteúdo inteiro)."""
+    if isinstance(valor, dict):
+        partes = []
+        for k, v in valor.items():
+            partes.append(f"{k}={len(v)} itens" if isinstance(v, (list, dict)) else f"{k}={v}")
+        return ", ".join(partes)[:200]
+    return str(valor)[:200]
+
+
+def _com_log(server: MCPServer) -> None:
+    """Cada chamada de ferramenta vira uma linha no log do servidor: quem chamou, com quê, e o que
+    voltou. É o que permite entender o que um agente está fazendo (ou tentando fazer)."""
+    registrar_tool = server.tool
+
+    def tool(*a: Any, **k: Any) -> Any:
+        deco = registrar_tool(*a, **k)
+
+        def embrulho(fn: Any) -> Any:
+            @functools.wraps(fn)
+            def chamada(*args: Any, **kw: Any) -> Any:
+                quem = os.environ.get("PONTE_AGENT", "?")
+                registrar(f"{fn.__name__}({_resumo(kw) if kw else ''})", quem=f"mcp[{quem}]")
+                try:
+                    r = fn(*args, **kw)
+                except Exception as e:
+                    registrar(f"  {fn.__name__} FALHOU: {e}", quem=f"mcp[{quem}]")
+                    raise
+                registrar(f"  {fn.__name__} -> {_resumo(r)}", quem=f"mcp[{quem}]")
+                return r
+
+            return deco(chamada)
+
+        return embrulho
+
+    server.tool = tool  # type: ignore[method-assign]
+
+
 def criar_servidor() -> MCPServer:
     server = MCPServer("ponte", instructions=INSTRUCOES, lifespan=_ciclo_de_vida)
+    _com_log(server)
     _registrar_implementador(server)
     _registrar_revisor(server)
     _registrar_memoria(server)
@@ -230,6 +271,12 @@ def _registrar_admin(server: MCPServer) -> None:
 
 
 def main() -> None:
+    if repo := os.environ.get("PONTE_REPO"):  # log persistente: o stderr do servidor some na sessão
+        os.environ.setdefault(
+            "PONTE_LOG_ARQUIVO",
+            str(core.caminho_estado(Path(repo).resolve()).with_name("servidor.log")),
+        )
+    registrar(f"servidor MCP iniciado (agente {os.environ.get('PONTE_AGENT', '?')}, repo {repo})")
     criar_servidor().run("stdio")
 
 

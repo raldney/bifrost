@@ -66,9 +66,8 @@ def test_id_repetido_e_recusado(docs):
 
 def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, docs):
     fichas = plano.ler_fichas(docs)
-    assert plano.sincronizar(con, repo, fichas, base_branch="integ", plano="docs/plano.md") == {
-        "fases": 3
-    }
+    r = plano.sincronizar(con, repo, fichas, base_branch="integ", plano="docs/plano.md")
+    assert r["fases"] == 3 and sorted(r["novas"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"]
     f = con.execute("SELECT * FROM phases WHERE id='pjc-1.4'").fetchone()
     assert f["lane"] == "C" and f["base_branch"] == "integ" and f["branch"] == "feat/pjc-1-4"
     assert f["touches"] == '["backend/x.py", "backend/y/**"]'
@@ -284,3 +283,15 @@ def test_descobrir_specs_acha_as_pastas_de_area_ao_lado_do_plano(tmp_path):
     (tmp_path / "docs" / "specs" / "vazia").mkdir()
     assert plano.descobrir_specs(unidades) == [tmp_path / "docs" / "specs" / "pjc"]
     assert plano.descobrir_specs(tmp_path / "outro" / "a") == []
+
+
+def test_sync_informa_novas_e_atualizadas(con, repo, docs):
+    r1 = plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    assert sorted(r1["novas"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"] and r1["atualizadas"] == []
+    r2 = plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    assert r2["novas"] == [] and r2["atualizadas"] == []
+    ficha(
+        docs, "9", id='"pjc-9"', titulo='"Depois, mudado"', depende_de='["pjc-1.4"]', prioridade=3
+    )
+    r3 = plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
+    assert r3["atualizadas"] == ["pjc-9"]

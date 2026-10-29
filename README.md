@@ -556,3 +556,11 @@ Os testes do ponte rodam com `HOME`/`XDG_*` temporários (`tests/conftest.py`): 
 O revisor grava `approved` quando nada bloqueante sobra. O autor vê o veredito na `inbox` (para de esperar), dá `ack` e segue; a fase fica em `APPROVED`, que **segura a raia e os
 arquivos** (`touches`) e **não destrava quem depende dela**: só o merge faz isso. Depois do merge do dono, o mesmo revisor (ou o `integrar.sh`, que roda como esse revisor) grava `merged` no
 mesmo review (a reserva do review já pode ter vencido). Outro agente não pode promover o review.
+
+## Logs
+
+Todo comando escreve linhas com hora no **stderr** (o stdout fica para o JSON e as tabelas): `plan sync` (fichas lidas, absorvidas, fases novas/atualizadas/podadas, tabela do plano), `plan index`, `wait` (o que espera, batimento a cada 60 s, o que o acordou),
+`connect` (cada comando executado e o código de saída; no opencode, o arquivo lido e gravado), `remember`/`prime`/`forget`.
+O **servidor MCP** loga cada ferramenta chamada, com o agente, os parâmetros e um resumo do retorno (`mcp[gemini-1]: ready_work() -> fila=0 itens`), no stderr e em
+`~/.local/state/ponte/<repo>-<hash>/servidor.log` (o stderr some dentro da sessão do cliente). É o jeito de ver o que um agente está fazendo: `tail -f` nesse arquivo.
+`PONTE_LOG_ARQUIVO` troca o arquivo; `PONTE_SILENCIO=1` desliga tudo (os testes usam).

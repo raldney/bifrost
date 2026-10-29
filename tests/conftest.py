@@ -38,6 +38,7 @@ def _casa_isolada(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(casa))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(casa / ".config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(casa / ".local" / "state"))
+    monkeypatch.setenv("PONTE_SILENCIO", "1")
     monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(casa / "opencode.json"))
 
 

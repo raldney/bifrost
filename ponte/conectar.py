@@ -15,6 +15,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from ponte.log import registrar
+
 NOME = "ponte"
 CLIENTES = ("claude", "agy", "gemini", "codex", "opencode")
 ID_PADRAO = {"claude": "claude-1", "agy": "gemini-1", "gemini": "gemini-1", "codex": "codex-1",
@@ -32,7 +34,11 @@ def _which(procurar: Procurar | None) -> Procurar:
 
 
 def executar_real(cmd: Sequence[str], cwd: Path | None = None) -> tuple[int, str]:
+    registrar(f"executando: {' '.join(cmd)}{f'  (em {cwd})' if cwd else ''}", quem="connect")
     r = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, check=False, timeout=90)
+    registrar(
+        f"  saiu com código {r.returncode}: {(r.stdout + r.stderr).strip()[:160]!r}", quem="connect"
+    )
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
@@ -123,6 +129,7 @@ def _gravar_opencode(arquivo: Path, dado: dict) -> None:
 
 def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) -> Resultado:
     arquivo = arquivo_opencode()
+    registrar(f"lendo {arquivo} (o opencode não tem `mcp add`)", quem="connect")
     try:
         dado = _ler_opencode(arquivo)
     except ValueError as e:
@@ -132,6 +139,9 @@ def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) ->
         return Resultado("opencode", "ja_conectado", f"agente {agente}")
     dado.setdefault("mcp", {})[NOME] = novo
     _gravar_opencode(arquivo, dado)
+    registrar(
+        f"gravado mcp.{NOME} em {arquivo} (cópia em {arquivo.name}.ponte.bak)", quem="connect"
+    )
     return Resultado("opencode", "conectado", f"agente {agente} ({arquivo})")
 
 

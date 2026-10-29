@@ -16,6 +16,7 @@ Formato do front matter (TOML entre linhas `+++`):
     +++
 """
 
+import json
 import re
 import sqlite3
 import time
@@ -26,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ponte import core
+from ponte.log import registrar
 
 MARCA_INICIO = "<!-- ponte:fila:inicio -->"
 MARCA_FIM = "<!-- ponte:fila:fim -->"
@@ -138,6 +140,8 @@ def ler_fichas(diretorio: Path, specs: Path | Sequence[Path] | None = None) -> l
     for a, d in dona.items():
         if d in dona or a == d:
             raise core.ErroPonte(f"{a} e {d} se absorvem (mutuamente ou em cadeia)")
+    for a, d in sorted(dona.items(), key=lambda kv: _natural(kv[0])):
+        registrar(f"plano: {a} absorvida por {d} (sai da fila)")
     unidades = [f for f in fichas.values() if f.id not in dona]
     for i, f in enumerate(unidades):
         deps = dict.fromkeys(dona.get(d, d) for d in f.depende_de if dona.get(d, d) != f.id)
@@ -181,8 +185,31 @@ def sincronizar(  # noqa: PLR0913
              "lane": f.raia, "touches": list(f.toca), "blocked_by": list(f.depende_de),
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
+    antes = {
+        r["id"]: (r["title"], r["lane"], r["base_branch"], r["touches"], r["priority"])
+        for r in con.execute("SELECT id, title, lane, base_branch, touches, priority FROM phases")
+    }
+    deps_antes = {
+        r["to_id"]: sorted(x["from_id"] for x in con.execute(
+            "SELECT from_id FROM edges WHERE to_id=?", (r["to_id"],)))
+        for r in con.execute("SELECT DISTINCT to_id FROM edges")
+    }  # fmt: skip
     resumo = core.semear(con, repo, dados, fetch=False)
-    return {"fases": resumo["fases"]}
+    novas, mudadas = [], []
+    for d in dados:
+        ja = antes.get(d["id"])
+        if ja is None:
+            novas.append(d["id"])
+            continue
+        agora_ = (d["title"], d["lane"], d["base_branch"], json.dumps(d["touches"]), d["priority"])
+        if ja != agora_ or deps_antes.get(d["id"], []) != sorted(d["blocked_by"]):
+            mudadas.append(d["id"])
+    registrar(
+        f"sync: {len(dados)} fases | novas {len(novas)} {novas or ''} | "
+        f"atualizadas {len(mudadas)} {mudadas or ''} | "
+        f"inalteradas {len(dados) - len(novas) - len(mudadas)}"
+    )
+    return {"fases": resumo["fases"], "novas": novas, "atualizadas": mudadas}
 
 
 def podar(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = None) -> list[str]:
