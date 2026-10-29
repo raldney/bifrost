@@ -187,7 +187,13 @@ def sincronizar(  # noqa: PLR0913
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     antes = {
-        r["id"]: (r["title"], r["lane"], r["base_branch"], json.loads(r["touches"]), r["priority"])
+        r["id"]: (
+            r["title"],
+            r["lane"],
+            r["base_branch"],
+            sorted(json.loads(r["touches"])),
+            r["priority"],
+        )
         for r in con.execute("SELECT id, title, lane, base_branch, touches, priority FROM phases")
     }
     deps_antes = {
@@ -202,7 +208,7 @@ def sincronizar(  # noqa: PLR0913
         if ja is None:
             novas.append(d["id"])
             continue
-        agora_ = (d["title"], d["lane"], d["base_branch"], list(d["touches"]), d["priority"])
+        agora_ = (d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"])
         if ja != agora_ or deps_antes.get(d["id"], []) != sorted(d["blocked_by"]):
             mudadas.append(d["id"])
     registrar(
