@@ -20,7 +20,7 @@ import re
 import sqlite3
 import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,10 @@ from ponte import core
 
 MARCA_INICIO = "<!-- ponte:fila:inicio -->"
 MARCA_FIM = "<!-- ponte:fila:fim -->"
-_CAMPOS = {"id", "titulo", "raia", "prioridade", "depende_de", "toca", "branch", "critica", "plano"}
+_CAMPOS = {
+    "id", "titulo", "raia", "prioridade", "depende_de", "toca", "branch", "critica", "plano",
+    "absorve",
+}  # fmt: skip
 _OBRIGATORIOS = {"id", "titulo"}
 
 _SELO = {
@@ -53,6 +56,7 @@ class Ficha:
     branch: str | None
     critica: bool
     plano: str | None
+    absorve: tuple[str, ...] = ()
 
     @property
     def fase(self) -> str:
@@ -88,6 +92,7 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
         prioridade=int(meta.get("prioridade", 2)), depende_de=tuple(meta.get("depende_de", ())),
         toca=tuple(meta.get("toca", ())), branch=meta.get("branch"),
         critica=bool(meta.get("critica", False)), plano=meta.get("plano"),
+        absorve=tuple(meta.get("absorve", ())),
     )  # fmt: skip
 
 
@@ -96,10 +101,8 @@ def _natural(texto: str) -> list[tuple[int, str]]:
     return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", texto) if p]
 
 
-def ler_fichas(diretorio: Path) -> list[Ficha]:
-    """Todas as fichas `ut-*.md` do diretório em ordem natural do id; id repetido é erro."""
-    fichas = [f for a in diretorio.glob("ut-*.md") if (f := ler_ficha(a)) is not None]
-    fichas.sort(key=lambda f: _natural(f.id))
+def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
+    fichas = [f for a in arquivos if (f := ler_ficha(a)) is not None]
     vistos: dict[str, Path] = {}
     for f in fichas:
         if f.id in vistos:
@@ -108,27 +111,53 @@ def ler_fichas(diretorio: Path) -> list[Ficha]:
     return fichas
 
 
+def ler_fichas(diretorio: Path, specs: Path | None = None) -> list[Ficha]:
+    """As unidades do plano em ordem natural: fichas `ut-*.md` e, se houver, specs `SPEC-*.md`.
+
+    A spec manda na ficha de mesmo id e **absorve** outras unidades: as absorvidas saem da fila
+    (a spec dona as cobre) e quem dependia delas passa a depender da dona. Id repetido no mesmo
+    diretório é erro.
+    """
+    fichas = {f.id: f for f in _ler_arquivos(sorted(diretorio.glob("ut-*.md")))}
+    if specs is not None:
+        fichas.update({f.id: f for f in _ler_arquivos(sorted(specs.glob("SPEC-*.md")))})
+    dona = {a: f.id for f in fichas.values() for a in f.absorve}
+    for a, d in dona.items():
+        if d in dona or a == d:
+            raise core.ErroPonte(f"{a} e {d} se absorvem (mutuamente ou em cadeia)")
+    unidades = [f for f in fichas.values() if f.id not in dona]
+    for i, f in enumerate(unidades):
+        deps = dict.fromkeys(dona.get(d, d) for d in f.depende_de if dona.get(d, d) != f.id)
+        unidades[i] = replace(f, depende_de=tuple(deps))
+    unidades.sort(key=lambda f: _natural(f.id))
+    return unidades
+
+
 def _instrucao(ficha: Ficha, comum: Path) -> str:
+    doc = "spec" if ficha.arquivo.name.startswith("SPEC-") else "ficha"
+    extra = f" Ela absorve {', '.join(ficha.absorve)}: entregue tudo numa só branch."
+    extra = extra if ficha.absorve else ""
     return (
-        f"Execute a unidade descrita na ficha {ficha.arquivo}. Antes, leia as regras de "
-        f"execução em {comum}. A ficha e as regras são parte do plano e ficam no worktree "
+        f"Execute a unidade descrita na {doc} {ficha.arquivo}.{extra} Antes, leia as regras de "
+        f"execução em {comum}. A {doc} e as regras são parte do plano e ficam no worktree "
         "fixo da branch de integração: leia-as por esse caminho absoluto, mesmo que o seu "
         "worktree seja mais antigo e não as tenha."
     )
 
 
-def sincronizar(
+def sincronizar(  # noqa: PLR0913
     con: sqlite3.Connection,
     repo: Path,
     fichas: list[Ficha],
     *,
     base_branch: str,
     plano: str,
+    comum: Path | None = None,
 ) -> dict[str, Any]:
     """Cadastra/atualiza no banco as fases das fichas (a fila). Estado de fase não é tocado."""
     if not fichas:
         raise core.ErroPonte("nenhuma ficha ut-*.md com front matter no diretório")
-    comum = fichas[0].arquivo.parent / "_comum.md"
+    comum = comum or fichas[0].arquivo.parent / "_comum.md"
     dados: list[dict[str, Any]] = []
     for f in fichas:
         prefixo, _, fase = f.id.partition("-")
@@ -169,8 +198,9 @@ def tabela(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = N
     for f in fichas:
         deps = ", ".join(d.removeprefix("pjc-") for d in f.depende_de) or "-"
         rel = _relativo(f.arquivo)
+        fase = f.fase + "".join(f" (+{a.removeprefix('pjc-')})" for a in f.absorve)
         linhas.append(
-            f"| {_estado(con, f, t)} | {f.fase} | {f.titulo} | {f.raia or '-'} | {deps} | `{rel}` |"
+            f"| {_estado(con, f, t)} | {fase} | {f.titulo} | {f.raia or '-'} | {deps} | `{rel}` |"
         )
     mescladas = sum(1 for f in fichas if _estado(con, f, t) == _SELO["MERGED"])
     linhas.append("")

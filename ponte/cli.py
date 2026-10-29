@@ -113,10 +113,17 @@ class _TempoEsgotado(Exception):
 
 def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`plan sync`: as fichas do plano viram a fila e o estado volta para a tabela do plano."""
-    fichas = plano.ler_fichas(Path(args.dir))
+    fichas = plano.ler_fichas(Path(args.dir), Path(args.specs) if args.specs else None)
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
-        resumo = plano.sincronizar(con, repo, fichas, base_branch=args.base_branch, plano=ref)
+        resumo = plano.sincronizar(
+            con,
+            repo,
+            fichas,
+            base_branch=args.base_branch,
+            plano=ref,
+            comum=Path(args.dir) / "_comum.md",
+        )
         if args.plan:
             resumo["plano_atualizado"] = plano.gravar_tabela(
                 Path(args.plan), plano.tabela(con, fichas)
@@ -259,6 +266,7 @@ def montar_parser() -> argparse.ArgumentParser:
     pl = sub.add_parser("plan", help="o plano como fonte da fila (fichas ut-*.md com front matter)")
     pl.add_argument("acao", choices=("sync", "show"), help="sync: fichas -> fila e estado -> plano")
     pl.add_argument("dir", help="diretório das fichas (ut-*.md)")
+    pl.add_argument("--specs", help="diretório das specs (SPEC-*.md): mandam na ficha e absorvem")
     pl.add_argument("--plan", help="arquivo do plano com os marcadores da fila (grava a tabela)")
     pl.add_argument("--base-branch", default="main", help="branch de integração das fases")
     cx = sub.add_parser("connect", help="registra o ponte nos clientes MCP instalados")

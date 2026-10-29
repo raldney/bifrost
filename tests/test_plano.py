@@ -180,3 +180,47 @@ def test_fichas_saem_em_ordem_natural_do_id(tmp_path):
         ficha(tmp_path, nome, id=f'"pjc-{nome.replace("-", ".")}"', titulo='"x"')
     ids = [f.id for f in plano.ler_fichas(tmp_path)]
     assert ids == ["pjc-3.1", "pjc-3.2", "pjc-3.10", "pjc-4.1r", "pjc-4.1w", "pjc-10"]
+
+
+def spec(dir_: Path, nome: str, **meta) -> Path:
+    corpo = "\n".join(f"{k} = {v}" for k, v in meta.items())
+    arq = dir_ / f"SPEC-{nome}.md"
+    arq.write_text(f"+++\n{corpo}\n+++\n\n# SPEC {nome}\n")
+    return arq
+
+
+def test_spec_absorve_a_ficha_e_herda_as_dependencias(docs, tmp_path):
+    s = tmp_path / "specs"
+    s.mkdir()
+    spec(
+        s, "1.4", id='"pjc-1.4"', titulo='"Pontos+9"', absorve='["pjc-9"]', depende_de='["pjc-0.1"]'
+    )
+    fichas = plano.ler_fichas(docs, s)
+    assert [f.id for f in fichas] == ["pjc-0.1", "pjc-1.4"]
+    assert fichas[1].arquivo.name == "SPEC-1.4.md" and fichas[1].absorve == ("pjc-9",)
+
+
+def test_dependencia_da_absorvida_vira_a_da_dona(docs, tmp_path):
+    ficha(docs, "10", id='"pjc-10"', titulo='"Fim"', depende_de='["pjc-9"]')
+    s = tmp_path / "specs"
+    s.mkdir()
+    spec(s, "1.4", id='"pjc-1.4"', titulo='"Pontos"', absorve='["pjc-9"]')
+    fim = next(f for f in plano.ler_fichas(docs, s) if f.id == "pjc-10")
+    assert fim.depende_de == ("pjc-1.4",)
+
+
+def test_absorcao_mutua_e_erro(docs, tmp_path):
+    s = tmp_path / "specs"
+    s.mkdir()
+    spec(s, "1.4", id='"pjc-1.4"', titulo='"A"', absorve='["pjc-9"]')
+    spec(s, "9", id='"pjc-9"', titulo='"B"', absorve='["pjc-1.4"]')
+    with pytest.raises(ErroPonte, match="se absorvem"):
+        plano.ler_fichas(docs, s)
+
+
+def test_tabela_mostra_as_absorvidas_na_dona(docs, tmp_path):
+    s = tmp_path / "specs"
+    s.mkdir()
+    spec(s, "1.4", id='"pjc-1.4"', titulo='"Pontos"', absorve='["pjc-9"]')
+    con = core.abrir(tmp_path / "x.db")
+    assert "1.4 (+9)" in plano.tabela(con, plano.ler_fichas(docs, s))

@@ -118,7 +118,15 @@ ponte plan show docs/plans/unidades        # só imprime a tabela de estado
   está na fila do agente.
 
 Campos do front matter: `id` e `titulo` (obrigatórios), `raia`, `prioridade` (1 primeiro), `depende_de`, `toca`
-(padrões de arquivo que a fase pode alterar), `branch`, `critica`, `plano`.
+(padrões de arquivo que a fase pode alterar), `branch`, `critica`, `plano`, `absorve`.
+
+**Specs (`--specs DIR`):** `SPEC-*.md` com o mesmo front matter. A spec manda na ficha de mesmo `id` e, com
+`absorve = ["pjc-1.6"]`, cobre outras unidades: as absorvidas saem da fila e da tabela (a dona aparece como
+`1.5 (+1.6)`), e quem dependia delas passa a depender da dona. Duas specs que se absorvem são erro.
+
+```bash
+ponte plan sync docs/plans/unidades --specs docs/specs/pjc --plan docs/plans/meu-plano.md --base-branch refactor/x
+```
 
 ### 3.1 Alternativa antiga: seed em JSON
 
