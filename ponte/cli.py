@@ -248,15 +248,15 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
 def _stats(con: sqlite3.Connection) -> Any:
     s = core.stats(con)
     cab = (
-        f"{'agente':14} {'fases':>5} {'mesc.':>5} {'reviews':>7} {'devolv.':>7} {'dev/fase':>8}"
+        f"{'agent':14} {'phases':>5} {'merged':>6} {'reviews':>7} {'returned':>8} {'ret/phase':>9}"
         "  BLOQ IMPORT MENOR"
     )
     print(cab)  # noqa: T201
     for nome, a in s.items():
         x = a["achados"]
         print(  # noqa: T201
-            f"{nome:14} {a['fases']:>5} {a['mescladas']:>5} {a['reviews']:>7} {a['devolvidos']:>7} "
-            f"{a['devolucoes_por_fase']:>8}  "
+            f"{nome:14} {a['fases']:>5} {a['mescladas']:>6} {a['reviews']:>7} {a['devolvidos']:>8} "
+            f"{a['devolucoes_por_fase']:>9}  "
             f"{x['BLOQUEANTE']:>4} {x['IMPORTANTE']:>6} {x['MENOR']:>5}"
         )
     return None

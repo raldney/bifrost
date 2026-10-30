@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Inicia o servidor MCP do ponte (stdio). A configuração vem do ambiente do cliente MCP:
-# PONTE_REPO, PONTE_AGENT e, se preciso, PONTE_DB e PONTE_ADMIN. Funciona de qualquer diretório e
-# PRESERVA o diretório de trabalho do cliente (`--project`, não `--directory`): o servidor usa esse
-# diretório como padrão do `cwd` de `request_review`.
+# Starts the ponte MCP server (stdio). The configuration comes from the MCP client's environment:
+# PONTE_REPO, PONTE_AGENT and, if needed, PONTE_DB and PONTE_ADMIN. Works from any directory and
+# PRESERVES the client's working directory (`--project`, not `--directory`): the server uses that
+# directory as the default `cwd` of `request_review`.
 set -euo pipefail
 DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-# o projeto não é instalável (package = false): sem o cwd dele, o pacote `ponte` precisa do PYTHONPATH
+# the project is not installable (package = false): without its cwd, the `ponte` package needs PYTHONPATH
 export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
 exec uv run --quiet --project "$DIR" --extra server python -m ponte.server

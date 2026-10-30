@@ -1,13 +1,13 @@
 [project]
 name = "ponte"
 version = "0.1.0"
-description = "Coordenação de agentes de código sobre um repositório git: grafo de fases, reviews e travas."
+description = "Coordination of code agents over a git repository: phase graph, reviews and guards."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = []
 
 [project.optional-dependencies]
-# Só a camada do servidor MCP precisa do SDK; o núcleo (ponte/core.py) não importa `mcp`.
+# Only the MCP server layer needs the SDK; the core (ponte/core.py) does not import `mcp`.
 server = ["mcp==2.3.0", "anyio>=4"]
 
 [dependency-groups]

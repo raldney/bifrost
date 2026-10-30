@@ -9,7 +9,7 @@ Front matter format (TOML between `+++` lines; the field names are a stable cont
 
     +++
     id = "pjc-1.4"
-    titulo = "Pontos facultativos do template"
+    titulo = "Optional days off of the template"
     raia = "C"
     prioridade = 1
     depende_de = ["pjc-0.6"]
