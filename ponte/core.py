@@ -151,7 +151,13 @@ def _agora(agora: float | None) -> float:
 
 
 def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    r = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=False)
+    r = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
     if check and r.returncode != 0:
         raise ErroPonte(f"git {' '.join(args)} falhou: {(r.stderr or r.stdout).strip()}")
     return r
@@ -551,7 +557,8 @@ def request_review(  # noqa: PLR0913
     commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
     if commits == 0:
         raise ErroPonte(f"0 commits em {ref}..HEAD: não há nada para revisar")
-    arquivos = _git(cwd, "diff", "--no-renames", "--name-only", f"{ref}...HEAD").stdout.split()
+    saida = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
+    arquivos = [a for a in saida.split("\0") if a]  # -z: sem aspas nem quebra em espaço/acento
     escopo = json.loads(f["touches"])
     fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
     if fora:
