@@ -727,7 +727,8 @@ def submit_review(  # noqa: PLR0913
     """Grava o veredito. `approved` avisa o autor que o review passou e que só falta o merge do
     dono (a fase segura a raia até lá); depois do merge o mesmo revisor grava `merged`. `merged` só
     vale se o head da fase já for ancestral do branch BASE dela (não de outro branch de integração),
-    e fase crítica exige `user_ok`. `changes_requested` exige achados estruturados (file, line, problem, expected); `blocked` exige notas.
+    e fase crítica exige `user_ok`. `changes_requested` exige achados
+    estruturados (file, line, problem, expected); `blocked` exige notas.
 
     O git é conferido fora da transação, mas a gravação só acontece se o review continuar exatamente
     como foi validado: assumido por este revisor, com a reserva ainda valendo e o mesmo head_sha. Se
