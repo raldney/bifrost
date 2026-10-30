@@ -1,0 +1,91 @@
+"""Configuração por repositório: `<repo>/.ponte/config.toml`, lida com `tomllib`.
+
+Arquivo ausente = padrões genéricos. Chave desconhecida ou valor inválido é erro que cita a chave
+e o arquivo; nunca se ignora em silêncio.
+"""
+
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ponte.core import ErroPonte
+
+ARQUIVO = Path(".ponte") / "config.toml"
+BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
+
+
+@dataclass(frozen=True)
+class Config:
+    criticos: tuple[str, ...] = ()  # prefixos/arquivos que tornam o review crítico
+    branches_protegidas: frozenset[str] = frozenset({"main", "master"})
+    integrar: Path | None = None  # script de integração, relativo ao repo
+    fichas_glob: str = "ut-*.md"
+    specs_glob: str = "SPEC-*.md"
+    branch_padrao: str = BRANCH_PADRAO  # regex com o grupo `fase`
+    limite_agentes: int = 3
+    max_rodadas: int = 3  # devoluções (changes_requested) por fase antes de chamar o dono
+
+
+def _inteiro(chave: str, valor: Any) -> int:
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
+        raise ValueError(f"'{chave}' deve ser um inteiro >= 1, veio {valor!r}")
+    return valor
+
+
+def _texto(chave: str, valor: Any) -> str:
+    if not isinstance(valor, str) or not valor.strip():
+        raise ValueError(f"'{chave}' deve ser um texto não vazio, veio {valor!r}")
+    return valor
+
+
+def _lista(chave: str, valor: Any) -> list[str]:
+    if not isinstance(valor, list) or not all(isinstance(x, str) for x in valor):
+        raise ValueError(f"'{chave}' deve ser uma lista de textos, veio {valor!r}")
+    return valor
+
+
+def _regex(chave: str, valor: Any) -> str:
+    padrao = _texto(chave, valor)
+    try:
+        compilado = re.compile(padrao)
+    except re.error as e:
+        raise ValueError(f"'{chave}' não é uma regex válida ({e})") from e
+    if "fase" not in compilado.groupindex:
+        raise ValueError(f"'{chave}' precisa do grupo nomeado (?P<fase>...), veio {padrao!r}")
+    return padrao
+
+
+_LEITORES: dict[str, Any] = {
+    "criticos": lambda k, v: tuple(_lista(k, v)),
+    "branches_protegidas": lambda k, v: frozenset(_lista(k, v)),
+    "integrar": lambda k, v: Path(_texto(k, v)),
+    "fichas_glob": _texto,
+    "specs_glob": _texto,
+    "branch_padrao": _regex,
+    "limite_agentes": _inteiro,
+    "max_rodadas": _inteiro,
+}
+
+
+def carregar(repo: Path) -> Config:
+    """Lê `<repo>/.ponte/config.toml`; sem o arquivo, devolve os padrões."""
+    arquivo = repo / ARQUIVO
+    if not arquivo.is_file():
+        return Config()
+    try:
+        bruto = tomllib.loads(arquivo.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as e:
+        raise ErroPonte(f"{arquivo}: TOML inválido ({e})") from e
+    desconhecidas = sorted(set(bruto) - set(_LEITORES))
+    if desconhecidas:
+        raise ErroPonte(
+            f"{arquivo}: chave desconhecida '{desconhecidas[0]}' "
+            f"(chaves válidas: {', '.join(_LEITORES)})"
+        )
+    try:
+        valores = {k: _LEITORES[k](k, v) for k, v in bruto.items()}
+    except ValueError as e:
+        raise ErroPonte(f"{arquivo}: {e}") from e
+    return Config(**valores)
