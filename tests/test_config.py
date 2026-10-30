@@ -68,6 +68,10 @@ def test_config_e_imutavel():
         ("branches_protegidas = [2]", "branches_protegidas"),
         ("integrar = 3", "integrar"),
         ('integrar = ""', "integrar"),
+        ('integrar = "   "', "integrar"),
+        ('integrar = "/bin/sh"', "integrar"),
+        ('integrar = "tools/../../x.sh"', "integrar"),
+        ('integrar = "../x.sh"', "integrar"),
         ("fichas_glob = 1", "fichas_glob"),
         ('specs_glob = ""', "specs_glob"),
         ('branch_padrao = "feat/("', "branch_padrao"),
@@ -320,3 +324,16 @@ def test_erro_ponte_mora_em_modulo_neutro_e_core_reexporta():
     from ponte import core, erros
 
     assert core.ErroPonte is erros.ErroPonte
+
+
+def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, monkeypatch, capsys):
+    _aprovada(repo, tmp_path, monkeypatch)
+    fora = tmp_path / "fora"
+    fora.mkdir()
+    alvo = _script(fora)
+    (repo / "link.sh").symlink_to(alvo)
+    escrever(repo, 'integrar = "link.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 1
+    err = capsys.readouterr().err
+    assert "integrar" in err and "fora do repositório" in err
+    assert not (fora / "saida.txt").exists() and not (repo / "saida.txt").exists()

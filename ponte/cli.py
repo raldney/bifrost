@@ -286,6 +286,11 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         script = Path(args.script)
     elif cfg.integrar is not None:
         script = repo / cfg.integrar
+        if not script.resolve().is_relative_to(repo.resolve()):
+            raise core.ErroPonte(
+                f"`integrar = {str(cfg.integrar)!r}` em {repo / configuracao.ARQUIVO} resolve para "
+                f"{script.resolve()}, fora do repositório; use um script dentro do repo ou --script"
+            )
     else:
         raise core.ErroPonte(
             'não sei qual script integra a fase: defina `integrar = "caminho/do/script"` em '

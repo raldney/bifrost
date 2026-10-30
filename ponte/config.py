@@ -46,6 +46,16 @@ def _lista(chave: str, valor: Any) -> list[str]:
     return valor
 
 
+def _caminho_relativo(chave: str, valor: Any) -> Path:
+    caminho = Path(_texto(chave, valor))
+    if caminho.is_absolute() or ".." in caminho.parts:
+        raise ValueError(
+            f"'{chave}' deve ser um caminho relativo ao repo, sem '..' "
+            f"(veio {valor!r}); o script precisa ficar dentro do repositório"
+        )
+    return caminho
+
+
 def _regex(chave: str, valor: Any) -> str:
     padrao = _texto(chave, valor)
     try:
@@ -60,7 +70,7 @@ def _regex(chave: str, valor: Any) -> str:
 _LEITORES: dict[str, Any] = {
     "criticos": lambda k, v: tuple(_lista(k, v)),
     "branches_protegidas": lambda k, v: frozenset(_lista(k, v)),
-    "integrar": lambda k, v: Path(_texto(k, v)),
+    "integrar": _caminho_relativo,
     "fichas_glob": _texto,
     "specs_glob": _texto,
     "branch_padrao": _regex,
