@@ -1,6 +1,7 @@
 """Contrato MCP do servidor visto por um cliente de verdade (stdio): annotations, enums no schema,
 códigos de erro estáveis, prompt e resources. Só se acrescenta: o que já existia continua igual."""
 
+import json
 import re
 from pathlib import Path
 
@@ -228,3 +229,58 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
             return await s.call_tool("status", {})
 
     _recusou(asyncio.run(rodar()), "AMBIENTE_NAO_CONFIGURADO", "PONTE_REPO e PONTE_AGENT")
+
+
+# ── prompt e resources somente leitura ────────────────────────────────────────────────────
+
+
+def test_prime_tambem_e_prompt_com_o_mesmo_texto_da_ferramenta(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+
+    async def roteiro(s):
+        prompts = (await s.list_prompts()).prompts
+        p = await s.get_prompt("prime")
+        ferramenta = (await s.call_tool("prime", {})).structured_content["result"]
+        return prompts, p, ferramenta
+
+    prompts, p, ferramenta = conversar(repo, db, "g1", roteiro)
+    assert [x.name for x in prompts] == ["prime"]
+    assert p.messages[0].content.text == ferramenta
+    assert "# Memória do projeto" in ferramenta
+
+
+def test_status_fila_e_ficha_como_resources(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]), fase_dict("b", blocked_by=["a"]))
+
+    async def roteiro(s):
+        uris = {str(r.uri) for r in (await s.list_resources()).resources}
+        modelos = {t.uri_template for t in (await s.list_resource_templates()).resource_templates}
+        lido = {
+            u: json.loads((await s.read_resource(u)).contents[0].text)
+            for u in ("ponte://status", "ponte://queue", "ponte://phase/b")
+        }
+        return uris, modelos, lido
+
+    uris, modelos, lido = conversar(repo, db, "g1", roteiro)
+    assert uris == {"ponte://status", "ponte://queue"} and modelos == {"ponte://phase/{phase_id}"}
+    assert lido["ponte://status"]["mescladas"] == "0/2"
+    assert [x["fase"] for x in lido["ponte://queue"]["fila"]] == ["a"]
+    b = lido["ponte://phase/b"]
+    assert b["status"] == "OPEN" and b["bloqueada_por"] == ["a"] and b["instructions"] == "faça"
+
+
+def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+
+    async def roteiro(s):
+        try:
+            await s.read_resource("ponte://phase/zzz")
+        except Exception as e:
+            erro = str(e)
+        else:
+            erro = ""
+        inicio = (await s.call_tool("ready_work", {})).structured_content["fila"]
+        return erro, inicio
+
+    erro, fila = conversar(repo, db, "g1", roteiro)
+    assert "fase 'zzz' não existe" in erro and [x["fase"] for x in fila] == ["a"]

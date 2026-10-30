@@ -17,6 +17,7 @@ ok é o usuário, pela CLI (`ponte submit --user-ok`).
 """
 
 import functools
+import json
 import os
 import subprocess
 import time
@@ -28,7 +29,7 @@ from typing import Annotated, Any
 
 import anyio
 from mcp.server.mcpserver import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 from pydantic.config import JsonDict
@@ -73,6 +74,17 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
     finally:
         if con is not None:
             con.close()
+
+
+@contextmanager
+def _estado_de_leitura() -> Generator[tuple[Connection, Path, str]]:
+    """Como `_estado`, para resources: a recusa vira `ResourceError` (com o texto da trava) em vez
+    de `ToolError`, que o SDK trataria como queda."""
+    try:
+        with _estado() as e:
+            yield e
+    except ToolError as e:
+        raise ResourceError(str(e)) from e
 
 
 async def _batimentos(caminho_db: str | Path, sessao: str, intervalo_s: float) -> None:
@@ -225,6 +237,7 @@ def criar_servidor() -> MCPServer:
     _registrar_revisor(server)
     _registrar_memoria(server)
     _registrar_diagnostico(server)
+    _registrar_leitura(server)
     if os.environ.get("PONTE_ADMIN") == "1":
         _registrar_admin(server)
     return server
@@ -316,6 +329,35 @@ def _registrar_diagnostico(server: MCPServer) -> None:
                 if dados or time.time() >= limite:
                     return {"achou": bool(dados), "dados": dados}
                 time.sleep(2)
+
+
+def _registrar_leitura(server: MCPServer) -> None:
+    """Prompt e resources somente leitura. As ferramentas equivalentes continuam existindo: nem
+    todo cliente MCP expõe prompts e resources."""
+
+    @server.prompt(name="prime", description="A memória do projeto e o estado da fila.")
+    def prime_prompt() -> str:
+        with _estado() as (con, repo, _agent):
+            return memoria.prime(con, repo)
+
+    @server.resource("ponte://status", mime_type="application/json")
+    def status_resource() -> str:
+        """Visão geral: fases, status derivado, raias e agentes."""
+        with _estado_de_leitura() as (con, _repo, _agent):
+            return json.dumps(core.status(con), ensure_ascii=False)
+
+    @server.resource("ponte://queue", mime_type="application/json")
+    def fila_resource() -> str:
+        """A fila do agente, só consulta: não renova reserva nem assume fase."""
+        with _estado_de_leitura() as (con, repo, agent):
+            fila = core.ready_work(con, agent, renovar=False, config=config.carregar(repo))
+            return json.dumps(fila, ensure_ascii=False)
+
+    @server.resource("ponte://phase/{phase_id}", mime_type="application/json")
+    def fase_resource(phase_id: str) -> str:
+        """A ficha da fase: escopo, instruções, status derivado e dependências abertas."""
+        with _estado_de_leitura() as (con, _repo, _agent):
+            return json.dumps(core.ficha_da_fase(con, phase_id), ensure_ascii=False)
 
 
 def _registrar_memoria(server: MCPServer) -> None:

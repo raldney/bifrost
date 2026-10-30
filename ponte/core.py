@@ -885,6 +885,23 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
     }
 
 
+def ficha_da_fase(
+    con: sqlite3.Connection, fase_id: str, agora: float | None = None
+) -> dict[str, Any]:
+    """A ficha de uma fase (leitura pura): o que foi cadastrado, o status derivado e as
+    dependências ainda abertas. Quem não existe é recusado como em qualquer outra operação."""
+    agora = _agora(agora)
+    f = _fase(con, fase_id)
+    return {
+        "id": f["id"], "plan": f["plan"], "phase": f["phase"], "title": f["title"],
+        "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
+        "lane": f["lane"], "touches": json.loads(f["touches"]), "priority": f["priority"],
+        "critical": bool(f["critical"]), "agente": f["claimed_by"],
+        "status": status_da_fase(con, fase_id, agora),
+        "bloqueada_por": _bloqueadores_pendentes(con, fase_id, agora),
+    }  # fmt: skip
+
+
 def liberar_rodada(
     con: sqlite3.Connection, fase_id: str, n: int = 1, *, config: Config | None = None
 ) -> dict[str, Any]:
