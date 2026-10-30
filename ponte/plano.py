@@ -1,4 +1,5 @@
-"""O plano é a fonte da fila: cada unidade é uma ficha `ut-*.md` com metadados em front matter TOML.
+"""O plano é a fonte da fila: cada unidade é um arquivo de ficha com metadados em front matter TOML.
+O padrão do nome é `ut-*.md`, configurável em `fichas_glob` (`.ponte/config.toml`).
 
 `sincronizar` lê as fichas e cadastra/atualiza as fases no banco (a fila); `tabela` devolve o estado
 de cada unidade para voltar a uma seção do plano, entre marcadores. Não há seed separado:
@@ -12,7 +13,7 @@ Formato do front matter (TOML entre linhas `+++`):
     raia = "C"
     prioridade = 1
     depende_de = ["pjc-0.6"]
-    toca = ["backend/calculation/infrastructure/pjc/builder/build_geral.py"]
+    toca = ["src/pacote/modulo.py"]
     +++
 """
 
@@ -108,7 +109,8 @@ def _natural(texto: str) -> list[tuple[int, str]]:
 
 
 def descobrir_specs(diretorio: Path, config: Config | None = None) -> list[Path]:
-    """As pastas de specs ao lado do plano: `docs/plans/unidades` -> `docs/specs/<área>/`.
+    """As pastas de specs ao lado do plano, por convenção: `<x>/plans/<dir>` -> `<x>/specs/<área>/`
+    (ex.: `docs/plans/unidades` -> `docs/specs/<área>/`).
 
     Sem isso, um `plan sync docs/plans/unidades` sem `--specs` traria de volta as fichas antigas
     (já absorvidas) como fases da fila."""

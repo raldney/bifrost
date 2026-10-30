@@ -422,15 +422,19 @@ def montar_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
-    pl = sub.add_parser("plan", help="o plano como fonte da fila (fichas ut-*.md com front matter)")
+    pl = sub.add_parser(
+        "plan", help="o plano como fonte da fila (fichas com front matter; padrão fichas_glob)"
+    )
     pl.add_argument(
         "acao",
         choices=("sync", "show", "index"),
         help="sync: fichas -> fila e estado -> plano; index: índice de todas as specs",
     )
-    pl.add_argument("dir", help="diretório das fichas (ut-*.md); no `index`, a raiz das specs")
     pl.add_argument(
-        "--specs", action="append", help="pasta de specs (SPEC-*.md), repetível: mandam na ficha"
+        "dir", help="diretório das fichas (`fichas_glob`); no `index`, a raiz das specs"
+    )
+    pl.add_argument(
+        "--specs", action="append", help="pasta de specs (`specs_glob`), repetível: mandam na ficha"
     )
     pl.add_argument(
         "--prune", action="store_true",
