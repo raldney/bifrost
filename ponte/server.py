@@ -29,6 +29,7 @@ from typing import Any
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
 
 from ponte import config, core, memoria
 from ponte.log import registrar
@@ -166,6 +167,25 @@ def _com_log(server: MCPServer) -> None:
     server.tool = tool  # type: ignore[method-assign]
 
 
+def _anota(*, leitura: bool = False, idempotente: bool = False, mundo_aberto: bool = False,
+           destrutiva: bool = False) -> ToolAnnotations:  # fmt: skip
+    """Annotations MCP (dicas ao cliente, não garantias). `leitura`: não grava nada no ponte;
+    `destrutiva`: sobrescreve dado existente; `mundo_aberto`: fala com o remoto git (fetch)."""
+    if leitura:
+        return ToolAnnotations(read_only_hint=True, open_world_hint=mundo_aberto)
+    return ToolAnnotations(
+        read_only_hint=False, destructive_hint=destrutiva, idempotent_hint=idempotente,
+        open_world_hint=mundo_aberto,
+    )  # fmt: skip
+
+
+_LEITURA = _anota(leitura=True)
+# Renova a reserva do agente ou sincroniza a memória: grava no ponte, mas sem apagar e repetível.
+_RENOVA = _anota(idempotente=True)
+# Cria estado novo a cada chamada (não repetível), sem apagar nada.
+_GRAVA = _anota()
+
+
 def criar_servidor() -> MCPServer:
     server = MCPServer("ponte", instructions=INSTRUCOES, lifespan=_ciclo_de_vida)
     _com_log(server)
@@ -179,21 +199,21 @@ def criar_servidor() -> MCPServer:
 
 
 def _registrar_implementador(server: MCPServer) -> None:
-    @server.tool()
+    @server.tool(annotations=_RENOVA)
     def ready_work() -> dict[str, Any]:
         """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar uma fase destravada
         (dependências mescladas, sem disputa de raia ou arquivos, dentro do limite de agentes)."""
         with _estado() as (con, repo, agent):
             return core.ready_work(con, agent, config=config.carregar(repo))
 
-    @server.tool()
+    @server.tool(annotations=_anota(mundo_aberto=True))  # fetch da base
     def start_phase(phase_id: str) -> dict[str, Any]:
         """Reserva a fase e cria o worktree a partir da base dela. Devolve branch, worktree,
         escopo (`touches`), instruções e as variáveis de ambiente de isolamento."""
         with _estado() as (con, repo, agent):
             return core.start_phase(con, repo, agent, phase_id, config=config.carregar(repo))
 
-    @server.tool()
+    @server.tool(annotations=_GRAVA)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
         """Pede review da fase do branch em que o worktree está. `tests`: comandos rodados e
         resultado. `cwd`: o worktree da fase (padrão: o diretório do servidor)."""
@@ -202,26 +222,26 @@ def _registrar_implementador(server: MCPServer) -> None:
                 con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.carregar(repo)
             )
 
-    @server.tool()
+    @server.tool(annotations=_RENOVA)
     def inbox() -> dict[str, Any]:
         """Vereditos ainda não confirmados. Ler não os remove; só o `ack`."""
         with _estado() as (con, _repo, agent):
             return {"mensagens": core.inbox(con, agent)}
 
-    @server.tool()
+    @server.tool(annotations=_anota(idempotente=True))
     def ack(review_id: int) -> dict[str, Any]:
         """Confirma a leitura do veredito de um review seu."""
         with _estado() as (con, _repo, agent):
             core.ack(con, agent, review_id)
             return {"review": review_id, "confirmado": True}
 
-    @server.tool()
+    @server.tool(annotations=_LEITURA)
     def status() -> dict[str, Any]:
         """Visão geral: fases, status derivado, raias e agentes."""
         with _estado() as (con, _repo, _agent):
             return core.status(con)
 
-    @server.tool()
+    @server.tool(annotations=_LEITURA)
     def agents() -> dict[str, Any]:
         """Agentes conectados agora (id, cliente, há quanto tempo, último sinal). Útil para saber se
         o revisor ou o implementador está de pé antes de pedir algo a ele."""
@@ -230,7 +250,7 @@ def _registrar_implementador(server: MCPServer) -> None:
 
 
 def _registrar_diagnostico(server: MCPServer) -> None:
-    @server.tool()
+    @server.tool(annotations=_LEITURA)
     def whoami() -> dict[str, Any]:
         """Quem sou eu para o ponte: agente, repositório, versão do código, se o servidor está
         desatualizado (reinicie a sessão) e as ferramentas que este servidor expõe."""
@@ -241,7 +261,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
                 "codigo_mudou": _codigo_mudou(), "ferramentas": sorted(_FERRAMENTAS),
             }  # fmt: skip
 
-    @server.tool()
+    @server.tool(annotations=_LEITURA)
     def wait_for(what: str, timeout_s: int = 20) -> dict[str, Any]:
         """Espera (até `timeout_s`, no máximo 25) por `inbox` (veredito para mim), `fila` (trabalho
         novo para mim) ou `reviews` (review pendente para revisar). Devolve {achou, dados}. Se
@@ -265,7 +285,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
 
 
 def _registrar_memoria(server: MCPServer) -> None:
-    @server.tool()
+    @server.tool(annotations=_anota(idempotente=True))
     def remember(fact: str, tag: str | None = None) -> dict[str, Any]:
         """Guarda um fato durável do projeto (decisão, preferência, armadilha) para as próximas
         sessões. Versionado em `.ponte/memoria.jsonl`; o mesmo fato dito duas vezes é um só."""
@@ -275,7 +295,7 @@ def _registrar_memoria(server: MCPServer) -> None:
             memoria.sincronizar(con, repo)
             return {"id": mid}
 
-    @server.tool()
+    @server.tool(annotations=_RENOVA)
     def prime() -> str:
         """A memória do projeto e o estado da fila: leia ao abrir uma sessão."""
         with _estado() as (con, repo, _agent):
@@ -283,20 +303,20 @@ def _registrar_memoria(server: MCPServer) -> None:
 
 
 def _registrar_revisor(server: MCPServer) -> None:
-    @server.tool()
+    @server.tool(annotations=_LEITURA)
     def list_pending() -> dict[str, Any]:
         """Reviews esperando revisor, com resumo, arquivos e stat (nunca o diff inteiro)."""
         with _estado() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
-    @server.tool()
+    @server.tool(annotations=_GRAVA)
     def claim_review(review_id: int) -> dict[str, Any]:
         """Assume o review de forma atômica. Recusa se o revisor for o autor da fase."""
         with _estado() as (con, _repo, agent):
             core.claim_review(con, agent, review_id)
             return {"review": review_id, "assumido_por": agent}
 
-    @server.tool()
+    @server.tool(annotations=_anota(mundo_aberto=True))  # merged: fetch
     def submit_review(
         review_id: int,
         verdict: str,
@@ -313,7 +333,7 @@ def _registrar_revisor(server: MCPServer) -> None:
 
 
 def _registrar_admin(server: MCPServer) -> None:
-    @server.tool()
+    @server.tool(annotations=_anota(idempotente=True, destrutiva=True))  # sobrescreve a fase
     def upsert_phase(  # noqa: PLR0913
         id: str,
         plan: str,
