@@ -21,7 +21,7 @@ def seed_json(tmp_path, fases):
 
 def fase(fid, **kw):
     return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": fid,
-            "instructions": "x", "base_branch": "integ", **kw}  # fmt: skip
+            "instructions": "x", "base_branch": "integ", "touches": ["*"], **kw}  # fmt: skip
 
 
 def test_seed_status_e_export(repo, tmp_path, capsys):

@@ -66,8 +66,10 @@ def con(tmp_path: Path):
 
 
 def fase(  # noqa: PLR0913
-    con, fid: str, *, blocked_by=(), lane=None, touches=(), critical=False, priority=2
+    con, fid: str, *, blocked_by=(), lane=None, touches=None, critical=False, priority=2
 ):
+    # sem `touches` o review é recusado (padrão seguro): os testes usam escopo aberto, salvo `()`
+    touches = ("*",) if touches is None else touches
     core.upsert_phase(
         con, fid, plan="t", phase=fid, slug=fid, title=f"Fase {fid}",
         instructions="faça", base_branch="integ", lane=lane, touches=touches,

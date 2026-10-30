@@ -99,7 +99,7 @@ def test_valor_invalido_cita_a_chave_e_o_arquivo(tmp_path, texto, trecho):
 
 def _criticidade(con, repo, arquivo, cfg):
     core.upsert_phase(con, "a", plan="t", phase="a", slug="a", title="A", instructions="x",
-                      base_branch="integ")  # fmt: skip
+                      base_branch="integ", touches=["*"])  # fmt: skip
     dados = core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, arquivo)
@@ -178,8 +178,8 @@ def test_limite_agentes_configurado_corta_a_fila(con, repo):
 
 
 def test_limite_agentes_barra_start_phase_alem_do_teto(con, repo):
-    fase(con, "a")
-    fase(con, "b")
+    fase(con, "a", touches=["a/**"])
+    fase(con, "b", touches=["b/**"])
     cfg = config.Config(limite_agentes=1)
     core.start_phase(con, repo, "g1", "a", agora=T0, config=cfg)
     with pytest.raises(ErroPonte, match="limite de 1 agentes"):
@@ -367,7 +367,7 @@ def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch)
     monkeypatch.setenv("PONTE_DB", str(db))
     con = core.abrir(db)
     core.upsert_phase(con, "a", plan="t2", phase="a", slug="a", title="A", instructions="x",
-                      base_branch="integ")  # fmt: skip
+                      base_branch="integ", touches=["*"])  # fmt: skip
     dados = core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, "a.txt")

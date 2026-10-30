@@ -397,7 +397,7 @@ def test_fila_traz_uma_fase_por_raia_e_so_as_vagas_livres(con):
 
 def test_fila_respeita_as_vagas_quando_ja_ha_agentes_ativos(con, repo):
     for n in "abcd":
-        fase(con, n, lane=n.upper())
+        fase(con, n, lane=n.upper(), touches=[f"{n}/**"])
     core.start_phase(con, repo, "g-a", "a", agora=T0)
     assert ids(core.ready_work(con, "g1", T0)) == ["b", "c"]  # 1 ativa: sobram 2 vagas
 

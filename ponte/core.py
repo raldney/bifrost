@@ -514,6 +514,20 @@ def _fase_do_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
     return f
 
 
+def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
+    """Recusa `touches` vazio (salvo `touches_vazio = "livre"`) e arquivos fora do `touches`."""
+    escopo = json.loads(f["touches"])
+    if not escopo and arquivos and cfg.touches_vazio == "recusar":
+        raise ErroPonte(
+            f"a fase '{f['id']}' não declara `touches` e o review tem arquivos alterados: sem "
+            "escopo declarado, qualquer mudança passaria. Declare `toca` na ficha da fase ou, no "
+            '.ponte/config.toml do repo, use touches_vazio = "livre" para liberar'
+        )
+    fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
+    if fora:
+        raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
+
+
 def request_review(  # noqa: PLR0913
     con: sqlite3.Connection,
     cwd: Path,
@@ -559,10 +573,7 @@ def request_review(  # noqa: PLR0913
         raise ErroPonte(f"0 commits em {ref}..HEAD: não há nada para revisar")
     saida = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
     arquivos = [a for a in saida.split("\0") if a]  # -z: sem aspas nem quebra em espaço/acento
-    escopo = json.loads(f["touches"])
-    fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
-    if fora:
-        raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
+    _checar_escopo(f, arquivos, cfg)
     critica = f["critical"] or any(cfg.e_critico(a) for a in arquivos)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()

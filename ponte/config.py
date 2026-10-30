@@ -28,6 +28,7 @@ class Config:
     branch_padrao: str = BRANCH_PADRAO  # regex com o grupo `fase`
     limite_agentes: int = 3
     max_rodadas: int = 3  # devoluções (changes_requested) por fase antes de chamar o dono
+    touches_vazio: str = "recusar"  # fase sem `touches`: "recusar" (padrão) ou "livre"
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: item terminado em "/" casa tudo sob o diretório; os demais, só o arquivo."""
@@ -82,6 +83,12 @@ def _regex(chave: str, valor: Any) -> str:
     return padrao
 
 
+def _touches_vazio(chave: str, valor: Any) -> str:
+    if valor not in ("recusar", "livre"):
+        raise ValueError(f'\'{chave}\' deve ser "recusar" ou "livre", veio {valor!r}')
+    return str(valor)
+
+
 _LEITORES: dict[str, Any] = {
     "criticos": lambda k, v: tuple(_itens(k, v)),
     "branches_protegidas": lambda k, v: frozenset(_itens(k, v)),
@@ -92,6 +99,7 @@ _LEITORES: dict[str, Any] = {
     "branch_padrao": _regex,
     "limite_agentes": _inteiro,
     "max_rodadas": _inteiro,
+    "touches_vazio": _touches_vazio,
 }
 
 

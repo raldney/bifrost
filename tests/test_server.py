@@ -17,7 +17,7 @@ RAIZ = Path(__file__).resolve().parent.parent
 
 def fase(fid, **kw):
     return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": f"Fase {fid}",
-            "instructions": "faça", "base_branch": "integ", **kw}  # fmt: skip
+            "instructions": "faça", "base_branch": "integ", "touches": ["*"], **kw}  # fmt: skip
 
 
 async def _sessao(env: dict[str, str], roteiro) -> Any:

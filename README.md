@@ -270,6 +270,7 @@ Chave desconhecida ou valor inválido é erro com o nome da chave e do arquivo; 
 | `branch_padrao` | `"feat/[a-z0-9]+-(?P<fase>.+)"` | Regex do branch da fase; o grupo `fase` vira o sufixo passado ao script. |
 | `limite_agentes` | `3` | Fases em andamento ao mesmo tempo (inteiro >= 1). |
 | `max_rodadas` | `3` | Devoluções por fase antes de chamar o dono (inteiro >= 1). |
+| `touches_vazio` | `"recusar"` | O que fazer quando a fase não declara `touches` (`toca` na ficha) e o review tem arquivos alterados. `"recusar"` (padrão, seguro): `request_review` é recusado, porque sem escopo qualquer mudança passaria. `"livre"`: comportamento antigo, sem checagem de escopo. Outro valor é erro. **Mudança de comportamento (padrão):** antes, `touches` vazio liberava tudo. |
 
 ```toml
 # ~/Projects/meu-repo/.ponte/config.toml
@@ -280,6 +281,7 @@ fichas_glob = "ficha-*.md"
 branch_padrao = "feat/[a-z0-9]+-(?P<fase>.+)"
 limite_agentes = 2
 max_rodadas = 4
+touches_vazio = "recusar"
 ```
 
 Layout esperado de `ponte plan`: o diretório das fichas (`fichas_glob`) guarda também o arquivo `comum`; as specs

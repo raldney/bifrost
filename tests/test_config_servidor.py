@@ -36,7 +36,7 @@ def test_mcp_ready_work_respeita_limite_agentes_do_repo(repo, tmp_path):
 
 
 def test_mcp_start_phase_respeita_limite_agentes_do_repo(repo, tmp_path):
-    db = _semear(repo, tmp_path, fase_dict("a"), fase_dict("b"))
+    db = _semear(repo, tmp_path, fase_dict("a", touches=["a/**"]), fase_dict("b", touches=["b/**"]))
     _config(repo, "limite_agentes = 1\n")
 
     async def iniciar(fid):
@@ -150,3 +150,21 @@ def test_cli_wait_ready_com_config_invalida_da_erro_claro(repo_invalido, capsys)
     rc = cli.main(["--repo", str(repo_invalido), "wait", "--ready", "g1", "--timeout", "1"])
     err = capsys.readouterr().err
     assert rc == 1 and "limite_agentes" in err and "config.toml" in err
+
+
+@pytest.mark.parametrize(("toml", "erro"), [("", True), ('touches_vazio = "livre"\n', False)])
+def test_mcp_request_review_com_touches_vazio_segue_o_config_do_repo(repo, tmp_path, toml, erro):
+    db = _semear(repo, tmp_path, fase_dict("a", touches=[]))
+    if toml:
+        _config(repo, toml)
+
+    async def roteiro(s):
+        ini = dados(await s.call_tool("start_phase", {"phase_id": "a"}))
+        commitar(Path(ini["worktree"]), "a.txt")
+        args = {"summary": "s", "tests": "t", "cwd": ini["worktree"]}
+        return await s.call_tool("request_review", args)
+
+    r = conversar(repo, db, "g1", roteiro)
+    assert r.is_error is erro
+    if erro:
+        assert "touches_vazio" in r.content[0].text
