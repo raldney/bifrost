@@ -19,10 +19,10 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ponte.config import Config
+from ponte.config import Config
+from ponte.erros import ErroPonte
 
 LEASE_FASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
@@ -90,10 +90,6 @@ CREATE TABLE IF NOT EXISTS events (
     data TEXT NOT NULL DEFAULT '{}'
 );
 """
-
-
-class ErroPonte(Exception):
-    """Operação recusada por uma trava; a mensagem diz o que corrigir."""
 
 
 def _identidade_repo(repo: Path) -> str:
@@ -325,8 +321,6 @@ def _ativas(con: sqlite3.Connection, agora: float) -> list[str]:
 
 def _cfg(config: Config | None) -> Config:
     """A configuração do repositório; sem ela, os padrões genéricos."""
-    from ponte.config import Config
-
     return config or Config()
 
 

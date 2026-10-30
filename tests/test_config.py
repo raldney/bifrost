@@ -314,3 +314,9 @@ def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch)
     escrever(repo, 'integrar = "integrar.sh"\n')
     assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 0
     assert (repo / "saida.txt").read_text().startswith("a|")
+
+
+def test_erro_ponte_mora_em_modulo_neutro_e_core_reexporta():
+    from ponte import core, erros
+
+    assert core.ErroPonte is erros.ErroPonte

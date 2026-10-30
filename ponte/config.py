@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ponte.core import ErroPonte
+from ponte.erros import ErroPonte
 
 ARQUIVO = Path(".ponte") / "config.toml"
 BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
