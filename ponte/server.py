@@ -251,7 +251,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
             raise ToolError("what deve ser 'inbox', 'fila' ou 'reviews'")
         limite = time.time() + max(1, min(timeout_s, 25))
         with _estado() as (con, repo, agent):
-            cfg = config.carregar(repo)
+            cfg = config.carregar(repo) if what == "fila" else None
             while True:
                 if what == "inbox":
                     dados: Any = core.inbox(con, agent, renovar=False)

@@ -88,7 +88,9 @@ def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
         time.sleep(args.intervalo)
 
 
-def _esperar(con: sqlite3.Connection, args: argparse.Namespace, cfg: configuracao.Config) -> Any:
+def _esperar(
+    con: sqlite3.Connection, args: argparse.Namespace, cfg: configuracao.Config | None
+) -> Any:
     """Bloqueia até haver o que o chamador espera e imprime o achado (saída 0), ou até o tempo
     acabar (saída 2). Pensado para rodar em segundo plano: quando termina, quem o lançou é acordado.
     Só consulta; nunca renova reserva nem assume nada."""
@@ -322,7 +324,7 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
             case "status" | "pending" | "agents" | "watch":
                 return _leitura(con, args)
             case "wait":
-                return _esperar(con, args, configuracao.carregar(repo))
+                return _esperar(con, args, configuracao.carregar(repo) if args.ready else None)
             case "plan" | "remember" | "forget" | "prime":
                 return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
             case "liberar-rodada" | "stats" | "merge" | "state":

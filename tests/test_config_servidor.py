@@ -123,3 +123,30 @@ def test_cli_config_invalida_quebra_com_mensagem_clara_nos_que_a_usam(
     rc = cli.main(["--repo", str(repo_invalido), *comando])
     err = capsys.readouterr().err
     assert rc == 1 and "limite_agentes" in err and "config.toml" in err
+
+
+def test_mcp_wait_for_inbox_e_reviews_ignoram_config_invalida_e_fila_falha(repo, tmp_path):
+    db = _semear(repo, tmp_path, fase_dict("a"))
+    _config(repo, "limite_agentes = 0\n")
+
+    async def roteiro(s):
+        return [
+            await s.call_tool("wait_for", {"what": w, "timeout_s": 1})
+            for w in ("inbox", "reviews", "fila")
+        ]
+
+    inbox, reviews, fila = conversar(repo, db, "g1", roteiro)
+    assert inbox.is_error is False and reviews.is_error is False
+    assert fila.is_error is True and "limite_agentes" in fila.content[0].text
+    assert "config.toml" in fila.content[0].text
+
+
+def test_cli_wait_sem_ready_ignora_config_invalida(repo_invalido):
+    rc = cli.main(["--repo", str(repo_invalido), "wait", "--inbox", "g1", "--timeout", "1"])
+    assert rc != 1
+
+
+def test_cli_wait_ready_com_config_invalida_da_erro_claro(repo_invalido, capsys):
+    rc = cli.main(["--repo", str(repo_invalido), "wait", "--ready", "g1", "--timeout", "1"])
+    err = capsys.readouterr().err
+    assert rc == 1 and "limite_agentes" in err and "config.toml" in err
