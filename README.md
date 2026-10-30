@@ -488,6 +488,42 @@ não são tocados; remova-os à mão (`git worktree remove`, `git branch -D`).
 | `status` | todos | Fases, status e agentes |
 | `upsert_phase(...)` | admin (`PONTE_ADMIN=1`) | Cadastra ou atualiza fase e dependências; não mexe no estado |
 
+### Contrato MCP (o que o cliente enxerga além do nome das ferramentas)
+
+Tudo abaixo só acrescenta: nomes de ferramentas, campos de retorno e o texto das mensagens são os de sempre.
+
+- **Annotations** (dicas ao cliente): `status`, `agents`, `list_pending`, `whoami` e `wait_for` são somente leitura. `ready_work`, `inbox` e `prime` não são: renovam a reserva do agente ou sincronizam a memória (idempotentes, não destrutivas). `ack` e `remember` são idempotentes; `claim_review` e `request_review` criam estado novo a cada chamada; `start_phase` e `submit_review` também falam com o remoto git (`fetch`, `openWorldHint`); `upsert_phase` sobrescreve a fase (`destructiveHint`).
+- **Valores fechados no JSON Schema**: `verdict` (`approved`, `blocked`, `changes_requested`, `merged`), `what` de `wait_for` (`fila`, `inbox`, `reviews`) e `severity` dos findings (`BLOQUEANTE`, `IMPORTANTE`, `MENOR`). Entram como `enum` no schema, sem `Literal`: o valor inválido continua chegando ao core e recebendo a mesma mensagem de sempre.
+- **Erros com código estável**: a ferramenta recusada devolve `isError` e o texto `[CODIGO] mensagem` (o SDK 2.3.0 antepõe `Error executing tool <nome>: ` e não deixa anexar campo estruturado ao erro, então o código viaja no texto). Em Python, `ErroPonte.codigo` (padrão `ERRO_PONTE`).
+- **Prompt e resources somente leitura**: prompt `prime`; resources `ponte://status`, `ponte://queue` (a fila sem renovar nem assumir) e `ponte://phase/{phase_id}` (ficha da fase). As ferramentas equivalentes continuam.
+- **outputSchema**: `ack`, `claim_review`, `remember`, `inbox`, `agents`, `list_pending`, `wait_for` e `status` publicam esquema com as chaves; as demais (forma variável) ficam com objeto aberto. O dict devolvido é o mesmo.
+
+| Código | Quando |
+|---|---|
+| `FASE_INEXISTENTE` | a fase não está cadastrada |
+| `FASE_STATUS_INVALIDO` | `start_phase` em fase que não está OPEN/ABANDONED |
+| `FASE_BLOQUEADA` | dependência aberta ou conflito de raia/arquivos |
+| `LIMITE_AGENTES` | já há `limite_agentes` agentes em paralelo |
+| `FASE_RESERVADA_OUTRO_AGENTE` | `request_review` de fase reservada para outro |
+| `BRANCH_SEM_FASE` / `BRANCH_PROTEGIDO` | o branch do `cwd` não é de fase / é protegido ou de integração |
+| `REVIEW_DADOS_OBRIGATORIOS` | `summary` ou `tests` vazios |
+| `TOUCHES_VAZIO` / `ESCOPO_VIOLADO` | fase sem `touches` / arquivos fora do `touches` |
+| `TETO_DEVOLUCOES` / `REVIEW_EM_ANDAMENTO` | teto de devoluções / review já em revisão |
+| `REVIEW_INEXISTENTE` / `REVIEW_INDISPONIVEL` | review não existe / já assumido ou decidido |
+| `REVISOR_IGUAL_AUTOR` | o revisor é o autor da fase |
+| `REVIEW_NAO_ASSUMIDO` / `RESERVA_EXPIRADA` / `REVIEW_MUDOU` | `submit_review` sem assumir / reserva vencida / mudou desde a validação |
+| `VEREDITO_INVALIDO` | `verdict` fora do conjunto |
+| `FINDINGS_OBRIGATORIOS` / `FINDING_INCOMPLETO` / `SEVERIDADE_INVALIDA` | achados ausentes, sem campo obrigatório ou com severidade inválida |
+| `APPROVED_COM_ACHADO_GRAVE` / `BLOCKED_SEM_NOTAS` | `approved` com achado grave / `blocked` sem `notes` |
+| `FASE_CRITICA_SEM_USER_OK` | merge de fase crítica sem o OK do dono |
+| `MERGE_NAO_VERIFICADO` | o head não está na base ou o fetch falhou |
+| `SEM_VEREDITO_PARA_CONFIRMAR` | `ack` sem veredito |
+| `CICLO_DE_FASES` | dependência circular no `upsert_phase` |
+| `CONFIG_INVALIDA` | `.ponte/config.toml` inválido |
+| `AMBIENTE_NAO_CONFIGURADO` | falta `PONTE_REPO`/`PONTE_AGENT` |
+| `PARAMETRO_INVALIDO` | `what` de `wait_for` fora do conjunto |
+| `ERRO_PONTE` | qualquer outra recusa (sem código específico) |
+
 ### CLI
 
 `uv run python -m ponte [--repo R] [--db D] <comando>` (ou `PONTE_REPO` / `PONTE_DB`):
