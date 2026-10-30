@@ -15,6 +15,7 @@ from typing import Any
 
 from ponte import conectar, core, estado, memoria, plano
 from ponte import config as configuracao
+from ponte import init as inicio
 from ponte.log import registrar
 
 
@@ -417,11 +418,34 @@ def _gerenciar(args: argparse.Namespace) -> int:
     return 0 if all(v.ok for v in verificacoes) else 1
 
 
+def _iniciar(args: argparse.Namespace) -> int:
+    """init: só escreve dentro do repositório alvo (`--repo`, padrão o diretório atual)."""
+    resultado = inicio.iniciar(
+        Path(args.repo or os.environ.get("PONTE_REPO") or ".").resolve(), forcar=args.force
+    )
+    for aviso in resultado.avisos:
+        print(f"aviso: {aviso}", file=sys.stderr)  # noqa: T201
+    situacao = "criado" if resultado.config_criada else "já existe (use --force para refazer)"
+    print(f"{situacao}: {configuracao.ARQUIVO}")  # noqa: T201
+    if resultado.gitignore_alterado:
+        print(f".gitignore: acrescentado {inicio.LINHA_IGNORADA}")  # noqa: T201
+    print(  # noqa: T201
+        "\nPróximos passos:\n"
+        "  1. ponte connect                  # registra o ponte nos clientes MCP instalados\n"
+        "  2. ponte plan sync <dir-fichas> --plan <plano.md> --base-branch <integração>\n"
+        "                                    # cria a fila a partir das fichas ut-*.md\n"
+        "  3. ponte doctor                   # confere a instalação e os registros"
+    )
+    return 0
+
+
 def montar_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ponte", description=__doc__)
     p.add_argument("--repo", help="repositório alvo (ou PONTE_REPO)")
     p.add_argument("--db", help="banco SQLite (ou PONTE_DB)")
     sub = p.add_subparsers(dest="comando", required=True)
+    ini = sub.add_parser("init", help="prepara o repositório: .ponte/config.toml e .gitignore")
+    ini.add_argument("--force", action="store_true", help="refaz o config.toml existente")
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
@@ -523,6 +547,8 @@ def montar_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = montar_parser().parse_args(argv)
     try:
+        if args.comando == "init":
+            return _iniciar(args)
         if args.comando in ("connect", "disconnect", "doctor"):
             return _gerenciar(args)
         resultado = _executar(args)
