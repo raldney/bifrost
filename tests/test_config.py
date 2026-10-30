@@ -64,6 +64,10 @@ def test_config_e_imutavel():
         ("max_rodadas = 1.5", "max_rodadas"),
         ('criticos = "db/"', "criticos"),
         ("criticos = [1]", "criticos"),
+        ('criticos = ["db/", ""]', "criticos"),
+        ('criticos = ["  "]', "criticos"),
+        ('branches_protegidas = [""]', "branches_protegidas"),
+        ('branches_protegidas = ["main", " "]', "branches_protegidas"),
         ('branches_protegidas = "main"', "branches_protegidas"),
         ("branches_protegidas = [2]", "branches_protegidas"),
         ("integrar = 3", "integrar"),
@@ -108,6 +112,31 @@ def test_criticos_configurado_marca_o_prefixo_como_critico(con, repo):
 
 def test_criticos_configurado_nao_marca_arquivo_fora_do_prefixo(con, repo):
     assert _criticidade(con, repo, "src/x.py", config.Config(criticos=("db/",))) == "normal"
+
+
+CRITICOS_DO_EXTRATOR = (
+    "backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py",
+)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("arquivo", "esperada"),
+    [
+        ("Dockerfile", "critica"),
+        ("Dockerfile.dev", "normal"),
+        ("sub/Dockerfile", "normal"),
+        ("backend/server.py", "critica"),
+        ("backend/server.pyc", "normal"),
+        ("backend/migrations/0001.py", "critica"),
+        ("backend/migrations/sub/0002.py", "critica"),
+        ("backend/migrationsx/a.py", "normal"),
+        (".github/workflows/ci.yml", "critica"),
+        (".github/CODEOWNERS", "normal"),
+    ],
+)
+def test_criticos_barra_final_e_prefixo_e_sem_barra_e_arquivo_exato(con, repo, arquivo, esperada):
+    cfg = config.Config(criticos=CRITICOS_DO_EXTRATOR)
+    assert _criticidade(con, repo, arquivo, cfg) == esperada
 
 
 # ── branches_protegidas ─────────────────────────────────────────────────────────────────────

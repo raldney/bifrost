@@ -261,9 +261,9 @@ Chave desconhecida ou valor inválido é erro com o nome da chave e do arquivo; 
 
 | Chave | Padrão | Efeito |
 |---|---|---|
-| `criticos` | `[]` | Lista de prefixos/arquivos; tocar em um deles torna o review crítico (o merge exige `--user-ok`). |
+| `criticos` | `[]` | Lista de caminhos; tocar em um deles torna o review crítico (o merge exige `--user-ok`). Item terminado em `/` é **prefixo de diretório** (`"db/migrations/"` casa tudo sob ele); sem `/` final é **arquivo exato** (`"Dockerfile"` não casa `Dockerfile.dev` nem `sub/Dockerfile`). Item vazio é erro. |
 | `branches_protegidas` | `["main", "master"]` | Branches de onde `request_review` recusa pedir review. |
-| `integrar` | ausente | Script de integração, relativo ao repo, usado por `ponte merge`. |
+| `integrar` | ausente | Script de integração, usado por `ponte merge`. Caminho relativo ao repo, sem `..` e que resolva (symlinks inclusos) dentro do repo; absoluto ou `..` é erro. O `--script` da linha de comando continua livre. |
 | `fichas_glob` | `"ut-*.md"` | Padrão dos arquivos de ficha lidos por `ponte plan`. |
 | `specs_glob` | `"SPEC-*.md"` | Padrão dos arquivos de spec. |
 | `branch_padrao` | `"feat/[a-z0-9]+-(?P<fase>.+)"` | Regex do branch da fase; o grupo `fase` vira o sufixo passado ao script. |

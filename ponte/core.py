@@ -556,7 +556,7 @@ def request_review(  # noqa: PLR0913
     fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
     if fora:
         raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
-    critica = f["critical"] or any(a.startswith(cfg.criticos) for a in arquivos)
+    critica = f["critical"] or any(cfg.e_critico(a) for a in arquivos)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
     dados = (head, summary.strip(), tests.strip(), json.dumps(arquivos), commits, stat,

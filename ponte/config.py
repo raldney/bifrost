@@ -18,7 +18,8 @@ BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
 
 @dataclass(frozen=True)
 class Config:
-    criticos: tuple[str, ...] = ()  # prefixos/arquivos que tornam o review crítico
+    # item com "/" final = prefixo de diretório; sem "/" final = caminho de arquivo exato
+    criticos: tuple[str, ...] = ()
     branches_protegidas: frozenset[str] = frozenset({"main", "master"})
     integrar: Path | None = None  # script de integração, relativo ao repo
     fichas_glob: str = "ut-*.md"
@@ -26,6 +27,12 @@ class Config:
     branch_padrao: str = BRANCH_PADRAO  # regex com o grupo `fase`
     limite_agentes: int = 3
     max_rodadas: int = 3  # devoluções (changes_requested) por fase antes de chamar o dono
+
+    def e_critico(self, arquivo: str) -> bool:
+        """`criticos`: item terminado em "/" casa tudo sob o diretório; os demais, só o arquivo."""
+        return any(
+            arquivo.startswith(c) if c.endswith("/") else arquivo == c for c in self.criticos
+        )
 
 
 def _inteiro(chave: str, valor: Any) -> int:
@@ -44,6 +51,13 @@ def _lista(chave: str, valor: Any) -> list[str]:
     if not isinstance(valor, list) or not all(isinstance(x, str) for x in valor):
         raise ValueError(f"'{chave}' deve ser uma lista de textos, veio {valor!r}")
     return valor
+
+
+def _itens(chave: str, valor: Any) -> list[str]:
+    itens = _lista(chave, valor)
+    if any(not x.strip() for x in itens):
+        raise ValueError(f"'{chave}' não aceita item vazio ou só espaços, veio {valor!r}")
+    return itens
 
 
 def _caminho_relativo(chave: str, valor: Any) -> Path:
@@ -68,8 +82,8 @@ def _regex(chave: str, valor: Any) -> str:
 
 
 _LEITORES: dict[str, Any] = {
-    "criticos": lambda k, v: tuple(_lista(k, v)),
-    "branches_protegidas": lambda k, v: frozenset(_lista(k, v)),
+    "criticos": lambda k, v: tuple(_itens(k, v)),
+    "branches_protegidas": lambda k, v: frozenset(_itens(k, v)),
     "integrar": _caminho_relativo,
     "fichas_glob": _texto,
     "specs_glob": _texto,
