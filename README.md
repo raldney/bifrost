@@ -137,11 +137,11 @@ e lista área, título, o campo `| **Estado** |` da spec e o estado da fase no p
 
 ### 3.1 Alternativa antiga: seed em JSON
 
-As fases vêm de um JSON. O do refactor PJC está em `seeds/pjc-refactor.json` (22 fases).
+As fases vêm de um JSON. O arquivo é um objeto `{"fases": [...]}`; há um exemplo com 2 fases fictícias em `examples/seed-exemplo.json`.
 
 ```bash
 cd ~/Projects/ponte
-uv run python -m ponte --repo ~/Projects/extrator-calculos seed seeds/pjc-refactor.json
+uv run python -m ponte --repo ~/Projects/extrator-calculos seed meu-seed.json
 ```
 
 O seed é **idempotente** (pode rodar de novo; o estado das fases não é perdido) e **verifica no git** as fases que
@@ -149,7 +149,7 @@ trazem `merged_sha`: se o SHA não for ancestral da branch de integração, o se
 
 ```bash
 uv run python -m ponte --repo ~/Projects/extrator-calculos status
-# "mescladas": "3/22"  → 0.1, 0.2 e 0.5 já estão na branch de integração
+# "mescladas": "1/2"  → as fases com merged_sha já estão na branch de integração
 ```
 
 Formato de uma fase no JSON (os campos opcionais podem faltar):
@@ -296,7 +296,7 @@ sem `--script`, `ponte merge` para com uma mensagem que aponta a chave.
 
 ## 5. Teste de fumaça
 
-1. **Banco e fases (CLI):** `uv run python -m ponte --repo ~/Projects/extrator-calculos status` mostra as 22 fases.
+1. **Banco e fases (CLI):** `uv run python -m ponte --repo ~/Projects/extrator-calculos status` mostra as fases.
 2. **Servidor (sem cliente):** o lançador sobe e fica esperando no stdin (Ctrl+C sai):
    `PONTE_REPO=~/Projects/extrator-calculos PONTE_AGENT=teste ~/Projects/ponte/bin/ponte-server`
 3. **Cliente:** peça ao agente "use a ferramenta `ready_work` do ponte". Hoje deve voltar:
@@ -495,7 +495,7 @@ ponte/core.py     regras e estado (sem SDK MCP): fases, arestas, reviews, travas
 ponte/server.py   servidor MCP (stdio), casca fina sobre o core
 ponte/cli.py      CLI
 bin/ponte-server  lançador usado pelos clientes MCP
-seeds/            fases do refactor PJC
+examples/         seed de exemplo (2 fases fictícias)
 tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 ```
 
