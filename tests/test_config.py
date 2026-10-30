@@ -399,3 +399,47 @@ def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, m
     err = capsys.readouterr().err
     assert "integrar" in err and "fora do repositório" in err
     assert not (fora / "saida.txt").exists() and not (repo / "saida.txt").exists()
+
+
+# ── críticos embutidos ──────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "arquivo", [".ponte/config.toml", ".ponte/estado.jsonl", ".ponte/memoria.jsonl"]
+)
+def test_arquivos_do_ponte_sao_criticos_mesmo_sem_criticos_no_config(con, repo, arquivo):
+    assert _criticidade(con, repo, arquivo, config.Config(criticos=())) == "critica"
+
+
+def test_script_integrar_e_critico_mesmo_sem_criticos_no_config(con, repo):
+    cfg = config.Config(integrar=Path("bin/integrar.sh"))
+    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critica"
+
+
+def test_integrar_com_prefixo_ponto_barra_continua_critico(con, repo, tmp_path):
+    escrever(tmp_path, 'integrar = "./bin/integrar.sh"\n')
+    cfg = config.carregar(tmp_path)
+    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critica"
+
+
+def test_outro_script_nao_e_critico_so_porque_integrar_existe(con, repo):
+    cfg = config.Config(integrar=Path("bin/integrar.sh"))
+    assert _criticidade(con, repo, "bin/outro.sh", cfg) == "normal"
+
+
+def test_arquivo_comum_continua_normal(con, repo):
+    assert _criticidade(con, repo, "src/a.py", config.Config()) == "normal"
+
+
+def test_embutidos_somam_aos_criticos_configurados(con, repo):
+    cfg = config.Config(criticos=("Dockerfile",))
+    assert _criticidade(con, repo, ".ponte/config.toml", cfg) == "critica"
+
+
+def test_criticos_configurados_continuam_valendo_com_embutidos(con, repo):
+    cfg = config.Config(criticos=("Dockerfile",))
+    assert _criticidade(con, repo, "Dockerfile", cfg) == "critica"
+
+
+def test_arquivo_parecido_com_embutido_nao_e_critico(con, repo):
+    assert _criticidade(con, repo, ".ponte/config.toml.bak", config.Config()) == "normal"

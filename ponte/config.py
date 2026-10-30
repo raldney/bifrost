@@ -13,6 +13,12 @@ from typing import Any
 from ponte.erros import ErroPonte
 
 ARQUIVO = Path(".ponte") / "config.toml"
+# Sempre críticos, o config não os remove: quem os edita muda as próprias travas do ponte.
+EMBUTIDOS_CRITICOS = (
+    ARQUIVO.as_posix(),
+    (Path(".ponte") / "estado.jsonl").as_posix(),
+    (Path(".ponte") / "memoria.jsonl").as_posix(),
+)
 BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
 
 
@@ -31,8 +37,10 @@ class Config:
     touches_vazio: str = "recusar"  # fase sem `touches`: "recusar" (padrão) ou "livre"
 
     def e_critico(self, arquivo: str) -> bool:
-        """`criticos`: item terminado em "/" casa tudo sob o diretório; os demais, só o arquivo."""
-        return any(
+        """`criticos`: item terminado em "/" casa tudo sob o diretório; os demais, só o arquivo.
+        Somam-se os embutidos (`.ponte/*` e o script `integrar`), que o config não desliga."""
+        embutidos = EMBUTIDOS_CRITICOS + ((self.integrar.as_posix(),) if self.integrar else ())
+        return arquivo in embutidos or any(
             arquivo.startswith(c) if c.endswith("/") else arquivo == c for c in self.criticos
         )
 
