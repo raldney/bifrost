@@ -485,6 +485,17 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 | `fase crítica: o merge exige user_ok=true` | Use a CLI com `--user-ok` (§6.4). |
 | `a fase 'X' está reservada para gemini-1, não para …` | Dois agentes com ids diferentes na mesma fase. Use o mesmo `PONTE_AGENT` de quem iniciou. |
 
+- **`plan sync` sem `--base-branch` volta a verificar o merge contra `origin/main`.** Com uma branch de integração
+  (ex.: `refactor/pjc-compilador`), repita sempre `--base-branch` e `--plan`; senão o `submit merged` falha com
+  "não é ancestral de origin/main".
+- **`submit merged` de fase crítica pede terminal interativo** (`--user-ok`). Um agente não consegue; rode você
+  mesmo com `! ponte --repo <repo> submit <review> --agent claude-1 --verdict merged --user-ok`.
+- **Review já devolvido (`changes_requested`) não pode ser reaberto pelo mesmo revisor**: um novo `submit_review`
+  falha com "não está assumido". O autor precisa pedir outro review; o `merged` à mão é o caminho se o merge já foi feito.
+- **Monitor de reviews:** `ponte pending` imprime JSON; um laço com `sleep 30` basta. Um review pego por outro
+  agente dentro do mesmo ciclo não gera aviso.
+
+
 ---
 
 ## 10. Limitações conhecidas
