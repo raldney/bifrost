@@ -170,6 +170,58 @@ def test_review_recusa_arquivo_fora_do_escopo(con, repo):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
 
 
+def _base_com_arquivo(repo, nome):
+    """Versiona `nome` na base (integ) para que o worktree da fase o herde."""
+    commitar(repo, nome, "conteudo estavel de varias linhas\nsegunda\nterceira\n", "base")
+    git(repo, "push", "-q", "origin", "main")
+    git(repo, "branch", "-f", "integ", "main")
+    git(repo, "push", "-q", "-f", "origin", "integ")
+
+
+def test_review_recusa_git_mv_de_fora_do_escopo_para_dentro(con, repo):
+    _base_com_arquivo(repo, "docs/x.md")
+    fase(con, "a", touches=["src/**"])
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    (wt / "src").mkdir()
+    git(wt, "mv", "docs/x.md", "src/x.md")
+    git(wt, "commit", "-q", "-m", "move")
+    with pytest.raises(ErroPonte, match=r"fora do escopo.*docs/x\.md"):
+        core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+
+
+def test_review_critico_quando_git_mv_tira_arquivo_de_caminho_critico(con, repo):
+    _base_com_arquivo(repo, "infra/x.md")
+    fase(con, "a")
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    (wt / "src").mkdir()
+    git(wt, "mv", "infra/x.md", "src/x.md")
+    git(wt, "commit", "-q", "-m", "move")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=Config(criticos=("infra/",)))
+    assert r["criticidade"] == "critica"
+
+
+def test_git_mv_dentro_do_escopo_continua_permitido(con, repo):
+    _base_com_arquivo(repo, "src/a/x.md")
+    fase(con, "a", touches=["src/**"])
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    (wt / "src/b").mkdir()
+    git(wt, "mv", "src/a/x.md", "src/b/x.md")
+    git(wt, "commit", "-q", "-m", "move")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    assert sorted(r["arquivos"]) == ["src/a/x.md", "src/b/x.md"]
+
+
+def test_arquivo_novo_dentro_do_escopo_continua_permitido(con, repo):
+    fase(con, "a", touches=["src/**"])
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    commitar(wt, "src/novo.md")
+    assert core.request_review(con, wt, "g1", "r", "ok", agora=T0)["arquivos"] == ["src/novo.md"]
+
+
 def test_review_recusa_agente_que_nao_reservou_a_fase(con, repo):
     fase(con, "a")
     core.start_phase(con, repo, "g1", "a", agora=T0)

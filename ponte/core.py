@@ -551,7 +551,7 @@ def request_review(  # noqa: PLR0913
     commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
     if commits == 0:
         raise ErroPonte(f"0 commits em {ref}..HEAD: não há nada para revisar")
-    arquivos = _git(cwd, "diff", "--name-only", f"{ref}...HEAD").stdout.split()
+    arquivos = _git(cwd, "diff", "--no-renames", "--name-only", f"{ref}...HEAD").stdout.split()
     escopo = json.loads(f["touches"])
     fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
     if fora:
