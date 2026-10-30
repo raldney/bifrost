@@ -527,7 +527,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 - **`plan sync` sem `--base-branch` volta a verificar o merge contra `origin/main`.** Com uma branch de integração
   (ex.: `refactor/pjc-compilador`), repita sempre `--base-branch` e `--plan`; senão o `submit merged` falha com
   "não é ancestral de origin/main".
-- **`submit merged` de fase crítica pede terminal interativo** (`--user-ok`). Um agente não consegue; rode você
+- **`submit merged` e `merge` de fase crítica pedem terminal interativo** (`--user-ok`). Um agente não consegue; rode você
   mesmo com `! ponte --repo <repo> submit <review> --agent claude-1 --verdict merged --user-ok`.
 - **Review já devolvido (`changes_requested`) não pode ser reaberto pelo mesmo revisor**: um novo `submit_review`
   falha com "não está assumido". O autor precisa pedir outro review; o `merged` à mão é o caminho se o merge já foi feito.
@@ -543,7 +543,7 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
   vários sub-agentes pelo mesmo registro, todos aparecem como `gemini-1`: funciona (as travas de raia e de
   escopo continuam valendo), mas o ponte não os distingue entre si. Para identidades separadas, registre
   outro nome (`gemini-2`) em outra instância do cliente.
-- **O `--user-ok` não é uma fronteira de segurança.** A confirmação por terminal interativo barra o agente
+- **O `--user-ok` não é uma fronteira de segurança** (vale para `submit` e para `merge`). A confirmação por terminal interativo barra o agente
   que chama a CLI por um shell sem terminal, mas um processo com o mesmo usuário do sistema ainda poderia
   simular um terminal ou gravar no SQLite direto. Se os agentes têm acesso de shell à sua conta, trate a
   aprovação de merge crítico como um combinado de fluxo, não como controle de acesso. Para uma garantia
@@ -620,6 +620,6 @@ O **servidor MCP** loga cada ferramenta chamada, com o agente, os parâmetros e 
 - **Teto de rodadas no próprio ponte:** `request_review` recusa depois de 3 devoluções (`changes_requested`) da mesma fase e manda parar e relatar ao dono. `ponte liberar-rodada <fase> [--n 1]` autoriza mais uma (o teto fica em `phases.extra_rounds`; bancos antigos são migrados sozinhos).
 - **Severidade nos achados:** `findings[].severity` (`BLOQUEANTE`, `IMPORTANTE`, `MENOR`). Sem o campo, vale o prefixo do `problem` (`"BLOQUEANTE: ..."`). `approved` é **recusado** se houver achado BLOQUEANTE ou IMPORTANTE.
 - **`ponte stats`:** por agente: fases, mescladas, reviews, devoluções, devoluções por fase e achados por severidade. É a nota objetiva de cada agente.
-- **`ponte merge <fase>`:** roda o `integrar.sh` da fase `APPROVED` com o review certo (sem digitar sufixo nem id). Fase crítica exige `--user-ok`.
+- **`ponte merge <fase>`:** roda o `integrar.sh` da fase `APPROVED` com o review certo (sem digitar sufixo nem id). Fase crítica exige `--user-ok` **e** terminal interativo com o id da fase digitado (a mesma confirmação do `submit`); sem terminal o merge é recusado: rode você mesmo.
 - **`ponte state export|import`:** espelha fases, dependências e reviews em `.ponte/estado.jsonl` (versione no git) para retomar em outro computador; `import` só acrescenta e traz o `merged_sha` que faltava.
 - **Ferramentas MCP novas:** `whoami` (agente, repo, versão do código, ferramentas expostas e se o servidor está desatualizado) e `wait_for(what, timeout_s)` (`inbox`, `fila` ou `reviews`; até 25 s por chamada, repita se `achou` for falso). Toda resposta de ferramenta ganha um `aviso` quando o código do ponte mudou depois que o servidor subiu ("reinicie a sessão").

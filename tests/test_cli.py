@@ -110,3 +110,67 @@ def test_user_ok_com_confirmacao_errada_nao_grava(repo, tmp_path, capsys, monkey
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
     assert rodar(repo, db, *args) == 1
     assert "não confere" in capsys.readouterr().err
+
+
+def montar_fase_aprovada(repo, tmp_path, *, critica):
+    """Fase APPROVED e já mesclada, com um integrar.sh falso que deixa um rastro."""
+    db = tmp_path / "m.db"
+    con = core.abrir(db)
+    core.semear(con, repo, [fase("a")])
+    core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / ".claude/worktrees/feat-t-a"
+    commitar(wt, "Dockerfile" if critica else "a.txt")
+    cfg = Config(criticos=("Dockerfile",))
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    con.close()
+    rastro = tmp_path / "rastro"
+    script = tmp_path / "integrar.sh"
+    script.write_text(f'#!/bin/sh\necho "$1 $2" > {rastro}\n')
+    script.chmod(0o755)
+    return db, script, rastro
+
+
+def _merge(repo, db, script, *extra):
+    return rodar(repo, db, "merge", "a", "--script", str(script), *extra)
+
+
+def test_merge_critico_sem_terminal_e_recusado(repo, tmp_path, capsys, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+    assert _merge(repo, db, script, "--user-ok") == 1
+    assert "terminal interativo" in capsys.readouterr().err
+    assert not rastro.exists()
+
+
+def test_merge_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "outra")
+    assert _merge(repo, db, script, "--user-ok") == 1
+    assert "não confere" in capsys.readouterr().err
+    assert not rastro.exists()
+
+
+def test_merge_critico_com_terminal_e_id_certo_roda_o_script(repo, tmp_path, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    assert _merge(repo, db, script, "--user-ok") == 0
+    assert rastro.exists()
+
+
+def test_merge_critico_sem_user_ok_e_recusado(repo, tmp_path, capsys, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    assert _merge(repo, db, script) == 1
+    assert "--user-ok" in capsys.readouterr().err
+    assert not rastro.exists()
+
+
+def test_merge_nao_critico_nao_pede_terminal_nem_confirmacao(repo, tmp_path, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+    assert _merge(repo, db, script) == 0
+    assert rastro.exists()

@@ -274,8 +274,11 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         " ORDER BY id DESC LIMIT 1",
         (args.fase,),
     ).fetchone()
-    if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
-        raise core.ErroPonte("fase crítica: o merge exige --user-ok (o OK do dono)")
+    if f["critical"] or r["criticality"] == "critica":
+        if not args.user_ok:
+            raise core.ErroPonte("fase crítica: o merge exige --user-ok (o OK do dono)")
+        # --user-ok é a intenção; quem autoriza é o dono, digitando no terminal
+        _confirmar_ok_humano(con, r["id"])
     cfg = configuracao.carregar(repo)
     m = re.fullmatch(cfg.branch_padrao, f["branch"])
     if m is None:
