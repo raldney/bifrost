@@ -98,7 +98,7 @@ def test_user_ok_sem_terminal_interativo_e_recusado(repo, tmp_path, capsys, monk
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
     assert rodar(repo, db, *args) == 1
-    assert "terminal interativo" in capsys.readouterr().err
+    assert "interactive terminal" in capsys.readouterr().err
     con = core.abrir(db)
     assert core.status_da_fase(con, "a", 9e11) != "MERGED"
 
@@ -109,7 +109,7 @@ def test_user_ok_com_confirmacao_errada_nao_grava(repo, tmp_path, capsys, monkey
     monkeypatch.setattr("builtins.input", lambda _prompt: "outra-coisa")
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
     assert rodar(repo, db, *args) == 1
-    assert "não confere" in capsys.readouterr().err
+    assert "does not match" in capsys.readouterr().err
 
 
 def montar_fase_aprovada(repo, tmp_path, *, critica):
@@ -140,7 +140,7 @@ def test_merge_critico_sem_terminal_e_recusado(repo, tmp_path, capsys, monkeypat
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
     assert _merge(repo, db, script, "--user-ok") == 1
-    assert "terminal interativo" in capsys.readouterr().err
+    assert "interactive terminal" in capsys.readouterr().err
     assert not rastro.exists()
 
 
@@ -149,7 +149,7 @@ def test_merge_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypa
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "outra")
     assert _merge(repo, db, script, "--user-ok") == 1
-    assert "não confere" in capsys.readouterr().err
+    assert "does not match" in capsys.readouterr().err
     assert not rastro.exists()
 
 

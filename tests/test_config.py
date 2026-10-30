@@ -397,7 +397,7 @@ def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, m
     escrever(repo, 'integrar = "link.sh"\n')
     assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 1
     err = capsys.readouterr().err
-    assert "integrar" in err and "fora do repositório" in err
+    assert "integrar" in err and "outside the repository" in err
     assert not (fora / "saida.txt").exists() and not (repo / "saida.txt").exists()
 
 

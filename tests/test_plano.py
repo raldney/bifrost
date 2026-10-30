@@ -46,10 +46,10 @@ def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
 @pytest.mark.parametrize(
     ("conteudo", "msg"),
     [
-        ('+++\nid = "a"\ntitulo = "b"\n', "sem a linha de fechamento"),
-        ('+++\nid = "a\n+++\n', "front matter inválido"),
-        ('+++\nid = "a"\ntitulo = "b"\nfoo = 1\n+++\n', "campo desconhecido: foo"),
-        ('+++\nid = "a"\n+++\n', "falta titulo"),
+        ('+++\nid = "a"\ntitulo = "b"\n', "without the closing"),
+        ('+++\nid = "a\n+++\n', "invalid front matter"),
+        ('+++\nid = "a"\ntitulo = "b"\nfoo = 1\n+++\n', "unknown field: foo"),
+        ('+++\nid = "a"\n+++\n', "missing titulo"),
     ],
 )
 def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, conteudo, msg):
@@ -61,7 +61,7 @@ def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, conteudo, msg):
 
 def test_id_repetido_e_recusado(docs):
     ficha(docs, "dup", id='"pjc-1.4"', titulo='"Outra"')
-    with pytest.raises(ErroPonte, match=r"id repetido: pjc-1\.4"):
+    with pytest.raises(ErroPonte, match=r"duplicate id: pjc-1\.4"):
         plano.ler_fichas(docs)
 
 
@@ -106,7 +106,7 @@ def test_dependencia_fora_das_fichas_e_erro(con, repo, docs):
 def test_tabela_mostra_o_estado_de_cada_unidade(con, repo, docs):
     fichas = plano.ler_fichas(docs)
     antes = plano.tabela(con, fichas)
-    assert antes.count("? não sincronizada") == 3
+    assert antes.count("? not synced") == 3
     plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
     t = plano.tabela(con, fichas)
     linhas = {
@@ -114,26 +114,26 @@ def test_tabela_mostra_o_estado_de_cada_unidade(con, repo, docs):
         for ln in t.splitlines()
         if ln.startswith("| ") and "UT" not in ln
     }
-    assert linhas == {"0.1": "⏳ na fila", "1.4": "🔒 aguarda 0.1", "9": "🔒 aguarda 1.4"}
+    assert linhas == {"0.1": "⏳ queued", "1.4": "🔒 waits for 0.1", "9": "🔒 waits for 1.4"}
     assert "docs/plans/unidades/ut-1-4.md" in t and str(docs.parent.parent.parent) not in t
     con.execute("UPDATE phases SET merged_sha='abc' WHERE id='pjc-0.1'")
     t2 = plano.tabela(con, fichas)
-    assert "✅ mesclada" in t2 and "⏳ na fila" in t2  # a 1.4 destravou
-    assert t2.splitlines()[-1] == "_1 de 3 unidades mescladas._"
+    assert "✅ merged" in t2 and "⏳ queued" in t2  # a 1.4 destravou
+    assert t2.splitlines()[-1] == "_1 of 3 units merged._"
 
 
 def test_tabela_distingue_andamento_review_e_correcao(con, repo, docs):
     fichas = plano.ler_fichas(docs)
     plano.sincronizar(con, repo, fichas, base_branch="integ", plano="p.md")
     core.start_phase(con, repo, "g1", "pjc-0.1", agora=1_000_000.0, fetch=False)
-    assert "🔄 em andamento" in plano.tabela(con, fichas, 1_000_000.0)
+    assert "🔄 in progress" in plano.tabela(con, fichas, 1_000_000.0)
     con.execute(
         "INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests, changed_files,"
         " commits, created_at) VALUES ('pjc-0.1','g1','h','s','t','[]',1,1)"
     )
-    assert "👀 em review" in plano.tabela(con, fichas, 1_000_000.0)
+    assert "👀 in review" in plano.tabela(con, fichas, 1_000_000.0)
     con.execute("UPDATE reviews SET verdict='changes_requested', status='DONE', findings='[]'")
-    assert "🔁 em correção" in plano.tabela(con, fichas, 1_000_000.0)
+    assert "🔁 being fixed" in plano.tabela(con, fichas, 1_000_000.0)
 
 
 def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
@@ -150,7 +150,7 @@ def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
 def test_gravar_tabela_sem_marcadores_diz_o_que_falta(tmp_path):
     md = tmp_path / "plano.md"
     md.write_text("# Plano sem fila\n")
-    with pytest.raises(ErroPonte, match="faltam os marcadores"):
+    with pytest.raises(ErroPonte, match="are missing"):
         plano.gravar_tabela(md, "x")
 
 
@@ -165,9 +165,9 @@ def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
     )
     assert '"plano_atualizado": true' in capsys.readouterr().out
     texto = md.read_text()
-    assert "⏳ na fila" in texto and "🔒 aguarda 0.1" in texto
+    assert "⏳ queued" in texto and "🔒 waits for 0.1" in texto
     assert cli.main([*base, "plan", "show", str(docs)]) == 0
-    assert "| Estado | UT |" in capsys.readouterr().out
+    assert "| State | UT |" in capsys.readouterr().out
     assert (
         cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
         == 0
@@ -214,7 +214,7 @@ def test_absorcao_mutua_e_erro(docs, tmp_path):
     s.mkdir()
     spec(s, "1.4", id='"pjc-1.4"', titulo='"A"', absorve='["pjc-9"]')
     spec(s, "9", id='"pjc-9"', titulo='"B"', absorve='["pjc-1.4"]')
-    with pytest.raises(ErroPonte, match="se absorvem"):
+    with pytest.raises(ErroPonte, match="absorb each other"):
         plano.ler_fichas(docs, s)
 
 
@@ -306,4 +306,4 @@ def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
     _, r = entregar(con, repo, "g1", "pjc-0.1", config=Config(touches_vazio="livre"))
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
-    assert "aprovada" in plano.tabela(con, fichas, T0)
+    assert "approved" in plano.tabela(con, fichas, T0)

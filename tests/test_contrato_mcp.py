@@ -246,7 +246,7 @@ def test_prime_tambem_e_prompt_com_o_mesmo_texto_da_ferramenta(repo, tmp_path):
     prompts, p, ferramenta = conversar(repo, db, "g1", roteiro)
     assert [x.name for x in prompts] == ["prime"]
     assert p.messages[0].content.text == ferramenta
-    assert "# Memória do projeto" in ferramenta
+    assert "# Project memory" in ferramenta
 
 
 def test_status_fila_e_ficha_como_resources(repo, tmp_path):

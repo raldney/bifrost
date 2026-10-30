@@ -77,7 +77,7 @@ def test_com_origin_nao_avisa(alvo):
 
 
 def test_nao_git_falha_com_mensagem_clara(tmp_path):
-    with pytest.raises(ErroPonte, match=r"não é um repositório git"):
+    with pytest.raises(ErroPonte, match=r"is not a git repository"):
         inicio.iniciar(tmp_path)
     assert not (tmp_path / ".ponte").exists()
 
@@ -108,4 +108,4 @@ def test_cli_imprime_os_tres_proximos_passos(alvo, capsys):
 
 def test_cli_fora_de_git_sai_com_1(tmp_path, capsys):
     assert cli.main(["--repo", str(tmp_path), "init"]) == 1
-    assert "não é um repositório git" in capsys.readouterr().err
+    assert "is not a git repository" in capsys.readouterr().err

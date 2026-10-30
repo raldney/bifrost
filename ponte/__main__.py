@@ -1,4 +1,4 @@
-"""Executa a CLI: python -m ponte."""
+"""Runs the CLI: python -m ponte."""
 
 from ponte.cli import main
 

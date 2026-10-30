@@ -59,8 +59,8 @@ def test_dry_run_nao_executa_e_usa_o_agente_padrao_de_cada_cliente():
                           lancador=LANC)  # fmt: skip
     assert ex.chamadas == []
     assert [(x.cliente, x.acao, x.detalhe) for x in r] == [
-        ("claude", "simulado", "agente claude-1"),
-        ("agy", "simulado", "agente gemini-1"),
+        ("claude", "simulado", "agent claude-1"),
+        ("agy", "simulado", "agent gemini-1"),
     ]
 
 
@@ -96,7 +96,7 @@ def test_falha_do_cliente_e_reportada_e_avisa_que_o_registro_antigo_saiu():
     ex = Falso({"gemini mcp add": (1, "erro de rede")})
     r = conectar.conectar(REPO, ["gemini"], executar=ex, procurar=TODOS, lancador=LANC)
     assert r[0].acao == "falhou" and "erro de rede" in r[0].detalhe
-    assert "registro anterior foi removido" in r[0].detalhe
+    assert "previous registration was removed" in r[0].detalhe
 
 
 def test_cliente_ausente_e_pulado_sem_executar_nada():
@@ -106,7 +106,7 @@ def test_cliente_ausente_e_pulado_sem_executar_nada():
 
 
 def test_agent_so_vale_com_um_cliente():
-    with pytest.raises(ValueError, match="único --client"):
+    with pytest.raises(ValueError, match="single --client"):
         conectar.conectar(REPO, ["claude", "agy"], agente="x", executar=Falso(), procurar=TODOS)
 
 
@@ -142,8 +142,8 @@ def test_doctor_tudo_certo(con, tmp_path):
     v = conectar.diagnosticar(REPO, caminho_db=tmp_path / "estado" / "state.db",
                               lancador=lancador_executavel(tmp_path), executar=ex,
                               procurar=instalados("uv", "claude", "agy"))  # fmt: skip
-    assert [x.nome for x in v] == ["lançador", "uv", "repositório alvo", "banco de fases",
-                                   "claude: registro", "agy: registro"]  # fmt: skip
+    assert [x.nome for x in v] == ["launcher", "uv", "target repository", "phase database",
+                                   "claude: registration", "agy: registration"]  # fmt: skip
     assert all(x.ok for x in v), [x for x in v if not x.ok]
 
 
@@ -153,9 +153,9 @@ def test_doctor_aponta_cada_falha_com_a_dica(tmp_path):
         REPO, caminho_db=tmp_path / "nao-existe.db", lancador=tmp_path / "faltando", executar=ex,
         procurar=lambda c: "/bin/agy" if c == "agy" else None)}  # fmt: skip
     assert not any(x.ok for x in v.values())
-    assert "chmod +x" in v["lançador"].dica and "uv" in v["uv"].dica
-    assert "origin" in v["repositório alvo"].dica and "ponte seed" in v["banco de fases"].dica
-    assert v["agy: registro"].dica == "ponte connect --client agy"
+    assert "chmod +x" in v["launcher"].dica and "uv" in v["uv"].dica
+    assert "origin" in v["target repository"].dica and "ponte seed" in v["phase database"].dica
+    assert v["agy: registration"].dica == "ponte connect --client agy"
 
 
 def test_doctor_detecta_registro_desativado_por_pasta_nao_confiavel(tmp_path):
@@ -164,15 +164,15 @@ def test_doctor_detecta_registro_desativado_por_pasta_nao_confiavel(tmp_path):
         REPO, caminho_db=tmp_path / "s.db", lancador=lancador_executavel(tmp_path),
         executar=ex, procurar=instalados("gemini"),
     )  # fmt: skip
-    gem = next(x for x in v if x.nome == "gemini: registro")
-    assert not gem.ok and "DESATIVADO" in gem.detalhe and "confie" in gem.dica
+    gem = next(x for x in v if x.nome == "gemini: registration")
+    assert not gem.ok and "DISABLED" in gem.detalhe and "trust the folder" in gem.dica
 
 
 def test_sondar_sobe_o_servidor_de_verdade(repo, tmp_path):
     banco = tmp_path / "s.db"
     core.abrir(banco).close()
     v = conectar.sondar_servidor(repo, banco=banco)
-    assert v.ok and "14 ferramentas" in v.detalhe
+    assert v.ok and "14 tools" in v.detalhe
 
 
 def test_sondar_reporta_falha_do_servidor(repo, tmp_path):
@@ -198,22 +198,22 @@ def test_cli_connect_dry_run_usa_o_repositorio_git_do_diretorio_atual(repo, monk
 def test_cli_connect_sem_nenhum_cliente_falha_com_mensagem(repo, monkeypatch, capsys):
     monkeypatch.setattr(conectar.shutil, "which", lambda _c: None)
     assert cli.main(["--repo", str(repo), "connect"]) == 1
-    assert "nenhum cliente MCP" in capsys.readouterr().err
+    assert "no MCP client" in capsys.readouterr().err
 
 
 def test_cli_connect_agent_com_varios_clientes_e_recusado(repo, monkeypatch, capsys):
     monkeypatch.setattr(conectar.shutil, "which", lambda c: f"/bin/{c}")
     assert cli.main(["--repo", str(repo), "connect", "--agent", "x"]) == 1
-    assert "único --client" in capsys.readouterr().err
+    assert "single --client" in capsys.readouterr().err
 
 
 def test_cli_sem_repo_fora_de_um_repositorio_git_diz_o_que_fazer(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PONTE_REPO", raising=False)
     assert cli.main(["doctor"]) == 1
-    assert "não achei o repositório" in capsys.readouterr().err
+    assert "could not find the repository" in capsys.readouterr().err
     assert cli.main(["status"]) == 1  # os demais comandos têm o mesmo padrão
-    assert "não achei o repositório" in capsys.readouterr().err
+    assert "could not find the repository" in capsys.readouterr().err
 
 
 def test_comandos_acham_o_repositorio_pelo_diretorio_atual_mesmo_num_worktree(
@@ -226,7 +226,7 @@ def test_comandos_acham_o_repositorio_pelo_diretorio_atual_mesmo_num_worktree(
     monkeypatch.delenv("PONTE_REPO", raising=False)
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
     assert cli.main(["wait", "--reviews", "--timeout", "0.2", "--intervalo", "0.05"]) == 2
-    assert "tempo esgotado" in capsys.readouterr().err  # chegou ao banco do repositório certo
+    assert "timed out" in capsys.readouterr().err  # chegou ao banco do repositório certo
 
 
 def test_raiz_do_repo_resolve_o_checkout_principal_a_partir_de_um_worktree(con, repo):
@@ -270,7 +270,7 @@ def test_opencode_com_comentarios_nao_e_reescrito(tmp_path, monkeypatch):
     arq.write_text('{\n  // meu comentário\n  "mcp": {}\n}\n')
     monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(arq))
     r = conectar.conectar(tmp_path, ["opencode"], procurar=lambda c: f"/bin/{c}")
-    assert r[0].acao == "falhou" and "registre à mão" in r[0].detalhe
+    assert r[0].acao == "falhou" and "register it by hand" in r[0].detalhe
     assert "// meu comentário" in arq.read_text()
 
 
@@ -287,6 +287,6 @@ def test_opencode_desconectar_e_diagnostico(tmp_path, monkeypatch):
     conectar.conectar(tmp_path, ["opencode"], procurar=achar)
     assert conectar._registrado("opencode", tmp_path, None).ok  # type: ignore[arg-type]
     outro = tmp_path / "outro"
-    assert "aponta para" in conectar._registrado("opencode", outro, None).detalhe  # type: ignore[arg-type]
+    assert "points to" in conectar._registrado("opencode", outro, None).detalhe  # type: ignore[arg-type]
     assert conectar.desconectar(tmp_path, ["opencode"], procurar=achar)[0].acao == "removido"
     assert not conectar._registrado("opencode", tmp_path, None).ok  # type: ignore[arg-type]

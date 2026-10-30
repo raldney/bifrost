@@ -113,7 +113,7 @@ def test_install_hook_e_idempotente(repo, capsys):
     antes = _hook(repo).read_text()
     capsys.readouterr()
     assert cli.main(["--repo", str(repo), "install-hook"]) == 0
-    assert "já instalado" in capsys.readouterr().out
+    assert "already installed" in capsys.readouterr().out
     assert _hook(repo).read_text() == antes
 
 
@@ -146,3 +146,13 @@ def test_hook_instalado_bloqueia_commit_fora_do_escopo(con, repo, wt, tmp_path):
         ["git", "-C", str(wt), "commit", "-q", "-m", "x"], capture_output=True, text=True, env=env
     )
     assert r.returncode == 0, r.stderr
+
+
+def test_install_hook_reconhece_o_hook_antigo_com_assinatura_em_portugues(repo):
+    hook = _hook(repo)
+    hook.parent.mkdir(parents=True, exist_ok=True)
+    hook.write_text(
+        "#!/bin/sh\n# ponte-hook: gerenciado por `ponte install-hook`\nexec ponte guard\n"
+    )
+    assert cli.main(["--repo", str(repo), "install-hook"]) == 0
+    assert guarda.ASSINATURA in hook.read_text()

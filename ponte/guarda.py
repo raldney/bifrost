@@ -1,7 +1,7 @@
-"""Guarda de pre-commit: confere o escopo (`touches`) da fase já no commit, não só no review.
+"""Pre-commit guard: checks the phase's scope (`touches`) at commit time, not only at review.
 
-`verificar` é o coração (usado por `ponte guard`); `instalar_hook` grava o `pre-commit` que o chama.
-O casamento de padrão é o MESMO do `request_review` (`core._checar_escopo`): uma regra só.
+`verificar` is the core (used by `ponte guard`); `instalar_hook` writes the `pre-commit` that calls
+it. The pattern matching is the SAME as `request_review`'s (`core._checar_escopo`): a single rule.
 """
 
 import sqlite3
@@ -13,7 +13,9 @@ from ponte import core
 from ponte.config import Config
 from ponte.erros import ErroPonte
 
-ASSINATURA = "# ponte-hook: gerenciado por `ponte install-hook`"
+ASSINATURA = "# ponte-hook: managed by `ponte install-hook`"
+# Hooks written by older versions carry the signature in Portuguese; both are recognized as ponte's.
+_MARCA_DO_HOOK = "# ponte-hook:"
 _RAIZ_DO_PONTE = Path(__file__).resolve().parent.parent
 
 
@@ -34,13 +36,13 @@ def _em_stage(cwd: Path) -> list[str]:
         check=False,
     )
     if r.returncode != 0:
-        raise ErroPonte(f"git diff --cached falhou: {r.stderr.decode(errors='replace').strip()}")
+        raise ErroPonte(f"git diff --cached failed: {r.stderr.decode(errors='replace').strip()}")
     return [n.decode("utf-8", errors="surrogateescape") for n in r.stdout.split(b"\0") if n]
 
 
 def verificar(con: sqlite3.Connection, cwd: Path, cfg: Config) -> None:
-    """Recusa (ErroPonte) se algum arquivo em stage está fora do `touches` da fase do branch atual.
-    Branch que não é de nenhuma fase (main, integração, detached): não faz nada."""
+    """Refuses (ErroPonte) if any staged file is outside the `touches` of the current branch's
+    phase. A branch that belongs to no phase (main, integration, detached): does nothing."""
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     f = con.execute("SELECT * FROM phases WHERE branch=?", (branch,)).fetchone()
     if f is None:
@@ -48,7 +50,7 @@ def verificar(con: sqlite3.Connection, cwd: Path, cfg: Config) -> None:
     try:
         core._checar_escopo(f, _em_stage(cwd), cfg)  # pyright: ignore[reportPrivateUsage]
     except ErroPonte as e:
-        raise ErroPonte(f"commit recusado na fase '{f['id']}' ({branch}): {e}") from e
+        raise ErroPonte(f"commit refused in phase '{f['id']}' ({branch}): {e}") from e
 
 
 def _comando_do_ponte() -> str:
@@ -57,16 +59,16 @@ def _comando_do_ponte() -> str:
 
 
 def instalar_hook(repo: Path) -> tuple[Path, bool]:
-    """Grava `pre-commit` chamando `ponte guard`. Devolve (arquivo, criado_ou_atualizado).
-    Hook existente que não é do ponte é recusado, nunca sobrescrito."""
+    """Writes `pre-commit` calling `ponte guard`. Returns (file, created_or_updated).
+    An existing hook that is not ponte's is refused, never overwritten."""
     r = _git(repo, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
     if r.returncode != 0:
-        raise ErroPonte(f"{repo} não é um repositório git")
+        raise ErroPonte(f"{repo} is not a git repository")
     hook = Path(r.stdout.strip()) / "pre-commit"
-    if hook.exists() and ASSINATURA not in hook.read_text(encoding="utf-8", errors="replace"):
+    if hook.exists() and _MARCA_DO_HOOK not in hook.read_text(encoding="utf-8", errors="replace"):
         raise ErroPonte(
-            f"já existe um pre-commit que não é do ponte em {hook}; não vou sobrescrever. "
-            "Chame `ponte guard` dentro dele, se quiser a checagem de escopo"
+            f"a pre-commit that is not ponte's already exists at {hook}; I will not overwrite it. "
+            "Call `ponte guard` inside it if you want the scope check"
         )
     texto = f"#!/bin/sh\n{ASSINATURA}\nexec {_comando_do_ponte()} guard\n"
     mudou = not hook.exists() or hook.read_text(encoding="utf-8") != texto

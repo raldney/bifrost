@@ -18,7 +18,7 @@ def test_o_mesmo_fato_e_um_so(con):
 
 
 def test_fato_vazio_e_recusado(con):
-    with pytest.raises(ErroPonte, match="vazio"):
+    with pytest.raises(ErroPonte, match="empty"):
         memoria.lembrar(con, "   ")
 
 
@@ -55,5 +55,5 @@ def test_linha_invalida_diz_onde(con, tmp_path):
 def test_prime_traz_fatos_por_tag_e_cria_o_arquivo(con, tmp_path):
     memoria.lembrar(con, "sem Co-Authored-By", tag="git")
     texto = memoria.prime(con, tmp_path)
-    assert "## git" in texto and "sem Co-Authored-By" in texto and "## Fila" in texto
+    assert "## git" in texto and "sem Co-Authored-By" in texto and "## Queue" in texto
     assert (tmp_path / memoria.ARQUIVO).exists()

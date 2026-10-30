@@ -1,7 +1,7 @@
-"""`ponte init`: prepara um repositório git para usar o ponte.
+"""`ponte init`: prepares a git repository to use ponte.
 
-Só escreve dentro do repositório alvo (`.ponte/config.toml` e `.gitignore`); nunca registra clientes
-MCP nem toca configuração de usuário (isso é do `ponte connect`).
+Only writes inside the target repository (`.ponte/config.toml` and `.gitignore`); never registers
+MCP clients nor touches user configuration (that is `ponte connect`'s job).
 """
 
 import dataclasses
@@ -16,25 +16,26 @@ from ponte.erros import ErroPonte
 
 LINHA_IGNORADA = ".claude/worktrees/"
 
-# Uma descrição por chave da Config; o teste exige que toda chave do dataclass esteja aqui.
+# One description per Config key; the test requires every dataclass key to be here.
 _DESCRICOES: dict[str, str] = {
     "criticos": (
-        'Caminhos que tornam o review crítico (o merge exige --user-ok). Item com "/" final = '
-        'prefixo de diretório; sem "/" final = arquivo exato.'
+        "Paths that make a review critical (the merge requires --user-ok). An item with a trailing "
+        '"/" = directory prefix; without a trailing "/" = exact file.'
     ),
-    "branches_protegidas": "Branches de onde request_review recusa pedir review.",
+    "branches_protegidas": "Branches request_review refuses to ask a review from.",
     "integrar": (
-        "Script de integração usado por `ponte merge` (relativo ao repo, sem ..). Sem padrão; "
-        "exemplo:"
+        "Integration script used by `ponte merge` (relative to the repo, without ..). No default; "
+        "example:"
     ),
-    "fichas_glob": "Padrão dos arquivos de ficha lidos por `ponte plan`.",
-    "specs_glob": "Padrão dos arquivos de spec lidos por `ponte plan`.",
-    "comum": "Regras de execução comuns, relativo ao diretório das fichas.",
-    "branch_padrao": "Regex do branch da fase; o grupo nomeado (?P<fase>...) é obrigatório.",
-    "limite_agentes": "Fases em andamento ao mesmo tempo (inteiro >= 1).",
-    "max_rodadas": "Devoluções por fase antes de chamar o dono (inteiro >= 1).",
+    "fichas_glob": "Pattern of the ficha files read by `ponte plan`.",
+    "specs_glob": "Pattern of the spec files read by `ponte plan`.",
+    "comum": "Common execution rules, relative to the fichas directory.",
+    "branch_padrao": "Regex of the phase branch; the named group (?P<fase>...) is required.",
+    "limite_agentes": "Phases in progress at the same time (integer >= 1).",
+    "max_rodadas": "Returns per phase before calling the owner (integer >= 1).",
     "touches_vazio": (
-        'Fase sem `touches` e com arquivos no review: "recusar" (seguro) ou "livre" (sem checagem).'
+        'Phase without `touches` and with files in the review: "recusar" (safe) or "livre" '
+        "(no check)."
     ),
 }
 _EXEMPLOS = {"integrar": "tools/integrar.sh"}
@@ -49,12 +50,12 @@ def _valor(v: Any) -> str:
 
 
 def modelo_config() -> str:
-    """Texto do config.toml: todas as chaves, comentadas, com o padrão (ou um exemplo)."""
+    """config.toml text: every key, commented out, with the default (or an example)."""
     padroes = config.Config()
     linhas = [
-        "# Configuração do ponte para este repositório.",
-        "# Tudo abaixo está comentado e mostra o padrão: descomente só o que quiser mudar.",
-        "# Chave desconhecida ou valor inválido é erro (o ponte não ignora em silêncio).",
+        "# ponte configuration for this repository.",
+        "# Everything below is commented out and shows the defaults; uncomment what to change.",
+        "# An unknown key or an invalid value is an error (ponte does not ignore it silently).",
         "",
     ]
     for campo in dataclasses.fields(config.Config):
@@ -89,16 +90,16 @@ def _acrescentar_gitignore(repo: Path) -> bool:
 
 
 def iniciar(repo: Path, *, forcar: bool = False) -> Resultado:
-    """Prepara `repo`. Idempotente: não sobrescreve o config existente sem `forcar`."""
+    """Prepares `repo`. Idempotent: does not overwrite the existing config without `forcar`."""
     if not repo.is_dir() or _git(repo, "rev-parse", "--git-dir").returncode != 0:
-        raise ErroPonte(f"{repo} não é um repositório git (rode `git init` antes)")
+        raise ErroPonte(f"{repo} is not a git repository (run `git init` first)")
     topo = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
     raiz = Path(topo) if topo else repo
     r = Resultado(repo=raiz)
     if _git(raiz, "remote", "get-url", "origin").returncode != 0:
         r.avisos.append(
-            "o repositório não tem `origin`: o ponte precisa de uma branch de integração "
-            "(base_branch) publicada; configure com `git remote add origin <url>`"
+            "the repository has no `origin`: ponte needs a published integration branch "
+            "(base_branch); set it up with `git remote add origin <url>`"
         )
     arquivo = raiz / config.ARQUIVO
     if forcar or not arquivo.exists():

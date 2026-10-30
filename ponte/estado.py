@@ -1,10 +1,10 @@
-"""Espelho do estado do ponte em JSONL versionável (`.ponte/estado.jsonl`).
+"""Mirror of ponte's state as versionable JSONL (`.ponte/estado.jsonl`).
 
-O banco do ponte é local; sem isso, trocar de computador obriga a refazer a fila e a marcar as fases
-mescladas à mão. `exportar` grava fases, dependências e reviews (ordem estável, para o diff do
-git ficar legível); `importar` só acrescenta o que o banco ainda não tem e traz o `merged_sha` que
-faltava. Não é uma junção entre duas máquinas ativas ao mesmo tempo: serve para retomar, não para
-sincronizar dois ponte em paralelo.
+ponte's database is local; without this, switching computers forces you to rebuild the queue and
+mark the merged phases by hand. `exportar` writes phases, dependencies and reviews (stable order,
+so the git diff stays readable); `importar` only adds what the database does not have yet and
+brings the missing `merged_sha`. It is not a merge between two machines active at the same time:
+it is for resuming, not for syncing two ponte instances in parallel.
 """
 
 import json
@@ -51,9 +51,9 @@ def _inserir(con: sqlite3.Connection, tabela: str, d: dict[str, Any]) -> bool:
 
 
 def importar(con: sqlite3.Connection, arquivo: Path) -> dict[str, int]:
-    """Acrescenta ao banco o que falta; nunca sobrescreve fase, dependência ou review existentes."""
+    """Adds to the database what is missing; never overwrites an existing phase, edge or review."""
     if not arquivo.exists():
-        raise core.ErroPonte(f"{arquivo} não existe")
+        raise core.ErroPonte(f"{arquivo} does not exist")
     novos = {"phase": 0, "edge": 0, "review": 0, "merged_sha": 0}
     linhas = [json.loads(x) for x in arquivo.read_text(encoding="utf-8").splitlines() if x.strip()]
     with core.transacao(con):

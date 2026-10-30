@@ -1,11 +1,11 @@
-"""O plano é a fonte da fila: cada unidade é um arquivo de ficha com metadados em front matter TOML.
-O padrão do nome é `ut-*.md`, configurável em `fichas_glob` (`.ponte/config.toml`).
+"""The plan is the source of the queue: each unit is a ficha file with TOML front matter metadata.
+The default file name pattern is `ut-*.md`, configurable in `fichas_glob` (`.ponte/config.toml`).
 
-`sincronizar` lê as fichas e cadastra/atualiza as fases no banco (a fila); `tabela` devolve o estado
-de cada unidade para voltar a uma seção do plano, entre marcadores. Não há seed separado:
-editar a ficha é editar a fila.
+`sincronizar` reads the fichas and registers/updates the phases in the database (the queue);
+`tabela` returns each unit's state to go back into a section of the plan, between markers. There
+is no separate seed: editing the ficha is editing the queue.
 
-Formato do front matter (TOML entre linhas `+++`):
+Front matter format (TOML between `+++` lines; the field names are a stable contract):
 
     +++
     id = "pjc-1.4"
@@ -40,18 +40,18 @@ _CAMPOS = {
 _OBRIGATORIOS = {"id", "titulo"}
 
 _SELO = {
-    "MERGED": "✅ mesclada",
-    "IN_PROGRESS": "🔄 em andamento",
-    "IN_REVIEW": "👀 em review",
-    "APPROVED": "☑️ aprovada (aguarda merge)",
-    "CHANGES_REQUESTED": "🔁 em correção",
-    "BLOCKED": "⛔ bloqueada",
-    "ABANDONED": "♻️ abandonada",
+    "MERGED": "✅ merged",
+    "IN_PROGRESS": "🔄 in progress",
+    "IN_REVIEW": "👀 in review",
+    "APPROVED": "☑️ approved (awaiting merge)",
+    "CHANGES_REQUESTED": "🔁 being fixed",
+    "BLOCKED": "⛔ blocked",
+    "ABANDONED": "♻️ abandoned",
 }
 
 
 def _curto(id_: str) -> str:
-    """O id sem o prefixo do plano (`pjc-1.4` -> `1.4`), seja qual for o plano."""
+    """The id without the plan prefix (`pjc-1.4` -> `1.4`), whatever the plan."""
     return id_.split("-", 1)[-1]
 
 
@@ -75,25 +75,23 @@ class Ficha:
 
 
 def ler_ficha(arquivo: Path) -> Ficha | None:
-    """A ficha de um arquivo, ou None se ele não tem front matter (não é uma unidade do plano)."""
+    """The ficha of a file, or None if it has no front matter (it is not a plan unit)."""
     texto = arquivo.read_text(encoding="utf-8")
     if not texto.startswith("+++\n"):
         return None
     fim = texto.find("\n+++\n", 4)
     if fim < 0:
-        raise core.ErroPonte(f"{arquivo.name}: front matter sem a linha de fechamento '+++'")
+        raise core.ErroPonte(f"{arquivo.name}: front matter without the closing '+++' line")
     try:
         meta: dict[str, Any] = tomllib.loads(texto[4:fim])
     except tomllib.TOMLDecodeError as e:
-        raise core.ErroPonte(f"{arquivo.name}: front matter inválido ({e})") from e
+        raise core.ErroPonte(f"{arquivo.name}: invalid front matter ({e})") from e
     desconhecidos = set(meta) - _CAMPOS
     if desconhecidos:
-        raise core.ErroPonte(
-            f"{arquivo.name}: campo desconhecido: {', '.join(sorted(desconhecidos))}"
-        )
+        raise core.ErroPonte(f"{arquivo.name}: unknown field: {', '.join(sorted(desconhecidos))}")
     faltam = _OBRIGATORIOS - set(meta)
     if faltam:
-        raise core.ErroPonte(f"{arquivo.name}: falta {', '.join(sorted(faltam))}")
+        raise core.ErroPonte(f"{arquivo.name}: missing {', '.join(sorted(faltam))}")
     return Ficha(
         arquivo=arquivo, id=str(meta["id"]), titulo=str(meta["titulo"]), raia=meta.get("raia"),
         prioridade=int(meta.get("prioridade", 2)), depende_de=tuple(meta.get("depende_de", ())),
@@ -104,16 +102,16 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
 
 
 def _natural(texto: str) -> list[tuple[int, str]]:
-    """Ordem natural: 3.2 antes de 3.10 e 4.1r depois de 4.1."""
+    """Natural order: 3.2 before 3.10 and 4.1r after 4.1."""
     return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", texto) if p]
 
 
 def descobrir_specs(diretorio: Path, config: Config | None = None) -> list[Path]:
-    """As pastas de specs ao lado do plano, por convenção: `<x>/plans/<dir>` -> `<x>/specs/<área>/`
-    (ex.: `docs/plans/unidades` -> `docs/specs/<área>/`).
+    """The specs folders next to the plan, by convention: `<x>/plans/<dir>` -> `<x>/specs/<area>/`
+    (e.g. `docs/plans/unidades` -> `docs/specs/<area>/`).
 
-    Sem isso, um `plan sync docs/plans/unidades` sem `--specs` traria de volta as fichas antigas
-    (já absorvidas) como fases da fila."""
+    Without this, a `plan sync docs/plans/unidades` with no `--specs` would bring the old fichas
+    (already absorbed) back as phases of the queue."""
     glob = (config or Config()).specs_glob
     raiz = diretorio.resolve().parent.parent / "specs"
     if not raiz.is_dir():
@@ -126,7 +124,9 @@ def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
     vistos: dict[str, Path] = {}
     for f in fichas:
         if f.id in vistos:
-            raise core.ErroPonte(f"id repetido: {f.id} em {vistos[f.id].name} e {f.arquivo.name}")
+            raise core.ErroPonte(
+                f"duplicate id: {f.id} in {vistos[f.id].name} and {f.arquivo.name}"
+            )
         vistos[f.id] = f.arquivo
     return fichas
 
@@ -134,11 +134,11 @@ def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
 def ler_fichas(
     diretorio: Path, specs: Path | Sequence[Path] | None = None, *, config: Config | None = None
 ) -> list[Ficha]:
-    """As unidades do plano em ordem natural: `fichas_glob` e, se houver, `specs_glob`.
+    """The plan's units in natural order: `fichas_glob` and, if any, `specs_glob`.
 
-    A spec manda na ficha de mesmo id e **absorve** outras unidades: as absorvidas saem da fila
-    (a spec dona as cobre) e quem dependia delas passa a depender da dona. Id repetido no mesmo
-    diretório é erro.
+    A spec overrides the ficha with the same id and **absorbs** other units: the absorbed ones
+    leave the queue (the owning spec covers them) and whoever depended on them now depends on the
+    owner. A duplicate id in the same directory is an error.
     """
     cfg = config or Config()
     fichas = {f.id: f for f in _ler_arquivos(sorted(diretorio.glob(cfg.fichas_glob)))}
@@ -147,9 +147,9 @@ def ler_fichas(
     dona = {a: f.id for f in fichas.values() for a in f.absorve}
     for a, d in dona.items():
         if d in dona or a == d:
-            raise core.ErroPonte(f"{a} e {d} se absorvem (mutuamente ou em cadeia)")
+            raise core.ErroPonte(f"{a} and {d} absorb each other (mutually or in a chain)")
     for a, d in sorted(dona.items(), key=lambda kv: _natural(kv[0])):
-        registrar(f"plano: {a} absorvida por {d} (sai da fila)")
+        registrar(f"plan: {a} absorbed by {d} (leaves the queue)")
     unidades = [f for f in fichas.values() if f.id not in dona]
     for i, f in enumerate(unidades):
         deps = dict.fromkeys(dona.get(d, d) for d in f.depende_de if dona.get(d, d) != f.id)
@@ -160,13 +160,13 @@ def ler_fichas(
 
 def _instrucao(ficha: Ficha, comum: Path) -> str:
     doc = "spec" if ficha.arquivo.name.startswith("SPEC-") else "ficha"
-    extra = f" Ela absorve {', '.join(ficha.absorve)}: entregue tudo numa só branch."
+    extra = f" It absorbs {', '.join(ficha.absorve)}: deliver everything on a single branch."
     extra = extra if ficha.absorve else ""
     return (
-        f"Execute a unidade descrita na {doc} {ficha.arquivo}.{extra} Antes, leia as regras de "
-        f"execução em {comum}. A {doc} e as regras são parte do plano e ficam no worktree "
-        "fixo da branch de integração: leia-as por esse caminho absoluto, mesmo que o seu "
-        "worktree seja mais antigo e não as tenha."
+        f"Execute the unit described in the {doc} {ficha.arquivo}.{extra} First, read the "
+        f"execution rules in {comum}. The {doc} and the rules are part of the plan and live in the "
+        "fixed worktree of the integration branch: read them through that absolute path, even if "
+        "your own worktree is older and does not have them."
     )
 
 
@@ -180,10 +180,10 @@ def sincronizar(  # noqa: PLR0913
     comum: Path | None = None,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Cadastra/atualiza no banco as fases das fichas (a fila). Estado de fase não é tocado."""
+    """Registers/updates the fichas' phases (the queue) in the DB; phase state is untouched."""
     cfg = config or Config()
     if not fichas:
-        raise core.ErroPonte(f"nenhuma ficha {cfg.fichas_glob} com front matter no diretório")
+        raise core.ErroPonte(f"no {cfg.fichas_glob} ficha with front matter in the directory")
     comum = comum or fichas[0].arquivo.parent / cfg.comum
     dados: list[dict[str, Any]] = []
     for f in fichas:
@@ -222,17 +222,17 @@ def sincronizar(  # noqa: PLR0913
         if ja != agora_ or deps_antes.get(d["id"], []) != sorted(d["blocked_by"]):
             mudadas.append(d["id"])
     registrar(
-        f"sync: {len(dados)} fases | novas {len(novas)} {novas or ''} | "
-        f"atualizadas {len(mudadas)} {mudadas or ''} | "
-        f"inalteradas {len(dados) - len(novas) - len(mudadas)}"
+        f"sync: {len(dados)} phases | new {len(novas)} {novas or ''} | "
+        f"updated {len(mudadas)} {mudadas or ''} | "
+        f"unchanged {len(dados) - len(novas) - len(mudadas)}"
     )
     return {"fases": resumo["fases"], "novas": novas, "atualizadas": mudadas}
 
 
 def podar(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = None) -> list[str]:
-    """Apaga as fases do banco que saíram do plano (absorvidas, descartadas), nos planos que as
-    fichas cobrem. Nunca apaga fase mesclada, com review ou em andamento: essas ficam e são
-    ficam no banco."""
+    """Deletes from the database the phases that left the plan (absorbed, discarded), in the plans
+    the fichas cover. Never deletes a merged phase, one with a review or one in progress: those
+    stay in the database."""
     t = time.time() if agora is None else agora
     no_plano = {f.id for f in fichas}
     prefixos = {f.id.partition("-")[0] for f in fichas}
@@ -252,7 +252,7 @@ def podar(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = No
 
 
 def _relativo(arquivo: Path) -> Path:
-    """O caminho a partir de `docs/`, para a tabela não carregar o caminho da máquina."""
+    """The path from `docs/` on, so the table does not carry the machine's path."""
     partes = arquivo.parts
     return Path(*partes[partes.index("docs") :]) if "docs" in partes else Path(arquivo.name)
 
@@ -260,20 +260,20 @@ def _relativo(arquivo: Path) -> Path:
 def _estado(con: sqlite3.Connection, ficha: Ficha, agora: float) -> str:
     existe = con.execute("SELECT 1 FROM phases WHERE id=?", (ficha.id,)).fetchone()
     if existe is None:
-        return "? não sincronizada"
+        return "? not synced"
     st = core.status_da_fase(con, ficha.id, agora)
     if st != "OPEN":
         return _SELO[st]
     pendentes = core.bloqueios(con, ficha.id, agora)
     if pendentes:
-        return "🔒 aguarda " + ", ".join(_curto(p) for p in pendentes)
-    return "⏳ na fila"
+        return "🔒 waits for " + ", ".join(_curto(p) for p in pendentes)
+    return "⏳ queued"
 
 
 def tabela(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = None) -> str:
-    """A tabela de estado, para ficar entre os marcadores do plano."""
+    """The state table, to sit between the plan's markers."""
     t = time.time() if agora is None else agora
-    linhas = ["| Estado | UT | Título | Raia | Depende de | Ficha |", "|---|---|---|---|---|---|"]
+    linhas = ["| State | UT | Title | Lane | Depends on | Ficha |", "|---|---|---|---|---|---|"]
     for f in fichas:
         deps = ", ".join(_curto(d) for d in f.depende_de) or "-"
         rel = _relativo(f.arquivo)
@@ -283,17 +283,17 @@ def tabela(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = N
         )
     mescladas = sum(1 for f in fichas if _estado(con, f, t) == _SELO["MERGED"])
     linhas.append("")
-    linhas.append(f"_{mescladas} de {len(fichas)} unidades mescladas._")
+    linhas.append(f"_{mescladas} of {len(fichas)} units merged._")
     return "\n".join(linhas)
 
 
 def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
-    """Troca o que está entre os marcadores do plano. Devolve True se o arquivo mudou."""
+    """Replaces what sits between the plan's markers. Returns True if the file changed."""
     texto = plano_md.read_text(encoding="utf-8")
     i, j = texto.find(MARCA_INICIO), texto.find(MARCA_FIM)
     if i < 0 or j < 0 or j < i:
         raise core.ErroPonte(
-            f"{plano_md.name}: faltam os marcadores {MARCA_INICIO} e {MARCA_FIM} da fila"
+            f"{plano_md.name}: the queue markers {MARCA_INICIO} and {MARCA_FIM} are missing"
         )
     novo = texto[: i + len(MARCA_INICIO)] + "\n" + conteudo + "\n" + texto[j:]
     if novo == texto:
@@ -302,16 +302,17 @@ def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
     return True
 
 
+# The row label of the spec files is a contract with the repositories that own them.
 _ESTADO_SPEC = re.compile(r"^\|\s*\*\*Estado\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
 
 
 def indice(
     con: sqlite3.Connection, raiz: Path, agora: float | None = None, *, config: Config | None = None
 ) -> str:
-    """O índice de todas as specs de `raiz/<área>/SPEC-*.md`: área, estado da spec e da fase."""
+    """The index of all the specs in `raiz/<area>/SPEC-*.md`: area, spec state and phase state."""
     t = time.time() if agora is None else agora
     linhas = [
-        "| Área | Spec | Título | Estado da spec | Fase no ponte | Absorve |",
+        "| Area | Spec | Title | Spec state | Phase in ponte | Absorbs |",
         "|---|---|---|---|---|---|",
     ]
     total = 0

@@ -1,9 +1,9 @@
-"""Memória durável do projeto: fatos curtos que valem para as próximas sessões (`remember`/`prime`).
+"""Durable project memory: short facts that hold for the next sessions (`remember`/`prime`).
 
-O banco do ponte é local; para a memória sobreviver a outro computador ela é espelhada num JSONL
-versionado no repositório (`.ponte/memoria.jsonl`). Cada fato tem id por conteúdo (o mesmo fato
-dito duas vezes é um só) e, ao juntar duas cópias, vence a edição mais recente. Apagar deixa uma
-lápide, para a remoção também chegar à outra máquina.
+ponte's database is local; for the memory to survive on another computer it is mirrored in a JSONL
+versioned in the repository (`.ponte/memoria.jsonl`). Each fact has a content-based id (the same
+fact said twice is just one) and, when two copies are merged, the most recent edit wins. Deleting
+leaves a tombstone, so the removal reaches the other machine too.
 """
 
 import hashlib
@@ -36,10 +36,10 @@ def lembrar(
     con: sqlite3.Connection, texto: str, *, tag: str | None = None, autor: str | None = None,
     agora: float | None = None,
 ) -> str:  # fmt: skip
-    """Guarda um fato (ou reativa o mesmo fato apagado). Devolve o id."""
+    """Stores a fact (or reactivates the same deleted fact). Returns the id."""
     texto = texto.strip()
     if not texto:
-        raise core.ErroPonte("o fato está vazio")
+        raise core.ErroPonte("the fact is empty")
     _abrir(con)
     mid = _id(texto)
     t = time.time() if agora is None else agora
@@ -59,7 +59,7 @@ def esquecer(con: sqlite3.Connection, mid: str, agora: float | None = None) -> N
         "UPDATE memories SET deleted=1, updated_at=? WHERE id=? AND deleted=0", (t, mid)
     ).rowcount
     if not n:
-        raise core.ErroPonte(f"não há fato '{mid}'")
+        raise core.ErroPonte(f"there is no fact '{mid}'")
 
 
 def fatos(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -72,7 +72,7 @@ def fatos(con: sqlite3.Connection) -> list[dict[str, Any]]:
 
 
 def exportar(con: sqlite3.Connection, arquivo: Path) -> int:
-    """Grava o JSONL (ordenado por id, lápides incluídas: o diff no git fica estável)."""
+    """Writes the JSONL (sorted by id, tombstones included: the git diff stays stable)."""
     _abrir(con)
     rows = con.execute("SELECT * FROM memories ORDER BY id").fetchall()
     arquivo.parent.mkdir(parents=True, exist_ok=True)
@@ -83,7 +83,7 @@ def exportar(con: sqlite3.Connection, arquivo: Path) -> int:
 
 
 def importar(con: sqlite3.Connection, arquivo: Path) -> int:
-    """Junta o JSONL ao banco: por id, vence o `updated_at` maior. Devolve quantos mudaram."""
+    """Merges the JSONL into the database: per id, the larger `updated_at` wins. Returns changes."""
     _abrir(con)
     if not arquivo.exists():
         return 0
@@ -96,7 +96,7 @@ def importar(con: sqlite3.Connection, arquivo: Path) -> int:
             args = (d["id"], d["text"], d.get("tag"), d.get("author"),
                     float(d["updated_at"]), int(bool(d.get("deleted"))))  # fmt: skip
         except (ValueError, KeyError, TypeError) as e:
-            raise core.ErroPonte(f"{arquivo.name}:{n}: linha inválida ({e})") from e
+            raise core.ErroPonte(f"{arquivo.name}:{n}: invalid line ({e})") from e
         cur = con.execute(
             "INSERT INTO memories(id, text, tag, author, updated_at, deleted) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET text=excluded.text, tag=excluded.tag, "
@@ -109,24 +109,24 @@ def importar(con: sqlite3.Connection, arquivo: Path) -> int:
 
 
 def sincronizar(con: sqlite3.Connection, repo: Path) -> None:
-    """Traz o que veio pelo git e devolve o que é local: chamado antes e depois de cada escrita."""
+    """Brings in what came via git and sends back what is local (before/after each write)."""
     arq = repo / ARQUIVO
     importar(con, arq)
     exportar(con, arq)
 
 
 def prime(con: sqlite3.Connection, repo: Path) -> str:
-    """O contexto para abrir uma sessão: os fatos por tag e o estado da fila."""
+    """The context for opening a session: the facts by tag and the queue state."""
     sincronizar(con, repo)
-    linhas = ["# Memória do projeto", ""]
+    linhas = ["# Project memory", ""]
     atual: str | None = "\0"
     for f in fatos(con):
         if f["tag"] != atual:
             atual = f["tag"]
-            linhas += ["", f"## {atual or 'geral'}"]
+            linhas += ["", f"## {atual or 'general'}"]
         linhas.append(f"- {f['text']} (`{f['id']}`)")
     if len(linhas) == 2:
-        linhas.append('_Nenhum fato guardado ainda (`ponte remember "..."`)._')
+        linhas.append('_No facts stored yet (`ponte remember "..."`)._')
     st = core.status(con)
-    linhas += ["", "## Fila", f"- mescladas: {st['mescladas']}"]
+    linhas += ["", "## Queue", f"- merged: {st['mescladas']}"]
     return "\n".join(linhas)

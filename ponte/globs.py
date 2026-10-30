@@ -1,7 +1,7 @@
-"""Glob de caminho com semântica de segmentos (diferente de `fnmatch`, que deixa `*` cruzar `/`).
+"""Path glob with segment semantics (unlike `fnmatch`, which lets `*` cross `/`).
 
-`*` e `?` nunca cruzam `/`; `**` como segmento inteiro cruza diretórios (`dir/**` casa tudo sob
-`dir/`, `**/x.py` casa `x.py` em qualquer profundidade). Sem classes `[...]` nem outras mágicas.
+`*` and `?` never cross `/`; `**` as a whole segment crosses directories (`dir/**` matches
+everything under `dir/`, `**/x.py` matches `x.py` at any depth). No `[...]` classes or other magic.
 """
 
 import re
@@ -26,5 +26,5 @@ def _compilar(padrao: str) -> re.Pattern[str]:
 
 
 def casa(caminho: str, padrao: str) -> bool:
-    """True se `caminho` (relativo, com `/`) casa com `padrao`."""
+    """True if `caminho` (relative, with `/`) matches `padrao`."""
     return _compilar(padrao).fullmatch(caminho) is not None

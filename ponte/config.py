@@ -1,7 +1,7 @@
-"""Configuração por repositório: `<repo>/.ponte/config.toml`, lida com `tomllib`.
+"""Per-repository configuration: `<repo>/.ponte/config.toml`, read with `tomllib`.
 
-Arquivo ausente = padrões genéricos. Chave desconhecida ou valor inválido é erro que cita a chave
-e o arquivo; nunca se ignora em silêncio.
+Missing file = generic defaults. An unknown key or an invalid value is an error that names the key
+and the file; it is never ignored silently.
 """
 
 import re
@@ -14,7 +14,7 @@ from typing import Any, cast
 from ponte.erros import ErroPonte
 
 ARQUIVO = Path(".ponte") / "config.toml"
-# Sempre críticos, o config não os remove: quem os edita muda as próprias travas do ponte.
+# Always critical; the config cannot remove them: editing them changes ponte's own guards.
 EMBUTIDOS_CRITICOS = (
     ARQUIVO.as_posix(),
     (Path(".ponte") / "estado.jsonl").as_posix(),
@@ -25,21 +25,22 @@ BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
 
 @dataclass(frozen=True)
 class Config:
-    # item com "/" final = prefixo de diretório; sem "/" final = caminho de arquivo exato
+    # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
     criticos: tuple[str, ...] = ()
     branches_protegidas: frozenset[str] = frozenset({"main", "master"})
-    integrar: Path | None = None  # script de integração, relativo ao repo
+    integrar: Path | None = None  # integration script, relative to the repo
     fichas_glob: str = "ut-*.md"
     specs_glob: str = "SPEC-*.md"
-    comum: Path = Path("_comum.md")  # regras de execução comuns, ao lado das fichas
-    branch_padrao: str = BRANCH_PADRAO  # regex com o grupo `fase`
+    comum: Path = Path("_comum.md")  # common execution rules, next to the fichas
+    branch_padrao: str = BRANCH_PADRAO  # regex with the `fase` group
     limite_agentes: int = 3
-    max_rodadas: int = 3  # devoluções (changes_requested) por fase antes de chamar o dono
-    touches_vazio: str = "recusar"  # fase sem `touches`: "recusar" (padrão) ou "livre"
+    max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
+    touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
 
     def e_critico(self, arquivo: str) -> bool:
-        """`criticos`: item terminado em "/" casa tudo sob o diretório; os demais, só o arquivo.
-        Somam-se os embutidos (`.ponte/*` e o script `integrar`), que o config não desliga."""
+        """`criticos`: an item ending in "/" matches everything under the directory; the others,
+        only the file. The built-ins (`.ponte/*` and the `integrar` script) are added, and the
+        config cannot turn them off."""
         embutidos = EMBUTIDOS_CRITICOS + ((self.integrar.as_posix(),) if self.integrar else ())
         return arquivo in embutidos or any(
             arquivo.startswith(c) if c.endswith("/") else arquivo == c for c in self.criticos
@@ -48,28 +49,30 @@ class Config:
 
 def _inteiro(chave: str, valor: Any) -> int:
     if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
-        raise ValueError(f"'{chave}' deve ser um inteiro >= 1, veio {valor!r}")
+        raise ValueError(f"'{chave}' must be an integer >= 1, got {valor!r}")
     return valor
 
 
 def _texto(chave: str, valor: Any) -> str:
     if not isinstance(valor, str) or not valor.strip():
-        raise ValueError(f"'{chave}' deve ser um texto não vazio, veio {valor!r}")
+        raise ValueError(f"'{chave}' must be a non-empty string, got {valor!r}")
     return valor
 
 
 def _lista(chave: str, valor: Any) -> list[str]:
     if isinstance(valor, list):
-        itens = cast(list[Any], valor)  # só se confere o tipo de cada item logo abaixo
+        itens = cast(list[Any], valor)  # only each item's type is checked right below
         if all(isinstance(x, str) for x in itens):
             return [x for x in itens if isinstance(x, str)]
-    raise ValueError(f"'{chave}' deve ser uma lista de textos, veio {valor!r}")
+    raise ValueError(f"'{chave}' must be a list of strings, got {valor!r}")
 
 
 def _itens(chave: str, valor: Any) -> list[str]:
     itens = _lista(chave, valor)
     if any(not x.strip() for x in itens):
-        raise ValueError(f"'{chave}' não aceita item vazio ou só espaços, veio {valor!r}")
+        raise ValueError(
+            f"'{chave}' does not accept an empty or whitespace-only item, got {valor!r}"
+        )
     return itens
 
 
@@ -77,8 +80,8 @@ def _caminho_relativo(chave: str, valor: Any) -> Path:
     caminho = Path(_texto(chave, valor))
     if caminho.is_absolute() or ".." in caminho.parts:
         raise ValueError(
-            f"'{chave}' deve ser um caminho relativo ao repo, sem '..' "
-            f"(veio {valor!r}); o script precisa ficar dentro do repositório"
+            f"'{chave}' must be a path relative to the repo, without '..' "
+            f"(got {valor!r}); the script must stay inside the repository"
         )
     return caminho
 
@@ -88,15 +91,15 @@ def _regex(chave: str, valor: Any) -> str:
     try:
         compilado = re.compile(padrao)
     except re.error as e:
-        raise ValueError(f"'{chave}' não é uma regex válida ({e})") from e
+        raise ValueError(f"'{chave}' is not a valid regex ({e})") from e
     if "fase" not in compilado.groupindex:
-        raise ValueError(f"'{chave}' precisa do grupo nomeado (?P<fase>...), veio {padrao!r}")
+        raise ValueError(f"'{chave}' needs the named group (?P<fase>...), got {padrao!r}")
     return padrao
 
 
 def _touches_vazio(chave: str, valor: Any) -> str:
     if valor not in ("recusar", "livre"):
-        raise ValueError(f'\'{chave}\' deve ser "recusar" ou "livre", veio {valor!r}')
+        raise ValueError(f'\'{chave}\' must be "recusar" or "livre", got {valor!r}')
     return str(valor)
 
 
@@ -123,19 +126,18 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
 
 
 def carregar(repo: Path) -> Config:
-    """Lê `<repo>/.ponte/config.toml`; sem o arquivo, devolve os padrões."""
+    """Reads `<repo>/.ponte/config.toml`; without the file, returns the defaults."""
     arquivo = repo / ARQUIVO
     if not arquivo.is_file():
         return Config()
     try:
         bruto = tomllib.loads(arquivo.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as e:
-        raise ErroPonte(f"{arquivo}: TOML inválido ({e})", codigo="CONFIG_INVALID") from e
+        raise ErroPonte(f"{arquivo}: invalid TOML ({e})", codigo="CONFIG_INVALID") from e
     desconhecidas = sorted(set(bruto) - set(_LEITORES))
     if desconhecidas:
         raise ErroPonte(
-            f"{arquivo}: chave desconhecida '{desconhecidas[0]}' "
-            f"(chaves válidas: {', '.join(_LEITORES)})",
+            f"{arquivo}: unknown key '{desconhecidas[0]}' (valid keys: {', '.join(_LEITORES)})",
             codigo="CONFIG_INVALID",
         )
     try:

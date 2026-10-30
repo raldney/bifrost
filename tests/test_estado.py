@@ -38,7 +38,7 @@ def test_importar_completa_o_merged_sha_que_faltava(con, repo, tmp_path):
 
 
 def test_importar_arquivo_inexistente_diz_qual(con, tmp_path):
-    with pytest.raises(ErroPonte, match="não existe"):
+    with pytest.raises(ErroPonte, match="does not exist"):
         estado.importar(con, tmp_path / "nada.jsonl")
 
 
@@ -72,4 +72,4 @@ def test_cli_merge_so_para_fase_aprovada_e_critica_pede_user_ok(
     fase(c, "a")
     c.close()
     assert cli.main(["--repo", str(repo), "merge", "a"]) == 1
-    assert "só APPROVED" in capsys.readouterr().err
+    assert "only APPROVED" in capsys.readouterr().err

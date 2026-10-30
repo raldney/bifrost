@@ -1,9 +1,9 @@
-"""Conecta o ponte aos clientes MCP (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
+"""Connects ponte to the MCP clients (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
 
-Cada cliente tem o seu `mcp add`, com flags e escopos próprios; aqui ficam os cinco (o opencode não
-tem `mcp add`: o registro é a chave `mcp.ponte` do `opencode.json`), a detecção do que está
-instalado e o diagnóstico. A execução dos comandos é injetável (`Executar`) para testar sem
-tocar na configuração real de ninguém."""
+Each client has its own `mcp add`, with its own flags and scopes; the five live here (opencode has
+no `mcp add`: the registration is the `mcp.ponte` key of `opencode.json`), along with detection of
+what is installed and the diagnosis. Command execution is injectable (`Executar`) so it can be
+tested without touching anyone's real configuration."""
 
 import asyncio
 import json
@@ -35,10 +35,11 @@ def _which(procurar: Procurar | None) -> Procurar:
 
 
 def executar_real(cmd: Sequence[str], cwd: Path | None = None) -> tuple[int, str]:
-    registrar(f"executando: {' '.join(cmd)}{f'  (em {cwd})' if cwd else ''}", quem="connect")
+    registrar(f"running: {' '.join(cmd)}{f'  (in {cwd})' if cwd else ''}", quem="connect")
     r = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True, check=False, timeout=90)
     registrar(
-        f"  saiu com código {r.returncode}: {(r.stdout + r.stderr).strip()[:160]!r}", quem="connect"
+        f"  exited with code {r.returncode}: {(r.stdout + r.stderr).strip()[:160]!r}",
+        quem="connect",
     )
     return r.returncode, (r.stdout + r.stderr).strip()
 
@@ -60,7 +61,7 @@ class Verificacao:
 
 
 def raiz_do_repo(a_partir_de: Path) -> Path | None:
-    """Raiz do repositório git (o checkout principal, mesmo se o diretório for um worktree)."""
+    """Root of the git repository (the main checkout, even if the directory is a worktree)."""
     r = subprocess.run(
         ["git", "-C", str(a_partir_de), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
@@ -72,7 +73,7 @@ def raiz_do_repo(a_partir_de: Path) -> Path | None:
 
 
 def detectar(procurar: Procurar | None = None) -> list[str]:
-    """Clientes MCP instalados na máquina."""
+    """MCP clients installed on the machine."""
     achar = _which(procurar)
     return [c for c in CLIENTES if achar(c)]
 
@@ -90,7 +91,7 @@ def _flags(flag: str, valores: Sequence[str]) -> list[str]:
 
 
 def arquivo_opencode() -> Path:
-    """A configuração GLOBAL do opencode (`PONTE_OPENCODE_CONFIG` sobrescreve, para teste)."""
+    """opencode's GLOBAL configuration (`PONTE_OPENCODE_CONFIG` overrides it, for tests)."""
     if env := os.environ.get("PONTE_OPENCODE_CONFIG"):
         return Path(env)
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -102,11 +103,11 @@ def _ler_opencode(arquivo: Path) -> dict[str, Any]:
         return {"$schema": "https://opencode.ai/config.json"}
     try:
         dado = json.loads(arquivo.read_text(encoding="utf-8"))
-    except ValueError as e:  # JSONC com comentário: reescrever apagaria os comentários
-        raise ValueError(f"{arquivo} não é JSON puro ({e}); registre à mão") from e
+    except ValueError as e:  # JSONC with comments: rewriting would erase the comments
+        raise ValueError(f"{arquivo} is not plain JSON ({e}); register it by hand") from e
     if not isinstance(dado, dict):
-        raise ValueError(f"{arquivo} não é um objeto JSON")
-    return cast(dict[str, Any], dado)  # objeto JSON: as chaves são sempre texto
+        raise ValueError(f"{arquivo} is not a JSON object")
+    return cast(dict[str, Any], dado)  # JSON object: keys are always strings
 
 
 def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict[str, Any]:
@@ -120,7 +121,7 @@ def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict[str, Any]
 
 
 def _gravar_opencode(arquivo: Path, dado: dict[str, Any]) -> None:
-    """Escreve com cópia `.ponte.bak` do arquivo anterior (uma vez), sem tocar no resto."""
+    """Writes with a `.ponte.bak` copy of the previous file (once), without touching the rest."""
     arquivo.parent.mkdir(parents=True, exist_ok=True)
     bak = arquivo.with_name(arquivo.name + ".ponte.bak")
     if arquivo.exists() and not bak.exists():
@@ -130,20 +131,18 @@ def _gravar_opencode(arquivo: Path, dado: dict[str, Any]) -> None:
 
 def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) -> Resultado:
     arquivo = arquivo_opencode()
-    registrar(f"lendo {arquivo} (o opencode não tem `mcp add`)", quem="connect")
+    registrar(f"reading {arquivo} (opencode has no `mcp add`)", quem="connect")
     try:
         dado = _ler_opencode(arquivo)
     except ValueError as e:
         return Resultado("opencode", "falhou", str(e))
     novo = _entrada_opencode(repo, agente, lancador)
     if not forcar and dado.get("mcp", {}).get(NOME) == novo:
-        return Resultado("opencode", "ja_conectado", f"agente {agente}")
+        return Resultado("opencode", "ja_conectado", f"agent {agente}")
     dado.setdefault("mcp", {})[NOME] = novo
     _gravar_opencode(arquivo, dado)
-    registrar(
-        f"gravado mcp.{NOME} em {arquivo} (cópia em {arquivo.name}.ponte.bak)", quem="connect"
-    )
-    return Resultado("opencode", "conectado", f"agente {agente} ({arquivo})")
+    registrar(f"wrote mcp.{NOME} to {arquivo} (copy in {arquivo.name}.ponte.bak)", quem="connect")
+    return Resultado("opencode", "conectado", f"agent {agente} ({arquivo})")
 
 
 def _desconectar_opencode() -> Resultado:
@@ -153,24 +152,28 @@ def _desconectar_opencode() -> Resultado:
     except ValueError as e:
         return Resultado("opencode", "sem_registro", str(e))
     if NOME not in dado.get("mcp", {}):
-        return Resultado("opencode", "sem_registro", "ponte não está em mcp")
+        return Resultado("opencode", "sem_registro", "ponte is not in mcp")
     del dado["mcp"][NOME]
     _gravar_opencode(arquivo, dado)
     return Resultado("opencode", "removido")
 
 
 def comando_de_adicao(cliente: str, repo: Path, agente: str, lancador: Path) -> list[str]:
-    """O `mcp add` de cada cliente (a ordem de flags e nome varia de um para o outro)."""
+    """Each client's `mcp add` (the order of flags and name varies from one to another)."""
     env, bin_ = _ambiente(cliente, repo, agente), str(lancador)
     match cliente:
-        case "claude":  # escopo local do projeto: vale só para você e não vai para o repositório
+        case (
+            "claude"
+        ):  # project-local scope: it holds only for you and does not go into the repository
             return ["claude", "mcp", "add", NOME, *_flags("-e", env), "--", bin_]
-        case "agy":  # "add or update": já é idempotente
+        case "agy":  # "add or update": already idempotent
             return ["agy", "mcp", "add", *_flags("-e", env), NOME, bin_]
         case "gemini":
             return ["gemini", "mcp", "add", NOME, bin_, "-s", "user", *_flags("-e", env),
                     "--timeout", "30000"]  # fmt: skip
-        case "opencode":  # sem `mcp add`: descrição do que `_conectar_opencode` grava no JSON
+        case (
+            "opencode"
+        ):  # no `mcp add`: a description of what `_conectar_opencode` writes to the JSON
             return ["opencode.json", f"mcp.{NOME}", "<-", bin_, *env]
         case _:  # codex
             return ["codex", "mcp", "add", *_flags("--env", env), NOME, "--", bin_]
@@ -189,14 +192,14 @@ def comando_de_remocao(cliente: str) -> list[str]:
 
 
 def _cwd(cliente: str, repo: Path) -> Path | None:
-    # o escopo local do Claude Code pertence ao projeto em que o comando roda
+    # Claude Code's local scope belongs to the project the command runs in
     return repo if cliente == "claude" else None
 
 
 def _ja_conectado(
     cliente: str, repo: Path, agente: str, lancador: Path, executar: Executar
 ) -> bool:
-    """Só Claude Code e Codex mostram a configuração salva; nos outros, atualizar é idempotente."""
+    """Only Claude Code and Codex show the saved config; for the others, updating is idempotent."""
     if cliente not in ("claude", "codex"):
         return False
     rc, saida = executar([cliente, "mcp", "get", NOME], _cwd(cliente, repo))
@@ -214,14 +217,14 @@ def _conectar_um(  # noqa: PLR0913
     if cliente == "opencode":
         return _conectar_opencode(repo, agente, lancador, forcar)
     if not forcar and _ja_conectado(cliente, repo, agente, lancador, executar):
-        return Resultado(cliente, "ja_conectado", f"agente {agente}")
+        return Resultado(cliente, "ja_conectado", f"agent {agente}")
     cwd = _cwd(cliente, repo)
     removido = executar(comando_de_remocao(cliente), cwd)[0] == 0
     rc, saida = executar(comando_de_adicao(cliente, repo, agente, lancador), cwd)
     if rc != 0:
-        aviso = " O registro anterior foi removido." if removido else ""
+        aviso = " The previous registration was removed." if removido else ""
         return Resultado(cliente, "falhou", f"{saida[:300]}{aviso}".strip())
-    return Resultado(cliente, "conectado", f"agente {agente}")
+    return Resultado(cliente, "conectado", f"agent {agente}")
 
 
 def conectar(  # noqa: PLR0913
@@ -235,18 +238,18 @@ def conectar(  # noqa: PLR0913
     simular: bool = False,
     forcar: bool = False,
 ) -> list[Resultado]:
-    """Registra o ponte em cada cliente pedido (e instalado). `agente` só vale para um cliente."""
+    """Registers ponte in each requested (and installed) client. `agente` needs a single client."""
     if agente and len(clientes) != 1:
-        raise ValueError("--agent só vale com um único --client")
+        raise ValueError("--agent only works with a single --client")
     achar = _which(procurar)
     saida: list[Resultado] = []
     for c in clientes:
         quem = agente or ID_PADRAO[c]
         if not achar(c):
-            saida.append(Resultado(c, "ausente", "cliente não instalado"))
+            saida.append(Resultado(c, "ausente", "client not installed"))
         elif simular:
             cmd = comando_de_adicao(c, repo, quem, lancador)
-            saida.append(Resultado(c, "simulado", f"agente {quem}", (" ".join(cmd),)))
+            saida.append(Resultado(c, "simulado", f"agent {quem}", (" ".join(cmd),)))
         else:
             saida.append(_conectar_um(c, repo, quem, lancador, executar, forcar))
     return saida
@@ -263,7 +266,7 @@ def desconectar(
     saida: list[Resultado] = []
     for c in clientes:
         if not achar(c):
-            saida.append(Resultado(c, "ausente", "cliente não instalado"))
+            saida.append(Resultado(c, "ausente", "client not installed"))
             continue
         if c == "opencode":
             saida.append(_desconectar_opencode())
@@ -275,7 +278,7 @@ def desconectar(
     return saida
 
 
-# ── diagnóstico ──────────────────────────────────────────────────────────────────────────────
+# ── diagnosis ──────────────────────────────────────────────────────────────────────────────
 
 
 def _registrado(cliente: str, repo: Path, executar: Executar) -> Verificacao:
@@ -285,25 +288,27 @@ def _registrado(cliente: str, repo: Path, executar: Executar) -> Verificacao:
                 _ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME) or {}
             )
         except ValueError as e:
-            return Verificacao("opencode: registro", False, str(e)[:120])
+            return Verificacao("opencode: registration", False, str(e)[:120])
         env: dict[str, Any] = entrada.get("environment", {})
         ok = bool(entrada) and env.get("PONTE_REPO") == str(repo)
         dica = "" if ok else "ponte connect --client opencode"
         if entrada and not ok:
             return Verificacao(
-                "opencode: registro", False, f"aponta para {env.get('PONTE_REPO')}", dica
+                "opencode: registration", False, f"points to {env.get('PONTE_REPO')}", dica
             )
-        return Verificacao("opencode: registro", ok, "registrado" if ok else "não registrado", dica)
-    mostra = cliente in ("claude", "codex")  # os outros só listam todos os servidores
+        return Verificacao(
+            "opencode: registration", ok, "registered" if ok else "not registered", dica
+        )
+    mostra = cliente in ("claude", "codex")  # the others only list all the servers
     cmd = [cliente, "mcp", "get", NOME] if mostra else [cliente, "mcp", "list"]
     rc, saida = executar(cmd, _cwd(cliente, repo))
     achou = rc == 0 and (mostra or NOME in saida)
-    nome = f"{cliente}: registro"
+    nome = f"{cliente}: registration"
     if achou and "disabled" in saida.lower():
-        dica = "o cliente desativa servidores MCP em pasta não confiável; confie a pasta nele"
-        return Verificacao(nome, False, "registrado, mas DESATIVADO", dica)
+        dica = "the client disables MCP servers in an untrusted folder; trust the folder in it"
+        return Verificacao(nome, False, "registered, but DISABLED", dica)
     dica = "" if achou else f"ponte connect --client {cliente}"
-    return Verificacao(nome, achou, "registrado" if achou else "não registrado", dica)
+    return Verificacao(nome, achou, "registered" if achou else "not registered", dica)
 
 
 def diagnosticar(
@@ -314,20 +319,19 @@ def diagnosticar(
     executar: Executar = executar_real,
     procurar: Procurar | None = None,
 ) -> list[Verificacao]:
-    """O que precisa estar de pé para o ponte funcionar, com a dica de conserto de cada falha."""
+    """What must be up for ponte to work, with a fix hint for each failure."""
     v: list[Verificacao] = []
     v.append(
-        Verificacao("lançador", lancador.is_file() and os.access(lancador, os.X_OK), str(lancador),
+        Verificacao("launcher", lancador.is_file() and os.access(lancador, os.X_OK), str(lancador),
                     f"chmod +x {lancador}")
     )  # fmt: skip
     achar = _which(procurar)
     uv = achar("uv")
-    v.append(
-        Verificacao("uv", bool(uv), uv or "não encontrado", "instale o uv (docs.astral.sh/uv)")
-    )
+    v.append(Verificacao("uv", bool(uv), uv or "not found", "install uv (docs.astral.sh/uv)"))
     git = executar(["git", "-C", str(repo), "remote", "get-url", "origin"], None)
-    v.append(Verificacao("repositório alvo", git[0] == 0, f"{repo} (origin: {git[1] or 'ausente'})",
-                         "o repositório precisa ser git e ter `origin`"))  # fmt: skip
+    v.append(Verificacao("target repository", git[0] == 0,
+                         f"{repo} (origin: {git[1] or 'missing'})",
+                         "the repository must be git and have an `origin`"))  # fmt: skip
     v.append(_banco(caminho_db))
     v.extend(_registrado(c, repo, executar) for c in detectar(achar))
     return v
@@ -335,18 +339,18 @@ def diagnosticar(
 
 def _banco(caminho_db: Path) -> Verificacao:
     if not caminho_db.exists():
-        return Verificacao("banco de fases", False, f"{caminho_db} não existe",
-                           "ponte seed <arquivo.json>")  # fmt: skip
+        return Verificacao("phase database", False, f"{caminho_db} does not exist",
+                           "ponte seed <file.json>")  # fmt: skip
     con = sqlite3.connect(f"file:{caminho_db}?mode=ro", uri=True)
     try:
         n = con.execute("SELECT count(*) FROM phases").fetchone()[0]
     finally:
         con.close()
-    return Verificacao("banco de fases", n > 0, f"{n} fases", "ponte seed <arquivo.json>")
+    return Verificacao("phase database", n > 0, f"{n} phases", "ponte seed <file.json>")
 
 
 async def _conversar(repo: Path, agente: str, banco: Path, lancador: Path) -> list[str]:
-    from mcp import ClientSession  # o núcleo não depende do SDK
+    from mcp import ClientSession  # the core does not depend on the SDK
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
     env = {"PONTE_REPO": str(repo), "PONTE_AGENT": agente, "PONTE_DB": str(banco),
@@ -361,11 +365,11 @@ async def _conversar(repo: Path, agente: str, banco: Path, lancador: Path) -> li
 def sondar_servidor(
     repo: Path, *, agente: str = "doctor", banco: Path, lancador: Path = LANCADOR
 ) -> Verificacao:
-    """Sobe o servidor de verdade, faz o handshake MCP e lista as ferramentas."""
+    """Starts the real server, does the MCP handshake and lists the tools."""
     try:
         nomes = asyncio.run(asyncio.wait_for(_conversar(repo, agente, banco, lancador), 60))
-    except Exception as e:  # qualquer falha aqui é o diagnóstico
-        return Verificacao("servidor MCP", False, f"{type(e).__name__}: {e}"[:200],
-                           "rode `uv sync --extra server` no projeto do ponte")  # fmt: skip
-    detalhe = f"sobe e responde ({len(nomes)} ferramentas)"
-    return Verificacao("servidor MCP", len(nomes) >= 9, detalhe, "versão do servidor inesperada")
+    except Exception as e:  # any failure here is the diagnosis
+        return Verificacao("MCP server", False, f"{type(e).__name__}: {e}"[:200],
+                           "run `uv sync --extra server` in the ponte project")  # fmt: skip
+    detalhe = f"starts and responds ({len(nomes)} tools)"
+    return Verificacao("MCP server", len(nomes) >= 9, detalhe, "unexpected server version")

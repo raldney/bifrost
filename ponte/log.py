@@ -1,7 +1,7 @@
-"""Log legível do ponte: uma linha com hora, no stderr (o stdout fica para o JSON/tabelas).
+"""Readable ponte log: one line with a timestamp, on stderr (stdout is left for JSON/tables).
 
-`PONTE_LOG_ARQUIVO` também grava num arquivo (o servidor MCP usa isso: o stdout dele é o protocolo
-e a sessão do cliente esconde o stderr). `PONTE_SILENCIO=1` desliga (usado nos testes)."""
+`PONTE_LOG_ARQUIVO` also writes to a file (the MCP server uses this: its stdout is the protocol
+and the client session hides stderr). `PONTE_SILENCIO=1` turns it off (used in tests)."""
 
 import os
 import sys

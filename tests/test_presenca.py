@@ -100,8 +100,8 @@ def test_cli_agents_e_watch_com_notificacao(repo, tmp_path, capsys, monkeypatch)
     avisos: list[tuple[str, str]] = []
     monkeypatch.setattr(cli, "_notificar", lambda t, x: avisos.append((t, x)))
     assert cli.main([*base, "watch", "--desde", "0", "--uma-vez", "--notify"]) == 0
-    assert "gemini-1 conectou" in capsys.readouterr().out
-    assert avisos == [("ponte", "gemini-1 conectou")]
+    assert "gemini-1 connected" in capsys.readouterr().out
+    assert avisos == [("ponte", "gemini-1 connected")]
 
 
 def test_cli_watch_sem_desde_so_mostra_o_que_vier_depois(repo, tmp_path, capsys):
@@ -217,12 +217,12 @@ def test_wait_sem_nada_esgota_o_tempo_com_saida_2(repo, tmp_path, capsys):
     core.abrir(db).close()
     base = ["--repo", str(repo), "--db", str(db)]
     assert cli.main([*base, "wait", "--reviews", "--timeout", "0.3", "--intervalo", "0.1"]) == 2
-    assert "tempo esgotado" in capsys.readouterr().err
+    assert "timed out" in capsys.readouterr().err
 
 
 def test_wait_exige_dizer_o_que_esperar(repo, tmp_path, capsys):
     assert cli.main(["--repo", str(repo), "--db", str(tmp_path / "s.db"), "wait"]) == 1
-    assert "diga o que esperar" in capsys.readouterr().err
+    assert "say what to wait for" in capsys.readouterr().err
 
 
 def test_wait_acorda_quando_o_review_chega_durante_a_espera(repo, tmp_path, capsys):
@@ -340,3 +340,30 @@ def test_batimento_de_sessao_encerrada_nao_renova_nada(con, repo):
     depois = T0 + core.LEASE_FASE_S + 600
     core.agent_heartbeat(con, s, depois)
     assert core.status_da_fase(con, "a", depois + 60) == "ABANDONED"
+
+
+def test_watch_imprime_uma_linha_por_evento_no_formato_hora_agente_verbo(repo, tmp_path, capsys):
+    """Um monitor filtra estas linhas: o formato `HH:MM:SS  <agente> <verbo> ...` é contrato."""
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core._evento(con, "agent_connected", "g1", "s1")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "agent_disconnected", "g1", "s1")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "agent_lost", "g1", "s1")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "phase_started", "g1", "a")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "review_requested", "g1", "a")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "review_claimed", "c1", "a")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "review_decided", "c1", "a", verdict="approved")  # pyright: ignore[reportPrivateUsage]
+    con.close()
+    assert (
+        cli.main(["--repo", str(repo), "--db", str(db), "watch", "--desde", "0", "--uma-vez"]) == 0
+    )
+    linhas = [ln.split("  ", 1)[1] for ln in capsys.readouterr().out.splitlines()]
+    assert linhas == [
+        "g1 connected",
+        "g1 disconnected",
+        "g1 lost session",
+        "g1 started a",
+        "g1 requested review of a",
+        "c1 claimed review of a",
+        "c1 decided a: approved",
+    ]
