@@ -236,3 +236,11 @@ def test_merge_grava_evento_merge_confirmed_so_no_caso_certo(repo, tmp_path, mon
     d = json.loads(dados)
     assert (agente, ref, d["tty"]) == ("dono", "a", True)
     assert isinstance(d["review"], int)
+
+
+def test_recusa_sem_terminal_leva_o_codigo_estavel_merge_needs_owner(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+    con = core.abrir(tmp_path / "s.db")
+    with pytest.raises(core.ErroPonte) as e:
+        cli._confirmar_ok_humano(con, 1, codigo="MERGE_NEEDS_OWNER")  # pyright: ignore[reportPrivateUsage]
+    assert e.value.codigo == "MERGE_NEEDS_OWNER"
