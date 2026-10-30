@@ -119,15 +119,16 @@ def carregar(repo: Path) -> Config:
     try:
         bruto = tomllib.loads(arquivo.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as e:
-        raise ErroPonte(f"{arquivo}: TOML inválido ({e})") from e
+        raise ErroPonte(f"{arquivo}: TOML inválido ({e})", codigo="CONFIG_INVALIDA") from e
     desconhecidas = sorted(set(bruto) - set(_LEITORES))
     if desconhecidas:
         raise ErroPonte(
             f"{arquivo}: chave desconhecida '{desconhecidas[0]}' "
-            f"(chaves válidas: {', '.join(_LEITORES)})"
+            f"(chaves válidas: {', '.join(_LEITORES)})",
+            codigo="CONFIG_INVALIDA",
         )
     try:
         valores = {k: _LEITORES[k](k, v) for k, v in bruto.items()}
     except ValueError as e:
-        raise ErroPonte(f"{arquivo}: {e}") from e
+        raise ErroPonte(f"{arquivo}: {e}", codigo="CONFIG_INVALIDA") from e
     return Config(**valores)

@@ -44,6 +44,14 @@ Quem revisa: list_pending -> claim_review -> submit_review.
 Nenhum agente faz merge: o dono do projeto mescla e o ponte verifica no git."""
 
 
+def _com_codigo(codigo: str, mensagem: str) -> str:
+    """Formato do erro de ferramenta: `[CODIGO] mensagem`. O prefixo é a única parte nova; a
+    mensagem vai inteira e inalterada depois dele (clientes antigos continuam lendo o texto). O SDK
+    2.3.0 embrulha todo `ToolError` em "Error executing tool <nome>: ..." e não deixa anexar campo
+    estruturado ao erro (só `content` de texto), por isso o código viaja no texto."""
+    return f"[{codigo}] {mensagem}"
+
+
 @contextmanager
 def _estado() -> Generator[tuple[Connection, Path, str]]:
     """Abre o estado do agente. `ErroPonte` vira `ToolError`: no MCP 2.x qualquer outra exceção
@@ -52,13 +60,16 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
     try:
         repo, agent = os.environ.get("PONTE_REPO"), os.environ.get("PONTE_AGENT")
         if not repo or not agent:
-            raise core.ErroPonte("defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP")
+            raise core.ErroPonte(
+                "defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP",
+                codigo="AMBIENTE_NAO_CONFIGURADO",
+            )
         caminho = Path(repo).resolve()
         con = core.abrir(os.environ.get("PONTE_DB") or core.caminho_estado(caminho))
         core.agent_touch(con, agent)  # chamar uma ferramenta também é sinal de vida
         yield con, caminho, agent
     except core.ErroPonte as e:
-        raise ToolError(str(e)) from e
+        raise ToolError(_com_codigo(e.codigo, str(e))) from e
     finally:
         if con is not None:
             con.close()
@@ -289,7 +300,9 @@ def _registrar_diagnostico(server: MCPServer) -> None:
         `achou` for falso, chame de novo: o limite é curto porque o cliente MCP corta chamadas
         longas (30 s). Só consulta; nunca renova reserva nem assume nada."""
         if what not in ("inbox", "fila", "reviews"):
-            raise ToolError("what deve ser 'inbox', 'fila' ou 'reviews'")
+            raise ToolError(
+                _com_codigo("PARAMETRO_INVALIDO", "what deve ser 'inbox', 'fila' ou 'reviews'")
+            )
         limite = time.time() + max(1, min(timeout_s, 25))
         with _estado() as (con, repo, agent):
             cfg = config.carregar(repo) if what == "fila" else None

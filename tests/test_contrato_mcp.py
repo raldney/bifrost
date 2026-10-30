@@ -1,7 +1,16 @@
 """Contrato MCP do servidor visto por um cliente de verdade (stdio): annotations, enums no schema,
 códigos de erro estáveis, prompt e resources. Só se acrescenta: o que já existia continua igual."""
 
+import re
+from pathlib import Path
+
+import pytest
+
+from ponte import core
+from ponte.erros import ErroPonte
+from tests.conftest import commitar
 from tests.test_server import conversar
+from tests.test_server import fase as fase_dict
 
 # (readOnly, destructive, idempotent, openWorld) por ferramenta. destructive só é definido quando a
 # ferramenta não é somente leitura (na especificação o hint não se aplica a readOnly).
@@ -62,3 +71,160 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
     v, w = conversar(repo, tmp_path / "s.db", "g1", roteiro)
     assert v.is_error and "veredito 'talvez' inválido" in v.content[0].text
     assert w.is_error and "what deve ser 'inbox', 'fila' ou 'reviews'" in w.content[0].text
+
+
+# ── códigos de erro estáveis ──────────────────────────────────────────────────────────────
+
+
+def test_erro_ponte_tem_codigo_e_a_mensagem_continua_igual():
+    assert str(ErroPonte("x")) == "x" and ErroPonte("x").codigo == "ERRO_PONTE"
+    e = ErroPonte("y", codigo="FASE_BLOQUEADA")
+    assert str(e) == "y" and e.codigo == "FASE_BLOQUEADA"
+
+
+def _banco(repo, tmp_path, *fases):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core.semear(con, repo, list(fases))
+    con.close()
+    return db
+
+
+def _config(repo: Path, texto: str) -> None:
+    (repo / ".ponte").mkdir(exist_ok=True)
+    (repo / ".ponte" / "config.toml").write_text(texto)
+
+
+def _chamar(repo, db, agent, ferramenta, args):
+    async def roteiro(s):
+        return await s.call_tool(ferramenta, args)
+
+    return conversar(repo, db, agent, roteiro)
+
+
+def _recusou(res, codigo, trecho):
+    texto = res.content[0].text
+    assert res.is_error is True
+    # o SDK antepõe "Error executing tool <nome>: " a qualquer ToolError; o código vem logo depois
+    assert re.match(rf"Error executing tool \w+: \[{codigo}\] ", texto), texto
+    assert trecho in texto.split("] ", 1)[1], texto
+
+
+def _iniciar_e_commitar(repo, db, agent, fid, arquivo):
+    async def roteiro(s):
+        ini = (await s.call_tool("start_phase", {"phase_id": fid})).structured_content
+        commitar(Path(ini["worktree"]), arquivo)
+        return ini["worktree"]
+
+    return conversar(repo, db, agent, roteiro)
+
+
+def test_codigo_fase_inexistente(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+    r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "zzz"})
+    _recusou(r, "FASE_INEXISTENTE", "fase 'zzz' não existe")
+
+
+def test_codigo_fase_bloqueada(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"), fase_dict("b", blocked_by=["a"]))
+    r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "b"})
+    _recusou(r, "FASE_BLOQUEADA", "não está destravada: aguarda a")
+
+
+def test_codigo_limite_de_agentes(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=["a/**"]), fase_dict("b", touches=["b/**"]))
+    _config(repo, "limite_agentes = 1\n")
+    _chamar(repo, db, "g1", "start_phase", {"phase_id": "a"})
+    r = _chamar(repo, db, "g2", "start_phase", {"phase_id": "b"})
+    _recusou(r, "LIMITE_AGENTES", "limite de 1 agentes")
+
+
+def test_codigo_fase_reservada_para_outro_agente(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    wt = _iniciar_e_commitar(repo, db, "g1", "a", "a.txt")
+    r = _chamar(repo, db, "g2", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    _recusou(r, "FASE_RESERVADA_OUTRO_AGENTE", "está reservada para g1, não para g2")
+
+
+def test_codigo_escopo_violado(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    wt = _iniciar_e_commitar(repo, db, "g1", "a", "fora.txt")
+    r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    _recusou(r, "ESCOPO_VIOLADO", "arquivos fora do escopo (touches) da fase: fora.txt")
+
+
+def test_codigo_touches_vazio(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=[]))
+    wt = _iniciar_e_commitar(repo, db, "g1", "a", "x.txt")
+    r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    _recusou(r, "TOUCHES_VAZIO", "não declara `touches`")
+
+
+@pytest.fixture
+def review_pendente(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    wt = _iniciar_e_commitar(repo, db, "g1", "a", "a.txt")
+    r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    return db, r.structured_content["review"]
+
+
+def test_codigo_revisor_igual_ao_autor(repo, tmp_path, review_pendente):
+    db, rid = review_pendente
+    r = _chamar(repo, db, "g1", "claim_review", {"review_id": rid})
+    _recusou(r, "REVISOR_IGUAL_AUTOR", "o revisor não pode ser o autor da fase")
+
+
+def test_codigo_review_nao_assumido(repo, tmp_path, review_pendente):
+    db, rid = review_pendente
+    r = _chamar(
+        repo, db, "c1", "submit_review", {"review_id": rid, "verdict": "blocked", "notes": "n"}
+    )
+    _recusou(r, "REVIEW_NAO_ASSUMIDO", f"o review {rid} não está assumido por c1")
+
+
+def test_codigo_veredito_invalido_e_review_inexistente(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+    v = _chamar(repo, db, "c1", "submit_review", {"review_id": 1, "verdict": "talvez"})
+    _recusou(v, "VEREDITO_INVALIDO", "veredito 'talvez' inválido")
+    n = _chamar(repo, db, "c1", "claim_review", {"review_id": 99})
+    _recusou(n, "REVIEW_INEXISTENTE", "review 99 não existe")
+
+
+def test_codigo_ack_sem_veredito(repo, tmp_path, review_pendente):
+    db, rid = review_pendente
+    r = _chamar(repo, db, "g1", "ack", {"review_id": rid})
+    _recusou(r, "SEM_VEREDITO_PARA_CONFIRMAR", "não há veredito")
+
+
+def test_codigo_config_invalida(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+    _config(repo, "limite_agentes = 0\n")
+    r = _chamar(repo, db, "g1", "ready_work", {})
+    _recusou(r, "CONFIG_INVALIDA", "limite_agentes")
+
+
+def test_codigo_wait_for_parametro_invalido(repo, tmp_path):
+    db = _banco(repo, tmp_path, fase_dict("a"))
+    r = _chamar(repo, db, "g1", "wait_for", {"what": "nada"})
+    _recusou(r, "PARAMETRO_INVALIDO", "what deve ser 'inbox', 'fila' ou 'reviews'")
+
+
+def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
+    import asyncio
+    import sys
+
+    from mcp import ClientSession
+    from mcp.client.stdio import StdioServerParameters, stdio_client
+
+    from tests.test_server import RAIZ
+
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "ponte.server"], env={"PONTE_DB": "x"}, cwd=RAIZ
+    )
+
+    async def rodar():
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            return await s.call_tool("status", {})
+
+    _recusou(asyncio.run(rodar()), "AMBIENTE_NAO_CONFIGURADO", "PONTE_REPO e PONTE_AGENT")
