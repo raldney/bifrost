@@ -36,16 +36,30 @@ def test_nome_fora_do_escopo_e_recusado_com_nome_inteiro(con, repo, nome):
 
 @pytest.mark.parametrize("nome", ["infra/meu arquivo.md", "infra/ação.md", "infra/simples.md"])
 def test_caminho_critico_com_espaco_ou_acento_torna_review_critico(con, repo, nome):
-    wt = _wt(con, repo, ["*"])
+    wt = _wt(con, repo, ["**"])
     commitar(wt, nome)
     r = core.request_review(con, wt, "g1", "r", "ok", config=Config(criticos=("infra/",)), agora=T0)
     assert r["criticidade"] == "critica"
 
 
 def test_arquivo_critico_exato_com_espaco_torna_review_critico(con, repo):
-    wt = _wt(con, repo, ["*"])
+    wt = _wt(con, repo, ["**"])
     commitar(wt, "cfg/meu arquivo.md")
     r = core.request_review(
         con, wt, "g1", "r", "ok", config=Config(criticos=("cfg/meu arquivo.md",)), agora=T0
     )
     assert r["criticidade"] == "critica"
+
+
+def test_asterisco_do_touches_nao_cruza_diretorio(con, repo):
+    wt = _wt(con, repo, ["src/*.md"])
+    commitar(wt, "src/sub/fundo.md")
+    with pytest.raises(ErroPonte) as e:
+        core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    assert "src/sub/fundo.md" in str(e.value)
+
+
+def test_asterisco_do_touches_casa_o_mesmo_nivel(con, repo):
+    wt = _wt(con, repo, ["src/*.md"])
+    commitar(wt, "src/raso.md")
+    assert core.request_review(con, wt, "g1", "r", "ok", agora=T0)["arquivos"] == ["src/raso.md"]

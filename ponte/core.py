@@ -17,12 +17,12 @@ import time
 import uuid
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
-from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
 from ponte.config import Config
 from ponte.erros import ErroPonte
+from ponte.globs import casa
 
 LEASE_FASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
@@ -523,7 +523,7 @@ def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
             "escopo declarado, qualquer mudança passaria. Declare `toca` na ficha da fase ou, no "
             '.ponte/config.toml do repo, use touches_vazio = "livre" para liberar'
         )
-    fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
+    fora = [a for a in arquivos if escopo and not any(casa(a, p) for p in escopo)]
     if fora:
         raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
 
