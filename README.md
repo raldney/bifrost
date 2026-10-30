@@ -556,7 +556,6 @@ Everything below only adds: tool names and return fields are the same as ever.
 | `CONFIG_INVALID` | invalid `.ponte/config.toml` |
 | `ENVIRONMENT_NOT_CONFIGURED` | `PONTE_REPO`/`PONTE_AGENT` missing |
 | `PARAMETER_INVALID` | `what` of `wait_for` outside the set |
-| `PHASE_CYCLE` | registering the phase would create a dependency cycle |
 | `CONFIG_INVALID` | `.ponte/config.toml` with invalid TOML, an unknown key or an invalid value |
 | `ENVIRONMENT_NOT_CONFIGURED` | `PONTE_REPO` / `PONTE_AGENT` not set in the MCP client |
 | `PARAMETER_INVALID` | `wait_for` with a `what` outside `inbox`/`fila`/`reviews` |
