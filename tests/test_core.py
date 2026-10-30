@@ -4,6 +4,7 @@ import sqlite3
 import pytest
 
 from ponte import core
+from ponte.config import Config
 from ponte.core import ErroPonte
 from tests.conftest import commitar, fase, git, mesclar
 
@@ -14,12 +15,12 @@ def ids(fila):
     return [x["fase"] for x in fila["fila"]]
 
 
-def entregar(con, repo, agent, fid, arquivo="a.txt"):
+def entregar(con, repo, agent, fid, arquivo="a.txt", *, config=None):  # noqa: PLR0913
     """Inicia a fase, commita um arquivo no worktree e pede review; devolve (worktree, review)."""
     dados = core.start_phase(con, repo, agent, fid, agora=T0)
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, arquivo)
-    r = core.request_review(con, wt, agent, "resumo", "make check: ok", agora=T0)
+    r = core.request_review(con, wt, agent, "resumo", "make check: ok", agora=T0, config=config)
     return wt, r
 
 
@@ -189,7 +190,14 @@ def test_novo_pedido_com_review_pendente_substitui_na_mesma_rodada(con, repo):
 
 def test_fase_critica_por_caminho_exige_user_ok_para_o_merge(con, repo):
     fase(con, "a")
-    _wt, r = entregar(con, repo, "g1", "a", arquivo="backend/migrations/0001.py")
+    _wt, r = entregar(
+        con,
+        repo,
+        "g1",
+        "a",
+        arquivo="backend/migrations/0001.py",
+        config=Config(criticos=("backend/migrations/",)),
+    )
     assert r["criticidade"] == "critica"
     core.claim_review(con, "c1", r["review"], T0)
     mesclar(repo, "feat/t-a")
@@ -424,9 +432,9 @@ def devolver(con, repo, wt, rid, severidade=None):
 def test_teto_de_rodadas_recusa_o_review_e_liberar_rodada_abre_mais_uma(con, repo):
     fase(con, "a")
     wt, r = entregar(con, repo, "g1", "a")
-    for _ in range(core.MAX_RODADAS):
+    for _ in range(Config().max_rodadas):
         devolver(con, repo, wt, r["review"])
-        if _ < core.MAX_RODADAS - 1:
+        if _ < Config().max_rodadas - 1:
             r = core.request_review(con, wt, "g1", "r", "t", agora=T0)
     with pytest.raises(ErroPonte, match="teto de 3 devoluções"):
         core.request_review(con, wt, "g1", "r", "t", agora=T0)

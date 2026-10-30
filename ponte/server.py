@@ -30,7 +30,7 @@ import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from ponte import core, memoria
+from ponte import config, core, memoria
 from ponte.log import registrar
 
 INSTRUCOES = """Coordenação de fases entre agentes.
@@ -183,22 +183,24 @@ def _registrar_implementador(server: MCPServer) -> None:
     def ready_work() -> dict[str, Any]:
         """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar uma fase destravada
         (dependências mescladas, sem disputa de raia ou arquivos, dentro do limite de agentes)."""
-        with _estado() as (con, _repo, agent):
-            return core.ready_work(con, agent)
+        with _estado() as (con, repo, agent):
+            return core.ready_work(con, agent, config=config.carregar(repo))
 
     @server.tool()
     def start_phase(phase_id: str) -> dict[str, Any]:
         """Reserva a fase e cria o worktree a partir da base dela. Devolve branch, worktree,
         escopo (`touches`), instruções e as variáveis de ambiente de isolamento."""
         with _estado() as (con, repo, agent):
-            return core.start_phase(con, repo, agent, phase_id)
+            return core.start_phase(con, repo, agent, phase_id, config=config.carregar(repo))
 
     @server.tool()
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
         """Pede review da fase do branch em que o worktree está. `tests`: comandos rodados e
         resultado. `cwd`: o worktree da fase (padrão: o diretório do servidor)."""
-        with _estado() as (con, _repo, agent):
-            return core.request_review(con, Path(cwd or os.getcwd()), agent, summary, tests)
+        with _estado() as (con, repo, agent):
+            return core.request_review(
+                con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.carregar(repo)
+            )
 
     @server.tool()
     def inbox() -> dict[str, Any]:
@@ -248,12 +250,13 @@ def _registrar_diagnostico(server: MCPServer) -> None:
         if what not in ("inbox", "fila", "reviews"):
             raise ToolError("what deve ser 'inbox', 'fila' ou 'reviews'")
         limite = time.time() + max(1, min(timeout_s, 25))
-        with _estado() as (con, _repo, agent):
+        with _estado() as (con, repo, agent):
+            cfg = config.carregar(repo)
             while True:
                 if what == "inbox":
                     dados: Any = core.inbox(con, agent, renovar=False)
                 elif what == "fila":
-                    dados = core.ready_work(con, agent, renovar=False)["fila"]
+                    dados = core.ready_work(con, agent, renovar=False, config=cfg)["fila"]
                 else:
                     dados = core.list_pending(con)
                 if dados or time.time() >= limite:

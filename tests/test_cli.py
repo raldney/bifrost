@@ -3,6 +3,7 @@ import json
 import pytest
 
 from ponte import cli, core
+from ponte.config import Config
 from tests.conftest import commitar, git, mesclar
 
 T0 = 1_000_000.0
@@ -51,7 +52,9 @@ def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypa
     d = core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "Dockerfile")
-    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    r = core.request_review(
+        con, wt, "g1", "r", "ok", agora=T0, config=Config(criticos=("Dockerfile",))
+    )
     assert d["fase"] == "a" and r["criticidade"] == "critica"
     mesclar(repo, "feat/t-a")
     con.close()

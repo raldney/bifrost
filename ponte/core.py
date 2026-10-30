@@ -19,16 +19,14 @@ from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from fnmatch import fnmatch
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ponte.config import Config
 
 LEASE_FASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
-LIMITE_AGENTES = 3
-BRANCHES_PROTEGIDAS = frozenset({"main", "master", "staging"})
-CAMINHOS_CRITICOS = ("backend/migrations/", ".github/workflows/", "Dockerfile", "backend/server.py")
 VEREDITOS = frozenset({"approved", "merged", "changes_requested", "blocked"})
-INTEGRAR = Path("docs/plans/unidades/ferramentas/integrar.sh")
-MAX_RODADAS = 3  # devoluções (changes_requested) por fase antes de parar e chamar o dono
 SEVERIDADES = frozenset({"BLOQUEANTE", "IMPORTANTE", "MENOR"})
 GRAVES = frozenset({"BLOQUEANTE", "IMPORTANTE"})
 STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
@@ -325,6 +323,13 @@ def _ativas(con: sqlite3.Connection, agora: float) -> list[str]:
     return [f["id"] for f in _fases(con) if status_da_fase(con, f["id"], agora) in STATUS_ATIVOS]
 
 
+def _cfg(config: Config | None) -> Config:
+    """A configuração do repositório; sem ela, os padrões genéricos."""
+    from ponte.config import Config
+
+    return config or Config()
+
+
 def _motivo_inelegivel(
     con: sqlite3.Connection, fase: sqlite3.Row, agora: float, limite: int
 ) -> str | None:
@@ -372,15 +377,16 @@ def ready_work(
     con: sqlite3.Connection,
     agent: str,
     agora: float | None = None,
-    limite: int = LIMITE_AGENTES,
     *,
     renovar: bool = True,
+    config: Config | None = None,
 ) -> dict[str, Any]:
     """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar fase destravada (todas as
     dependências MERGED, sem disputa de raia ou de arquivos). A P2 traz no máximo uma fase por raia
     e só as vagas que ainda cabem no limite de agentes em paralelo. `renovar=False` só consulta
     (quem espera por fora não pode manter vivas as fases de outro agente)."""
     agora = _agora(agora)
+    limite = _cfg(config).limite_agentes
     if renovar:
         _renovar(con, agent, agora)
     p1: list[dict[str, Any]] = []
@@ -428,11 +434,12 @@ def start_phase(  # noqa: PLR0913
     *,
     agora: float | None = None,
     fetch: bool = True,
-    limite: int = LIMITE_AGENTES,
+    config: Config | None = None,
 ) -> dict[str, Any]:
     """Reserva a fase e cria o worktree `<repo>/.claude/worktrees/<branch>` a partir da base dela
     (não da `staging`). Devolve as variáveis de isolamento do agente."""
     agora = _agora(agora)
+    limite = _cfg(config).limite_agentes
     with _tx(con):
         f = _fase(con, fase_id)
         st = status_da_fase(con, fase_id, agora)
@@ -515,15 +522,17 @@ def request_review(  # noqa: PLR0913
     tests: str,
     *,
     agora: float | None = None,
+    config: Config | None = None,
 ) -> dict[str, Any]:
     """Abre (ou substitui, na mesma rodada) o review da fase do branch atual. Recusa: árvore suja,
     zero commits sobre a base, branch protegido ou de integração, arquivos fora do `touches`."""
     agora = _agora(agora)
+    cfg = _cfg(config)
     if not summary.strip() or not tests.strip():
         raise ErroPonte("summary e tests são obrigatórios (tests: comandos rodados e resultado)")
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     bases = {r["base_branch"] for r in _fases(con)}
-    if branch in BRANCHES_PROTEGIDAS or branch in bases:
+    if branch in cfg.branches_protegidas or branch in bases:
         raise ErroPonte(
             f"'{branch}' é branch protegido ou de integração; peça review do branch da fase"
         )
@@ -535,9 +544,10 @@ def request_review(  # noqa: PLR0913
     devolvidas = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
     ).fetchone()[0]
-    if devolvidas >= MAX_RODADAS + f["extra_rounds"]:
+    if devolvidas >= cfg.max_rodadas + f["extra_rounds"]:
+        teto = cfg.max_rodadas + f["extra_rounds"]
         raise ErroPonte(
-            f"teto de {MAX_RODADAS + f['extra_rounds']} devoluções atingido em '{f['id']}': pare e "
+            f"teto de {teto} devoluções atingido em '{f['id']}': pare e "
             f"relate ao dono; ele libera mais uma com `ponte liberar-rodada {f['id']}`"
         )
     sujo = _git(cwd, "status", "--porcelain").stdout.strip()
@@ -552,7 +562,7 @@ def request_review(  # noqa: PLR0913
     fora = [a for a in arquivos if escopo and not any(fnmatch(a, p) for p in escopo)]
     if fora:
         raise ErroPonte("arquivos fora do escopo (touches) da fase: " + ", ".join(fora))
-    critica = f["critical"] or any(a.startswith(CAMINHOS_CRITICOS) for a in arquivos)
+    critica = f["critical"] or any(a.startswith(cfg.criticos) for a in arquivos)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
     dados = (head, summary.strip(), tests.strip(), json.dumps(arquivos), commits, stat,
@@ -818,12 +828,14 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
     }
 
 
-def liberar_rodada(con: sqlite3.Connection, fase_id: str, n: int = 1) -> dict[str, Any]:
-    """O dono autoriza `n` devoluções a mais na fase (passou do teto de `MAX_RODADAS`)."""
+def liberar_rodada(
+    con: sqlite3.Connection, fase_id: str, n: int = 1, *, config: Config | None = None
+) -> dict[str, Any]:
+    """O dono autoriza `n` devoluções a mais na fase (passou do teto de `max_rodadas`)."""
     _fase(con, fase_id)
     con.execute("UPDATE phases SET extra_rounds = extra_rounds + ? WHERE id=?", (n, fase_id))
     f = _fase(con, fase_id)
-    return {"fase": fase_id, "teto": MAX_RODADAS + f["extra_rounds"]}
+    return {"fase": fase_id, "teto": _cfg(config).max_rodadas + f["extra_rounds"]}
 
 
 def stats(con: sqlite3.Connection) -> dict[str, Any]:

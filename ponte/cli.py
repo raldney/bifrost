@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ponte import conectar, core, estado, memoria, plano
+from ponte import config as configuracao
 from ponte.log import registrar
 
 
@@ -87,7 +88,7 @@ def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
         time.sleep(args.intervalo)
 
 
-def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+def _esperar(con: sqlite3.Connection, args: argparse.Namespace, cfg: configuracao.Config) -> Any:
     """Bloqueia até haver o que o chamador espera e imprime o achado (saída 0), ou até o tempo
     acabar (saída 2). Pensado para rodar em segundo plano: quando termina, quem o lançou é acordado.
     Só consulta; nunca renova reserva nem assume nada."""
@@ -108,7 +109,9 @@ def _esperar(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
             achado["reviews_pendentes"] = pendentes
         if args.inbox and (msgs := core.inbox(con, args.inbox, renovar=False)):
             achado["inbox"] = {args.inbox: msgs}
-        if args.ready and (fila := core.ready_work(con, args.ready, renovar=False)["fila"]):
+        if args.ready and (
+            fila := core.ready_work(con, args.ready, renovar=False, config=cfg)["fila"]
+        ):
             achado["fila"] = {args.ready: fila}
         if achado:
             registrar(f"wait: achou {', '.join(achado)} depois de {int(time.time() - inicio)}s")
@@ -131,19 +134,20 @@ _CABECALHO_INDICE = "# Índice de specs\n\nGerado por `ponte plan index`; não e
 
 def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`plan sync`: as fichas do plano viram a fila e o estado volta para a tabela do plano."""
+    cfg = configuracao.carregar(repo)
     if args.acao == "index":
-        texto = plano.indice(con, Path(args.dir))
+        texto = plano.indice(con, Path(args.dir), config=cfg)
         if args.out:
             Path(args.out).write_text(_CABECALHO_INDICE + texto + "\n", encoding="utf-8")
             return {"indice": args.out}
         print(texto)  # noqa: T201
         return None
-    specs = [Path(d) for d in args.specs or ()] or plano.descobrir_specs(Path(args.dir))
+    specs = [Path(d) for d in args.specs or ()] or plano.descobrir_specs(Path(args.dir), cfg)
     registrar(
         f"plan {args.acao}: fichas de {args.dir}; specs de "
         f"{', '.join(str(s) for s in specs) if specs else '(nenhuma pasta de specs)'}"
     )
-    fichas = plano.ler_fichas(Path(args.dir), specs)
+    fichas = plano.ler_fichas(Path(args.dir), specs, config=cfg)
     registrar(f"plan {args.acao}: {len(fichas)} unidades no plano")
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
@@ -157,6 +161,7 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             base_branch=args.base_branch,
             plano=ref,
             comum=Path(args.dir) / "_comum.md",
+            config=cfg,
         )
         if args.prune:
             resumo["podadas"] = apagadas
@@ -224,7 +229,7 @@ def _imprimir(dado: Any) -> None:
 def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     match args.comando:
         case "liberar-rodada":
-            return core.liberar_rodada(con, args.fase, args.n)
+            return core.liberar_rodada(con, args.fase, args.n, config=configuracao.carregar(repo))
         case "stats":
             return _stats(con)
         case "merge":
@@ -251,7 +256,11 @@ def _stats(con: sqlite3.Connection) -> Any:
 
 
 def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    """`ponte merge FASE`: roda o integrar.sh da fase APROVADA com o review certo."""
+    """`ponte merge FASE`: roda o script de integração da fase APROVADA com o review certo.
+
+    Contrato do script (config `integrar` ou `--script`; roda com cwd no repo): três argumentos
+    posicionais, `$1` = sufixo da fase (grupo `fase` de `branch_padrao`), `$2` = id do review
+    aprovado, `$3` = mensagem do merge. Código de saída diferente de 0 é falha."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (args.fase,)).fetchone()
     if f is None:
         raise core.ErroPonte(f"fase '{args.fase}' não existe")
@@ -265,17 +274,27 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
     ).fetchone()
     if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
         raise core.ErroPonte("fase crítica: o merge exige --user-ok (o OK do dono)")
-    m = re.fullmatch(r"feat/[a-z]+-(.+)", f["branch"])
+    cfg = configuracao.carregar(repo)
+    m = re.fullmatch(cfg.branch_padrao, f["branch"])
     if m is None:
-        raise core.ErroPonte(f"branch {f['branch']!r} fora do padrão feat/<plano>-<fase>")
-    script = Path(args.script) if args.script else repo / core.INTEGRAR
+        raise core.ErroPonte(
+            f"branch {f['branch']!r} fora do padrão branch_padrao = {cfg.branch_padrao!r}"
+        )
+    if args.script:
+        script = Path(args.script)
+    elif cfg.integrar is not None:
+        script = repo / cfg.integrar
+    else:
+        raise core.ErroPonte(
+            'não sei qual script integra a fase: defina `integrar = "caminho/do/script"` em '
+            f"{repo / configuracao.ARQUIVO} (caminho relativo ao repo) ou passe --script"
+        )
     msg = args.mensagem or f"merge: UT {f['phase']} {f['title']}"
-    registrar(f"merge {args.fase}: {script.name} {m.group(1)} {r['id']}")
-    rc = subprocess.run(
-        [str(script), m.group(1), str(r["id"]), msg], cwd=repo, check=False
-    ).returncode
+    fase = m.group("fase")
+    registrar(f"merge {args.fase}: {script.name} {fase} {r['id']}")
+    rc = subprocess.run([str(script), fase, str(r["id"]), msg], cwd=repo, check=False).returncode
     if rc != 0:
-        raise core.ErroPonte(f"o integrar.sh terminou com código {rc}")
+        raise core.ErroPonte(f"o script de integração {script.name} terminou com código {rc}")
     return {"fase": args.fase, "review": r["id"], "merge": "ok"}
 
 
@@ -303,7 +322,7 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
             case "status" | "pending" | "agents" | "watch":
                 return _leitura(con, args)
             case "wait":
-                return _esperar(con, args)
+                return _esperar(con, args, configuracao.carregar(repo))
             case "plan" | "remember" | "forget" | "prime":
                 return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
             case "liberar-rodada" | "stats" | "merge" | "state":
@@ -419,9 +438,13 @@ def montar_parser() -> argparse.ArgumentParser:
     lr.add_argument("fase")
     lr.add_argument("--n", type=int, default=1)
     sub.add_parser("stats", help="números por agente: fases, devoluções, achados por severidade")
-    mg = sub.add_parser("merge", help="roda o integrar.sh da fase APROVADA (acha o review)")
+    mg = sub.add_parser(
+        "merge", help="roda o script de integração (config `integrar`) da fase APROVADA"
+    )
     mg.add_argument("fase")
-    mg.add_argument("--script", help="caminho do integrar.sh (padrão: o do repositório)")
+    mg.add_argument(
+        "--script", help="script de integração (padrão: a chave `integrar` de .ponte/config.toml)"
+    )
     mg.add_argument("--mensagem")
     mg.add_argument("--user-ok", action="store_true", help="OK do dono para fase crítica")
     stt = sub.add_parser(

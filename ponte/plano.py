@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from ponte import core
+from ponte.config import Config
 from ponte.log import registrar
 
 MARCA_INICIO = "<!-- ponte:fila:inicio -->"
@@ -106,15 +107,16 @@ def _natural(texto: str) -> list[tuple[int, str]]:
     return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", texto) if p]
 
 
-def descobrir_specs(diretorio: Path) -> list[Path]:
+def descobrir_specs(diretorio: Path, config: Config | None = None) -> list[Path]:
     """As pastas de specs ao lado do plano: `docs/plans/unidades` -> `docs/specs/<área>/`.
 
     Sem isso, um `plan sync docs/plans/unidades` sem `--specs` traria de volta as fichas antigas
     (já absorvidas) como fases da fila."""
+    glob = (config or Config()).specs_glob
     raiz = diretorio.resolve().parent.parent / "specs"
     if not raiz.is_dir():
         return []
-    return sorted(p for p in raiz.iterdir() if p.is_dir() and any(p.glob("SPEC-*.md")))
+    return sorted(p for p in raiz.iterdir() if p.is_dir() and any(p.glob(glob)))
 
 
 def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
@@ -127,16 +129,19 @@ def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
     return fichas
 
 
-def ler_fichas(diretorio: Path, specs: Path | Sequence[Path] | None = None) -> list[Ficha]:
-    """As unidades do plano em ordem natural: fichas `ut-*.md` e, se houver, specs `SPEC-*.md`.
+def ler_fichas(
+    diretorio: Path, specs: Path | Sequence[Path] | None = None, *, config: Config | None = None
+) -> list[Ficha]:
+    """As unidades do plano em ordem natural: `fichas_glob` e, se houver, `specs_glob`.
 
     A spec manda na ficha de mesmo id e **absorve** outras unidades: as absorvidas saem da fila
     (a spec dona as cobre) e quem dependia delas passa a depender da dona. Id repetido no mesmo
     diretório é erro.
     """
-    fichas = {f.id: f for f in _ler_arquivos(sorted(diretorio.glob("ut-*.md")))}
+    cfg = config or Config()
+    fichas = {f.id: f for f in _ler_arquivos(sorted(diretorio.glob(cfg.fichas_glob)))}
     for pasta in [specs] if isinstance(specs, Path) else (specs or ()):
-        fichas.update({f.id: f for f in _ler_arquivos(sorted(pasta.glob("SPEC-*.md")))})
+        fichas.update({f.id: f for f in _ler_arquivos(sorted(pasta.glob(cfg.specs_glob)))})
     dona = {a: f.id for f in fichas.values() for a in f.absorve}
     for a, d in dona.items():
         if d in dona or a == d:
@@ -171,10 +176,12 @@ def sincronizar(  # noqa: PLR0913
     base_branch: str,
     plano: str,
     comum: Path | None = None,
+    config: Config | None = None,
 ) -> dict[str, Any]:
     """Cadastra/atualiza no banco as fases das fichas (a fila). Estado de fase não é tocado."""
     if not fichas:
-        raise core.ErroPonte("nenhuma ficha ut-*.md com front matter no diretório")
+        glob = (config or Config()).fichas_glob
+        raise core.ErroPonte(f"nenhuma ficha {glob} com front matter no diretório")
     comum = comum or fichas[0].arquivo.parent / "_comum.md"
     dados: list[dict[str, Any]] = []
     for f in fichas:
@@ -295,7 +302,9 @@ def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
 _ESTADO_SPEC = re.compile(r"^\|\s*\*\*Estado\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
 
 
-def indice(con: sqlite3.Connection, raiz: Path, agora: float | None = None) -> str:
+def indice(
+    con: sqlite3.Connection, raiz: Path, agora: float | None = None, *, config: Config | None = None
+) -> str:
     """O índice de todas as specs de `raiz/<área>/SPEC-*.md`: área, estado da spec e da fase."""
     t = time.time() if agora is None else agora
     linhas = [
@@ -304,7 +313,9 @@ def indice(con: sqlite3.Connection, raiz: Path, agora: float | None = None) -> s
     ]
     total = 0
     for pasta in sorted(p for p in raiz.iterdir() if p.is_dir()):
-        for arq in sorted(pasta.glob("SPEC-*.md"), key=lambda a: _natural(a.stem)):
+        for arq in sorted(
+            pasta.glob((config or Config()).specs_glob), key=lambda a: _natural(a.stem)
+        ):
             f = ler_ficha(arq)
             if f is None:
                 continue

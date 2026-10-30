@@ -1,12 +1,16 @@
 """`.ponte/config.toml`: valores por repositório no lugar das constantes presas a um projeto."""
 
 import re
+import stat
 from pathlib import Path
 
 import pytest
 
-from ponte import config
+from ponte import cli, config, core, plano
 from ponte.core import ErroPonte
+from tests.conftest import commitar, fase, mesclar
+
+T0 = 1_000_000.0
 
 
 def escrever(repo: Path, texto: str) -> None:
@@ -76,3 +80,237 @@ def test_valor_invalido_cita_a_chave_e_o_arquivo(tmp_path, texto, trecho):
     with pytest.raises(ErroPonte, match=re.escape(trecho)) as e:
         config.carregar(tmp_path)
     assert "config.toml" in str(e.value)
+
+
+# ── criticos ────────────────────────────────────────────────────────────────────────────────
+
+
+def _criticidade(con, repo, arquivo, cfg):
+    core.upsert_phase(con, "a", plan="t", phase="a", slug="a", title="A", instructions="x",
+                      base_branch="integ")  # fmt: skip
+    dados = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    commitar(wt, arquivo)
+    return core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)["criticidade"]
+
+
+def test_criticos_padrao_vazio_nada_e_critico(con, repo):
+    assert _criticidade(con, repo, "Dockerfile", config.Config()) == "normal"
+
+
+def test_criticos_configurado_marca_o_prefixo_como_critico(con, repo):
+    assert _criticidade(con, repo, "db/x.sql", config.Config(criticos=("db/",))) == "critica"
+
+
+def test_criticos_configurado_nao_marca_arquivo_fora_do_prefixo(con, repo):
+    assert _criticidade(con, repo, "src/x.py", config.Config(criticos=("db/",))) == "normal"
+
+
+# ── branches_protegidas ─────────────────────────────────────────────────────────────────────
+
+
+def test_branch_protegido_configurado_bloqueia_o_pedido_de_review(con, repo):
+    fase(con, "a")
+    dados = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    commitar(wt, "a.txt")
+    cfg = config.Config(branches_protegidas=frozenset({"feat/t-a"}))
+    with pytest.raises(ErroPonte, match="protegido"):
+        core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
+
+
+def test_branch_fora_da_lista_nao_e_protegido(con, repo):
+    fase(con, "a")
+    dados = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    commitar(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=config.Config())
+    assert r["review"]
+
+
+# ── limite_agentes e max_rodadas ────────────────────────────────────────────────────────────
+
+
+def test_limite_agentes_configurado_corta_a_fila(con, repo):
+    fase(con, "a")
+    fase(con, "b")
+    um = core.ready_work(con, "g1", T0, config=config.Config(limite_agentes=1))
+    assert [x["fase"] for x in um["fila"]] == ["a"]
+    dois = core.ready_work(con, "g1", T0, config=config.Config(limite_agentes=2))
+    assert [x["fase"] for x in dois["fila"]] == ["a", "b"]
+
+
+def test_limite_agentes_barra_start_phase_alem_do_teto(con, repo):
+    fase(con, "a")
+    fase(con, "b")
+    cfg = config.Config(limite_agentes=1)
+    core.start_phase(con, repo, "g1", "a", agora=T0, config=cfg)
+    with pytest.raises(ErroPonte, match="limite de 1 agentes"):
+        core.start_phase(con, repo, "g2", "b", agora=T0, config=cfg)
+
+
+def _devolver(con, repo, cfg, rodadas):
+    fase(con, "a")
+    dados = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    for i in range(rodadas):
+        commitar(wt, f"a{i}.txt")
+        r = core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
+        core.claim_review(con, "c1", r["review"], T0)
+        achado = [{"file": "a", "line": 1, "problem": "p", "expected": "e"}]
+        core.submit_review(
+            con, repo, "c1", r["review"], "changes_requested", findings=achado, agora=T0
+        )
+    commitar(wt, "final.txt")
+    return wt
+
+
+def test_max_rodadas_configurado_barra_no_teto(con, repo):
+    cfg = config.Config(max_rodadas=1)
+    wt = _devolver(con, repo, cfg, 1)
+    with pytest.raises(ErroPonte, match="teto de 1 devoluções"):
+        core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
+
+
+def test_max_rodadas_abaixo_do_teto_ainda_aceita(con, repo):
+    cfg = config.Config(max_rodadas=2)
+    wt = _devolver(con, repo, cfg, 1)
+    assert core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)["review"]
+
+
+def test_liberar_rodada_soma_ao_max_rodadas_configurado(con):
+    fase(con, "a")
+    assert core.liberar_rodada(con, "a", config=config.Config(max_rodadas=5))["teto"] == 6
+
+
+# ── fichas_glob e specs_glob ────────────────────────────────────────────────────────────────
+
+
+def _ficha(pasta: Path, nome: str, id_: str) -> None:
+    (pasta / nome).write_text(f'+++\nid = "{id_}"\ntitulo = "T"\n+++\n\ncorpo\n')
+
+
+def test_fichas_glob_configurado_escolhe_os_arquivos(tmp_path):
+    _ficha(tmp_path, "fic-1.md", "p-1")
+    _ficha(tmp_path, "ut-2.md", "p-2")
+    cfg = config.Config(fichas_glob="fic-*.md")
+    assert [f.id for f in plano.ler_fichas(tmp_path, config=cfg)] == ["p-1"]
+    assert [f.id for f in plano.ler_fichas(tmp_path)] == ["p-2"]
+
+
+def test_specs_glob_configurado_escolhe_as_specs(tmp_path):
+    specs = tmp_path / "specs"
+    specs.mkdir()
+    _ficha(specs, "S-1.md", "p-1")
+    _ficha(specs, "SPEC-2.md", "p-2")
+    cfg = config.Config(specs_glob="S-*.md")
+    assert [f.id for f in plano.ler_fichas(tmp_path, specs, config=cfg)] == ["p-1"]
+    assert [f.id for f in plano.ler_fichas(tmp_path, specs)] == ["p-2"]
+
+
+def test_descobrir_specs_usa_o_specs_glob(tmp_path):
+    area = tmp_path / "docs" / "specs" / "a"
+    area.mkdir(parents=True)
+    _ficha(area, "S-1.md", "p-1")
+    unidades = tmp_path / "docs" / "plans" / "unidades"
+    unidades.mkdir(parents=True)
+    assert plano.descobrir_specs(unidades) == []
+    assert plano.descobrir_specs(unidades, config.Config(specs_glob="S-*.md")) == [area]
+
+
+def test_erro_de_plano_vazio_cita_o_glob_configurado(con, repo):
+    cfg = config.Config(fichas_glob="fic-*.md")
+    with pytest.raises(ErroPonte, match=re.escape("fic-*.md")):
+        plano.sincronizar(con, repo, [], base_branch="integ", plano="p", config=cfg)
+
+
+def test_indice_usa_o_specs_glob(con, tmp_path):
+    area = tmp_path / "a"
+    area.mkdir()
+    _ficha(area, "S-1.md", "p-1")
+    assert "[S-1]" not in plano.indice(con, tmp_path, T0)
+    assert "[S-1]" in plano.indice(con, tmp_path, T0, config=config.Config(specs_glob="S-*.md"))
+
+
+# ── integrar e branch_padrao no `ponte merge` ───────────────────────────────────────────────
+
+
+def _aprovada(repo, tmp_path, monkeypatch, fid="a"):
+    db = tmp_path / "m.db"
+    monkeypatch.setenv("PONTE_DB", str(db))
+    con = core.abrir(db)
+    fase(con, fid)
+    dados = core.start_phase(con, repo, "g1", fid, agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    commitar(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    mesclar(repo, f"feat/t-{fid}")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    con.close()
+    return r["review"]
+
+
+def _script(repo: Path, nome: str = "integrar.sh") -> Path:
+    s = repo / nome
+    s.write_text('#!/bin/sh\nprintf "%s|%s|%s" "$1" "$2" "$3" > "$(dirname "$0")/saida.txt"\n')
+    s.chmod(s.stat().st_mode | stat.S_IXUSR)
+    return s
+
+
+def test_merge_sem_integrar_explica_a_chave_de_config(repo, tmp_path, monkeypatch, capsys):
+    _aprovada(repo, tmp_path, monkeypatch)
+    assert cli.main(["--repo", str(repo), "merge", "a"]) == 1
+    err = capsys.readouterr().err
+    assert "integrar" in err and ".ponte/config.toml" in err and "--script" in err
+
+
+def test_merge_com_integrar_configurado_roda_o_script_com_o_contrato(repo, tmp_path, monkeypatch):
+    rid = _aprovada(repo, tmp_path, monkeypatch)
+    _script(repo, "meu.sh")
+    escrever(repo, 'integrar = "meu.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "msg"]) == 0
+    assert (repo / "saida.txt").read_text() == f"a|{rid}|msg"
+
+
+def test_merge_com_script_na_linha_de_comando_dispensa_a_config(repo, tmp_path, monkeypatch):
+    rid = _aprovada(repo, tmp_path, monkeypatch)
+    s = _script(repo)
+    assert cli.main(["--repo", str(repo), "merge", "a", "--script", str(s), "--mensagem", "m"]) == 0
+    assert (repo / "saida.txt").read_text() == f"a|{rid}|m"
+
+
+def test_merge_branch_fora_do_padrao_configurado_cita_o_padrao(repo, tmp_path, monkeypatch, capsys):
+    _aprovada(repo, tmp_path, monkeypatch)
+    escrever(repo, 'branch_padrao = "wip/(?P<fase>.+)"\nintegrar = "x.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a"]) == 1
+    assert "wip/(?P<fase>.+)" in capsys.readouterr().err
+
+
+def test_merge_extrai_o_sufixo_pelo_grupo_fase_configurado(repo, tmp_path, monkeypatch):
+    rid = _aprovada(repo, tmp_path, monkeypatch)
+    _script(repo)
+    escrever(repo, 'branch_padrao = "feat/t-(?P<fase>.+)"\nintegrar = "integrar.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 0
+    assert (repo / "saida.txt").read_text() == f"a|{rid}|m"
+
+
+def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch):
+    # o padrão antigo (feat/[a-z]+-) recusava `feat/t2-a`
+    db = tmp_path / "d.db"
+    monkeypatch.setenv("PONTE_DB", str(db))
+    con = core.abrir(db)
+    core.upsert_phase(con, "a", plan="t2", phase="a", slug="a", title="A", instructions="x",
+                      base_branch="integ")  # fmt: skip
+    dados = core.start_phase(con, repo, "g1", "a", agora=T0)
+    wt = repo / dados["worktree"].split("/projeto/")[-1]
+    commitar(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
+    mesclar(repo, "feat/t2-a")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    con.close()
+    _script(repo)
+    escrever(repo, 'integrar = "integrar.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 0
+    assert (repo / "saida.txt").read_text().startswith("a|")
