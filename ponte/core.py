@@ -532,8 +532,8 @@ def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
     if not escopo and arquivos and cfg.touches_vazio == "recusar":
         raise ErroPonte(
             f"phase '{f['id']}' does not declare `touches` and the review has changed files: "
-            "with no declared scope, any change would pass. Declare `toca` in the phase's ficha or, "
-            'in the repo\'s .ponte/config.toml, set touches_vazio = "livre" to allow it',
+            "with no declared scope, any change would pass. Declare `toca` in the phase's ficha "
+            'or, in the repo\'s .ponte/config.toml, set touches_vazio = "livre" to allow it',
             codigo="TOUCHES_EMPTY",
         )
     fora = [a for a in arquivos if escopo and not any(casa(a, p) for p in escopo)]
