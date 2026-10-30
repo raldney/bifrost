@@ -40,3 +40,25 @@ def test_toda_ferramenta_declara_annotations(repo, tmp_path):
         assert a is not None, nome
         obtido[nome] = (a.read_only_hint, a.destructive_hint, a.idempotent_hint, a.open_world_hint)
     assert obtido == ESPERADO
+
+
+def test_schema_declara_os_valores_fechados(repo, tmp_path):
+    tools = _tools(repo, tmp_path)
+    veredito = tools["submit_review"].input_schema["properties"]["verdict"]
+    assert veredito["enum"] == ["approved", "blocked", "changes_requested", "merged"]
+    assert tools["wait_for"].input_schema["properties"]["what"]["enum"] == [
+        "fila", "inbox", "reviews",
+    ]  # fmt: skip
+    item = tools["submit_review"].input_schema["properties"]["findings"]["anyOf"][0]["items"]
+    assert item["properties"]["severity"]["enum"] == ["BLOQUEANTE", "IMPORTANTE", "MENOR"]
+
+
+def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
+    async def roteiro(s):
+        v = await s.call_tool("submit_review", {"review_id": 1, "verdict": "talvez"})
+        w = await s.call_tool("wait_for", {"what": "nada"})
+        return v, w
+
+    v, w = conversar(repo, tmp_path / "s.db", "g1", roteiro)
+    assert v.is_error and "veredito 'talvez' inválido" in v.content[0].text
+    assert w.is_error and "what deve ser 'inbox', 'fila' ou 'reviews'" in w.content[0].text

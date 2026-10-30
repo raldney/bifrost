@@ -24,12 +24,14 @@ from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from sqlite3 import Connection
-from typing import Any
+from typing import Annotated, Any
 
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from pydantic import Field
+from pydantic.config import JsonDict
 
 from ponte import config, core, memoria
 from ponte.log import registrar
@@ -179,6 +181,25 @@ def _anota(*, leitura: bool = False, idempotente: bool = False, mundo_aberto: bo
     )  # fmt: skip
 
 
+# Valores fechados entram no JSON Schema por `json_schema_extra`, não por `Literal`: com `Literal` o
+# pydantic recusaria o valor antes do core e a mensagem de erro de hoje mudaria para os clientes.
+# A validação de verdade continua no core (segunda barreira, com o texto de sempre).
+_ENUM_VEREDITO: JsonDict = {"enum": [*sorted(core.VEREDITOS)]}
+_ENUM_ESPERA: JsonDict = {"enum": ["fila", "inbox", "reviews"]}
+Veredito = Annotated[str, Field(json_schema_extra=_ENUM_VEREDITO)]
+Espera = Annotated[str, Field(json_schema_extra=_ENUM_ESPERA)]
+_ACHADO: JsonDict = {
+    "type": "object",
+    "properties": {
+        "file": {"type": "string"}, "line": {"type": "integer"},
+        "problem": {"type": "string"}, "expected": {"type": "string"},
+        "severity": {"type": "string", "enum": ["BLOQUEANTE", "IMPORTANTE", "MENOR"]},
+    },
+    "required": ["file", "line", "problem", "expected"],
+}  # fmt: skip
+Achado = Annotated[dict[str, Any], Field(json_schema_extra=_ACHADO)]
+Achados = list[Achado] | None
+
 _LEITURA = _anota(leitura=True)
 # Renova a reserva do agente ou sincroniza a memória: grava no ponte, mas sem apagar e repetível.
 _RENOVA = _anota(idempotente=True)
@@ -262,7 +283,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
             }  # fmt: skip
 
     @server.tool(annotations=_LEITURA)
-    def wait_for(what: str, timeout_s: int = 20) -> dict[str, Any]:
+    def wait_for(what: Espera, timeout_s: int = 20) -> dict[str, Any]:
         """Espera (até `timeout_s`, no máximo 25) por `inbox` (veredito para mim), `fila` (trabalho
         novo para mim) ou `reviews` (review pendente para revisar). Devolve {achou, dados}. Se
         `achou` for falso, chame de novo: o limite é curto porque o cliente MCP corta chamadas
@@ -319,9 +340,9 @@ def _registrar_revisor(server: MCPServer) -> None:
     @server.tool(annotations=_anota(mundo_aberto=True))  # merged: fetch
     def submit_review(
         review_id: int,
-        verdict: str,
+        verdict: Veredito,
         notes: str = "",
-        findings: list[dict[str, Any]] | None = None,
+        findings: Achados = None,
     ) -> dict[str, Any]:
         """Veredito: `merged` (só vale se o head já estiver na base da fase), `changes_requested`
         (exige findings com file, line, problem, expected), `blocked` (exige notes) ou `approved`
