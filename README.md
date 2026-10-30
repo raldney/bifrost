@@ -137,7 +137,7 @@ e lista área, título, o campo `| **Estado** |` da spec e o estado da fase no p
 
 ### 3.1 Alternativa antiga: seed em JSON
 
-As fases vêm de um JSON. Há um exemplo com 2 fases fictícias em `examples/seed-exemplo.json`.
+As fases vêm de um JSON. O arquivo é um objeto `{"fases": [...]}`; há um exemplo com 2 fases fictícias em `examples/seed-exemplo.json`.
 
 ```bash
 cd ~/Projects/ponte

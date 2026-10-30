@@ -1,8 +1,30 @@
-[
-  {"id": "demo-1.1", "plan": "demo", "phase": "1.1", "slug": "base", "title": "Fase 1.1: base",
-   "instructions": "Implemente a base.", "base_branch": "integracao", "branch": "feat/demo-1-1",
-   "plan_path": "docs/plans/demo.md", "blocked_by": []},
-  {"id": "demo-1.2", "plan": "demo", "phase": "1.2", "slug": "extensao", "title": "Fase 1.2: extensão",
-   "instructions": "Estenda a base.", "base_branch": "integracao", "branch": "feat/demo-1-2",
-   "plan_path": "docs/plans/demo.md", "blocked_by": ["demo-1.1"]}
-]
+{
+ "fases": [
+  {
+   "id": "demo-1.1",
+   "plan": "demo",
+   "phase": "1.1",
+   "slug": "base",
+   "title": "Fase 1.1: base",
+   "instructions": "Implemente a base.",
+   "base_branch": "integracao",
+   "branch": "feat/demo-1-1",
+   "plan_path": "docs/plans/demo.md",
+   "blocked_by": []
+  },
+  {
+   "id": "demo-1.2",
+   "plan": "demo",
+   "phase": "1.2",
+   "slug": "extensao",
+   "title": "Fase 1.2: extensão",
+   "instructions": "Estenda a base.",
+   "base_branch": "integracao",
+   "branch": "feat/demo-1-2",
+   "plan_path": "docs/plans/demo.md",
+   "blocked_by": [
+    "demo-1.1"
+   ]
+  }
+ ]
+}
