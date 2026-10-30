@@ -353,6 +353,7 @@ def test_watch_imprime_uma_linha_por_evento_no_formato_hora_agente_verbo(repo, t
     core._evento(con, "review_requested", "g1", "a")  # pyright: ignore[reportPrivateUsage]
     core._evento(con, "review_claimed", "c1", "a")  # pyright: ignore[reportPrivateUsage]
     core._evento(con, "review_decided", "c1", "a", verdict="approved")  # pyright: ignore[reportPrivateUsage]
+    core._evento(con, "merge_confirmed", "dono", "a", review=3, tty=True)  # pyright: ignore[reportPrivateUsage]
     con.close()
     assert (
         cli.main(["--repo", str(repo), "--db", str(db), "watch", "--desde", "0", "--uma-vez"]) == 0
@@ -366,4 +367,5 @@ def test_watch_imprime_uma_linha_por_evento_no_formato_hora_agente_verbo(repo, t
         "g1 requested review of a",
         "c1 claimed review of a",
         "c1 decided a: approved",
+        "dono owner confirmed merge of a",
     ]

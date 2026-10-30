@@ -77,6 +77,7 @@ def _frase(e: dict[str, Any]) -> str:
         "review_requested": f"{quem} requested review of {ref}",
         "review_claimed": f"{quem} claimed review of {ref}",
         "review_decided": f"{quem} decided {ref}: {d.get('verdict')}",
+        "merge_confirmed": f"{quem} owner confirmed merge of {ref}",
     }
     return textos.get(e["kind"], f"{e['kind']} {quem or ''} {ref or ''}".strip())
 
@@ -321,6 +322,10 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
     fase = m.group("fase")
     # Nobody merges but the owner: any phase needs a person typing the phase id at a terminal.
     _confirmar_ok_humano(con, r["id"], acao="the merge", codigo="MERGE_NEEDS_OWNER")
+    core._evento(  # pyright: ignore[reportPrivateUsage]
+        con, "merge_confirmed", _usuario_do_sistema(), args.fase,
+        review=r["id"], tty=_terminal_interativo(),
+    )  # fmt: skip
     registrar(f"merge {args.fase}: {script.name} {fase} {r['id']}")
     env = {**os.environ, "PONTE_MERGE_CONFIRMADO": f"{args.fase}:{r['id']}"}
     rc = subprocess.run(

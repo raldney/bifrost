@@ -224,3 +224,15 @@ def _eventos_merge(db):
         ).fetchall()
     finally:
         con.close()
+
+
+def test_merge_grava_evento_merge_confirmed_so_no_caso_certo(repo, tmp_path, monkeypatch):
+    db, script, _ = montar_fase_aprovada(repo, tmp_path, critica=False)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr(cli, "_usuario_do_sistema", lambda: "dono")
+    assert _merge(repo, db, script) == 0
+    [(agente, ref, dados)] = _eventos_merge(db)
+    d = json.loads(dados)
+    assert (agente, ref, d["tty"]) == ("dono", "a", True)
+    assert isinstance(d["review"], int)
