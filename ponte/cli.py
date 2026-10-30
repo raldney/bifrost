@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, estado, memoria, plano
+from ponte import conectar, core, estado, guarda, memoria, plano
 from ponte import config as configuracao
 from ponte import init as inicio
 from ponte.log import registrar
@@ -332,6 +332,9 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
         match args.comando:
             case "status" | "pending" | "agents" | "watch":
                 return _leitura(con, args)
+            case "guard":
+                guarda.verificar(con, Path.cwd(), configuracao.carregar(repo))
+                return None
             case "wait":
                 return _esperar(con, args, configuracao.carregar(repo) if args.ready else None)
             case "plan" | "remember" | "forget" | "prime":
@@ -439,6 +442,13 @@ def _iniciar(args: argparse.Namespace) -> int:
     return 0
 
 
+def _instalar_hook(args: argparse.Namespace) -> int:
+    repo = Path(args.repo or os.environ.get("PONTE_REPO") or ".").resolve()
+    hook, mudou = guarda.instalar_hook(repo)
+    print(f"{'instalado' if mudou else 'já instalado'}: {hook}")  # noqa: T201
+    return 0
+
+
 def montar_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ponte", description=__doc__)
     p.add_argument("--repo", help="repositório alvo (ou PONTE_REPO)")
@@ -446,6 +456,8 @@ def montar_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="comando", required=True)
     ini = sub.add_parser("init", help="prepara o repositório: .ponte/config.toml e .gitignore")
     ini.add_argument("--force", action="store_true", help="refaz o config.toml existente")
+    sub.add_parser("guard", help="pre-commit: recusa arquivo em stage fora do `touches` da fase")
+    sub.add_parser("install-hook", help="grava .git/hooks/pre-commit chamando `ponte guard`")
     sub.add_parser("status", help="fases e status derivado")
     sub.add_parser("pending", help="reviews esperando revisor")
     sub.add_parser("agents", help="agentes conectados agora")
@@ -547,6 +559,8 @@ def montar_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = montar_parser().parse_args(argv)
     try:
+        if args.comando == "install-hook":
+            return _instalar_hook(args)
         if args.comando == "init":
             return _iniciar(args)
         if args.comando in ("connect", "disconnect", "doctor"):
