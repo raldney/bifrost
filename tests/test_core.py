@@ -376,6 +376,29 @@ def test_approved_so_promove_para_merged_pelo_mesmo_revisor(con, repo):
         core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
 
 
+def test_changes_requested_vira_merged_quando_o_git_confirma_o_merge(con, repo):
+    """Corrigido por outro caminho e mesclado sem novo pedido: o mesmo revisor registra o merge."""
+    fase(con, "a")
+    _, r = entregar(con, repo, "g1", "a")
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(
+        con,
+        repo,
+        "c1",
+        r["review"],
+        "changes_requested",
+        findings=[{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}],
+        agora=T0,
+    )
+    with pytest.raises(ErroPonte, match=r"merge|ancestral"):  # ainda não mesclado: o git manda
+        core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 5)
+    with pytest.raises(ErroPonte, match="não está assumido"):
+        core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0 + 5)
+    mesclar(repo, "feat/t-a")
+    core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 10**6)
+    assert core.status_da_fase(con, "a", T0) == "MERGED"
+
+
 def test_approved_nao_destrava_quem_depende_so_o_merge(con, repo):
     fase(con, "a")
     fase(con, "b", blocked_by=["a"])

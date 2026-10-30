@@ -736,7 +736,14 @@ def submit_review(  # noqa: PLR0913
     if r is None:
         raise ErroPonte(f"review {review_id} não existe")
     # approved -> merged: o mesmo revisor fecha o ciclo depois do merge do dono (reserva vencida)
-    promove = verdict == "merged" and r["verdict"] == "approved" and r["claimed_by"] == agent
+    # o mesmo vale para changes_requested quando outro caminho corrigiu e mesclou sem novo pedido:
+    # o git (ancestral do BASE) e o `user_ok` das fases críticas seguem conferidos em
+    # _checar_veredito
+    promove = (
+        verdict == "merged"
+        and r["verdict"] in ("approved", "changes_requested")
+        and r["claimed_by"] == agent
+    )
     if not promove and (
         r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None
     ):
@@ -747,7 +754,7 @@ def submit_review(  # noqa: PLR0913
     achados = _checar_veredito(r, f, repo, verdict, notes, findings, user_ok, fetch)
     with _tx(con):
         condicao = (
-            "verdict='approved'"
+            "verdict IN ('approved','changes_requested')"
             if promove
             else "status='CLAIMED' AND verdict IS NULL AND claim_until>=?"
         )
