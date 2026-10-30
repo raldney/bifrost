@@ -1,0 +1,125 @@
+"""A config do REPO chega às ferramentas MCP (fiação de server.py) e config inválida só derruba
+quem a usa."""
+
+from pathlib import Path
+
+import pytest
+
+from ponte import cli, core
+from tests.conftest import commitar, fase
+from tests.test_server import conversar, dados
+from tests.test_server import fase as fase_dict
+
+
+def _config(repo: Path, texto: str) -> None:
+    (repo / ".ponte").mkdir(exist_ok=True)
+    (repo / ".ponte" / "config.toml").write_text(texto)
+
+
+def _semear(repo, tmp_path, *fases):
+    db = tmp_path / "s.db"
+    con = core.abrir(db)
+    core.semear(con, repo, list(fases))
+    con.close()
+    return db
+
+
+def test_mcp_ready_work_respeita_limite_agentes_do_repo(repo, tmp_path):
+    db = _semear(repo, tmp_path, fase_dict("a"), fase_dict("b"))
+
+    async def fila(s):
+        return [x["fase"] for x in dados(await s.call_tool("ready_work", {}))["fila"]]
+
+    assert conversar(repo, db, "g1", fila) == ["a", "b"]
+    _config(repo, "limite_agentes = 1\n")
+    assert conversar(repo, db, "g1", fila) == ["a"]
+
+
+def test_mcp_start_phase_respeita_limite_agentes_do_repo(repo, tmp_path):
+    db = _semear(repo, tmp_path, fase_dict("a"), fase_dict("b"))
+    _config(repo, "limite_agentes = 1\n")
+
+    async def iniciar(fid):
+        async def roteiro(s):
+            return await s.call_tool("start_phase", {"phase_id": fid})
+
+        return roteiro
+
+    assert conversar(repo, db, "g1", asyncio_run(iniciar, "a")).is_error is False
+    barrado = conversar(repo, db, "g2", asyncio_run(iniciar, "b"))
+    assert barrado.is_error is True and "limite de 1 agentes" in barrado.content[0].text
+
+
+def asyncio_run(fabrica, fid):
+    async def roteiro(s):
+        return await (await fabrica(fid))(s)
+
+    return roteiro
+
+
+@pytest.mark.parametrize(
+    ("toml", "esperada"), [('criticos = ["a.txt"]\n', "critica"), ("", "normal")]
+)
+def test_mcp_request_review_marca_critico_pelo_criticos_do_repo(repo, tmp_path, toml, esperada):
+    db = _semear(repo, tmp_path, fase_dict("a"))
+    if toml:
+        _config(repo, toml)
+
+    async def roteiro(s):
+        ini = dados(await s.call_tool("start_phase", {"phase_id": "a"}))
+        commitar(Path(ini["worktree"]), "a.txt")
+        args = {"summary": "s", "tests": "t", "cwd": ini["worktree"]}
+        return dados(await s.call_tool("request_review", args))
+
+    assert conversar(repo, db, "g1", roteiro)["criticidade"] == esperada
+
+
+def test_mcp_wait_for_fila_respeita_limite_agentes_do_repo(repo, tmp_path):
+    db = _semear(repo, tmp_path, fase_dict("a"), fase_dict("b"))
+    _config(repo, "limite_agentes = 1\n")
+
+    async def roteiro(s):
+        return dados(await s.call_tool("wait_for", {"what": "fila", "timeout_s": 1}))["dados"]
+
+    assert [x["fase"] for x in conversar(repo, db, "g1", roteiro)] == ["a"]
+
+
+def test_mcp_config_invalida_vira_erro_claro_nas_ferramentas_que_a_usam(repo, tmp_path):
+    db = _semear(repo, tmp_path, fase_dict("a"))
+    _config(repo, "limite_agentes = 0\n")
+
+    async def roteiro(s):
+        return await s.call_tool("ready_work", {}), await s.call_tool("status", {})
+
+    pronto, status = conversar(repo, db, "g1", roteiro)
+    assert pronto.is_error is True and "limite_agentes" in pronto.content[0].text
+    assert "config.toml" in pronto.content[0].text
+    assert status.is_error is False
+
+
+# ── CLI: config inválida só quebra quem a usa ───────────────────────────────────────────────
+
+
+@pytest.fixture
+def repo_invalido(repo, tmp_path, monkeypatch):
+    _config(repo, "limite_agentes = 0\n")
+    db = tmp_path / "c.db"
+    monkeypatch.setenv("PONTE_DB", str(db))
+    con = core.abrir(db)
+    fase(con, "a")
+    con.close()
+    return repo
+
+
+@pytest.mark.parametrize("comando", [["status"], ["pending"], ["agents"], ["stats"]])
+def test_cli_config_invalida_nao_quebra_comandos_que_nao_a_usam(repo_invalido, comando):
+    assert cli.main(["--repo", str(repo_invalido), *comando]) == 0
+
+
+@pytest.mark.parametrize("comando", [["liberar-rodada", "a"], ["plan", "show", "."]])
+def test_cli_config_invalida_quebra_com_mensagem_clara_nos_que_a_usam(
+    repo_invalido, comando, capsys
+):
+    rc = cli.main(["--repo", str(repo_invalido), *comando])
+    err = capsys.readouterr().err
+    assert rc == 1 and "limite_agentes" in err and "config.toml" in err
