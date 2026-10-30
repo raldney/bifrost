@@ -1,19 +1,19 @@
-"""Servidor MCP do ponte (stdio): casca fina sobre `ponte.core`, sem regra de negócio própria.
+"""ponte MCP server (stdio): a thin shell over `ponte.core`, with no business rules of its own.
 
-Configuração pelo ambiente do cliente MCP (cada agente tem o seu):
-  PONTE_REPO   caminho do repositório alvo (obrigatório)
-  PONTE_AGENT  id do agente, por exemplo `gemini-1` ou `claude-1` (obrigatório)
-  PONTE_DB     caminho do banco (opcional; padrão `core.caminho_estado(repo)`)
-  PONTE_ADMIN  `1` expõe também `upsert_phase` (só para quem cadastra fases)
-  PONTE_CLIENT nome do cliente (opcional, aparece em `agents`), por exemplo `gemini-cli`
-  PONTE_BATIMENTO_S  segundos entre batimentos (padrão 20)
+Configured through the MCP client's environment (each agent has its own):
+  PONTE_REPO   path of the target repository (required)
+  PONTE_AGENT  agent id, for example `gemini-1` or `claude-1` (required)
+  PONTE_DB     database path (optional; default `core.caminho_estado(repo)`)
+  PONTE_ADMIN  `1` also exposes `upsert_phase` (only for whoever registers phases)
+  PONTE_CLIENT client name (optional, shown in `agents`), for example `gemini-cli`
+  PONTE_BATIMENTO_S  seconds between heartbeats (default 20)
 
-Presença: ao subir, o servidor registra a sessão do agente, bate ponto a cada PONTE_BATIMENTO_S e se
-desregistra ao sair. Se o processo cair sem se despedir, a sessão é dada como perdida (pid morto ou
-90 s sem sinal). `ponte watch` (CLI) acompanha esses eventos.
+Presence: on startup the server registers the agent's session, beats every PONTE_BATIMENTO_S and
+unregisters on exit. If the process dies without saying goodbye, the session is considered lost
+(dead pid or 90 s without a signal). `ponte watch` (CLI) follows these events.
 
-O `user_ok` do merge de fase crítica NÃO é exposto aqui: um agente não pode se autorizar. Quem dá o
-ok é o usuário, pela CLI (`ponte submit --user-ok`).
+The critical-phase merge's `user_ok` is NOT exposed here: an agent cannot authorize itself. The
+user gives the go-ahead through the CLI (`ponte submit --user-ok`).
 """
 
 import functools
@@ -37,37 +37,37 @@ from pydantic.config import ConfigDict, JsonDict
 from ponte import config, core, memoria
 from ponte.log import registrar
 
-INSTRUCOES = """Coordenação de fases entre agentes.
-Quem implementa: ready_work -> start_phase (devolve worktree, branch e o escopo `touches`) ->
-trabalhar só dentro do escopo -> commitar -> request_review (summary + tests) -> inbox até chegar
-o veredito -> ack.
-Quem revisa: list_pending -> claim_review -> submit_review.
-Nenhum agente faz merge: o dono do projeto mescla e o ponte verifica no git."""
+INSTRUCOES = """Phase coordination between agents.
+Implementer: ready_work -> start_phase (returns worktree, branch and the `touches` scope) ->
+work only inside the scope -> commit -> request_review (summary + tests) -> inbox until the
+verdict arrives -> ack.
+Reviewer: list_pending -> claim_review -> submit_review.
+No agent merges: the project owner merges and ponte verifies it in git."""
 
 
 def _com_codigo(codigo: str, mensagem: str) -> str:
-    """Formato do erro de ferramenta: `[CODIGO] mensagem`. O prefixo é a única parte nova; a
-    mensagem vai inteira e inalterada depois dele (clientes antigos continuam lendo o texto). O SDK
-    2.3.0 embrulha todo `ToolError` em "Error executing tool <nome>: ..." e não deixa anexar campo
-    estruturado ao erro (só `content` de texto), por isso o código viaja no texto."""
+    """Tool error format: `[CODE] message`. The prefix is the only new part; the message follows
+    whole and unchanged (old clients keep reading the text). SDK 2.3.0 wraps every `ToolError` in
+    "Error executing tool <name>: ..." and does not let a structured field be attached to the error
+    (only text `content`), which is why the code travels in the text."""
     return f"[{codigo}] {mensagem}"
 
 
 @contextmanager
 def _estado() -> Generator[tuple[Connection, Path, str]]:
-    """Abre o estado do agente. `ErroPonte` vira `ToolError`: no MCP 2.x qualquer outra exceção
-    chega ao cliente só como "Error executing tool", sem a mensagem da trava."""
+    """Opens the agent's state. `ErroPonte` becomes `ToolError`: in MCP 2.x any other exception
+    reaches the client only as "Error executing tool", without the guard's message."""
     con: Connection | None = None
     try:
         repo, agent = os.environ.get("PONTE_REPO"), os.environ.get("PONTE_AGENT")
         if not repo or not agent:
             raise core.ErroPonte(
-                "defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP",
+                "set PONTE_REPO and PONTE_AGENT in the MCP client configuration",
                 codigo="ENVIRONMENT_NOT_CONFIGURED",
             )
         caminho = Path(repo).resolve()
         con = core.abrir(os.environ.get("PONTE_DB") or core.caminho_estado(caminho))
-        core.agent_touch(con, agent)  # chamar uma ferramenta também é sinal de vida
+        core.agent_touch(con, agent)  # calling a tool is also a sign of life
         yield con, caminho, agent
     except core.ErroPonte as e:
         raise ToolError(_com_codigo(e.codigo, str(e))) from e
@@ -78,8 +78,8 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
 
 @contextmanager
 def _estado_de_leitura() -> Generator[tuple[Connection, Path, str]]:
-    """Como `_estado`, para resources: a recusa vira `ResourceError` (com o texto da trava) em vez
-    de `ToolError`, que o SDK trataria como queda."""
+    """Like `_estado`, for resources: the refusal becomes `ResourceError` (with the guard's text)
+    instead of `ToolError`, which the SDK would treat as a crash."""
     try:
         with _estado() as e:
             yield e
@@ -99,8 +99,9 @@ async def _batimentos(caminho_db: str | Path, sessao: str, intervalo_s: float) -
 
 @asynccontextmanager
 async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
-    """Presença: registra a sessão ao subir e a encerra ao sair. Sem PONTE_REPO/PONTE_AGENT não
-    registra nada (cada ferramenta já devolve o erro de configuração com o texto claro)."""
+    """Presence: registers the session on startup and closes it on exit. Without
+    PONTE_REPO/PONTE_AGENT it registers nothing (every tool already returns the configuration error
+    with a clear text)."""
     repo, agent = os.environ.get("PONTE_REPO"), os.environ.get("PONTE_AGENT")
     if not repo or not agent:
         yield
@@ -126,13 +127,13 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
 _INICIO = time.time()
 _FERRAMENTAS: list[str] = []
 _AVISO_REINICIAR = (
-    "o código do ponte mudou depois que este servidor subiu: reinicie a sessão do cliente "
-    "para carregar as ferramentas novas"
+    "the ponte code changed after this server started: restart the client session "
+    "to load the new tools"
 )
 
 
 def _codigo_mudou() -> bool:
-    """Algum .py do ponte foi alterado depois que este processo começou (servidor desatualizado)."""
+    """Some ponte .py was changed after this process started (stale server)."""
     try:
         return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _INICIO
     except OSError:
@@ -148,14 +149,14 @@ def _versao_do_codigo() -> str:
 
 
 def _resumo(valor: Any) -> str:
-    """Uma linha do que a ferramenta devolveu, para o log (sem despejar o conteúdo inteiro)."""
+    """One line of what the tool returned, for the log (without dumping the whole content)."""
     if isinstance(valor, dict):
-        campos = cast(dict[str, Any], valor)  # retorno de ferramenta: chaves de texto
+        campos = cast(dict[str, Any], valor)  # tool return: text keys
         partes: list[str] = []
         for k, v in campos.items():
             if isinstance(v, (list, dict)):
-                # v é list/dict de conteúdo desconhecido; só o tamanho interessa
-                partes.append(f"{k}={len(cast(Sized, v))} itens")
+                # v is a list/dict of unknown content; only the size matters
+                partes.append(f"{k}={len(cast(Sized, v))} items")
             else:
                 partes.append(f"{k}={v}")
         return ", ".join(partes)[:200]
@@ -163,18 +164,18 @@ def _resumo(valor: Any) -> str:
 
 
 def _avisar(r: Any) -> Any:
-    """Aviso de servidor desatualizado no retorno (dict ganha a chave, texto ganha a nota)."""
+    """Stale-server warning in the return (a dict gets the key, a text gets the note)."""
     if isinstance(r, dict):
-        corpo = cast(dict[str, Any], r)  # retorno de ferramenta: chaves de texto
+        corpo = cast(dict[str, Any], r)  # tool return: text keys
         return {**corpo, "aviso": _AVISO_REINICIAR}
     if isinstance(r, str):
-        return f"{r}\n\nAVISO: {_AVISO_REINICIAR}"
+        return f"{r}\n\nWARNING: {_AVISO_REINICIAR}"
     return r
 
 
 def _com_log(server: MCPServer) -> None:
-    """Cada chamada de ferramenta vira uma linha no log do servidor: quem chamou, com quê, e o que
-    voltou. É o que permite entender o que um agente está fazendo (ou tentando fazer)."""
+    """Every tool call becomes a line in the server log: who called, with what, and what came
+    back. This is what lets you understand what an agent is doing (or trying to do)."""
     registrar_tool = server.tool
 
     def tool(*a: Any, **k: Any) -> Any:
@@ -190,7 +191,7 @@ def _com_log(server: MCPServer) -> None:
                 try:
                     r: Any = fn(*args, **kw)
                 except Exception as e:
-                    registrar(f"  {fn.__name__} FALHOU: {e}", quem=f"mcp[{quem}]")
+                    registrar(f"  {fn.__name__} FAILED: {e}", quem=f"mcp[{quem}]")
                     raise
                 registrar(f"  {fn.__name__} -> {_resumo(r)}", quem=f"mcp[{quem}]")
                 return _avisar(r) if _codigo_mudou() else r
@@ -204,8 +205,8 @@ def _com_log(server: MCPServer) -> None:
 
 def _anota(*, leitura: bool = False, idempotente: bool = False, mundo_aberto: bool = False,
            destrutiva: bool = False) -> ToolAnnotations:  # fmt: skip
-    """Annotations MCP (dicas ao cliente, não garantias). `leitura`: não grava nada no ponte;
-    `destrutiva`: sobrescreve dado existente; `mundo_aberto`: fala com o remoto git (fetch)."""
+    """MCP annotations (hints to the client, not guarantees). `leitura`: writes nothing in ponte;
+    `destrutiva`: overwrites existing data; `mundo_aberto`: talks to the git remote (fetch)."""
     if leitura:
         return ToolAnnotations(read_only_hint=True, open_world_hint=mundo_aberto)
     return ToolAnnotations(
@@ -214,9 +215,9 @@ def _anota(*, leitura: bool = False, idempotente: bool = False, mundo_aberto: bo
     )  # fmt: skip
 
 
-# Valores fechados entram no JSON Schema por `json_schema_extra`, não por `Literal`: com `Literal` o
-# pydantic recusaria o valor antes do core e a mensagem de erro de hoje mudaria para os clientes.
-# A validação de verdade continua no core (segunda barreira, com o texto de sempre).
+# Closed values enter the JSON Schema through `json_schema_extra`, not `Literal`: with `Literal`
+# pydantic would refuse the value before the core and the error message would change for clients.
+# The real validation stays in the core (second barrier, with the usual text).
 _ENUM_VEREDITO: JsonDict = {"enum": [*sorted(core.VEREDITOS)]}
 _ENUM_ESPERA: JsonDict = {"enum": ["fila", "inbox", "reviews"]}
 Veredito = Annotated[str, Field(json_schema_extra=_ENUM_VEREDITO)]
@@ -233,9 +234,9 @@ _ACHADO: JsonDict = {
 Achado = Annotated[dict[str, Any], Field(json_schema_extra=_ACHADO)]
 Achados = list[Achado] | None
 
-# Retornos de forma estável viram TypedDict: o SDK publica o `outputSchema` e o valor devolvido
-# continua sendo o mesmo dict. `extra="allow"` mantém chaves a mais (o `aviso` de servidor
-# desatualizado, de `_com_log`); sem isso o pydantic as descartaria.
+# Stable-shaped returns become TypedDict: the SDK publishes the `outputSchema` and the returned
+# value is still the same dict. `extra="allow"` keeps extra keys (the stale-server `aviso`, from
+# `_com_log`); without it pydantic would drop them.
 _ABERTO = ConfigDict(extra="allow")
 
 
@@ -284,9 +285,10 @@ class Visao(TypedDict):
 
 
 _LEITURA = _anota(leitura=True)
-# Renova a reserva do agente ou sincroniza a memória: grava no ponte, mas sem apagar e repetível.
+# Renews the agent's claim or syncs the memory: writes to ponte, but deletes nothing and can be
+# repeated.
 _RENOVA = _anota(idempotente=True)
-# Cria estado novo a cada chamada (não repetível), sem apagar nada.
+# Creates new state on every call (not repeatable), deleting nothing.
 _GRAVA = _anota()
 
 
@@ -306,22 +308,22 @@ def criar_servidor() -> MCPServer:
 def _registrar_implementador(server: MCPServer) -> None:
     @server.tool(annotations=_RENOVA)
     def ready_work() -> dict[str, Any]:
-        """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar uma fase destravada
-        (dependências mescladas, sem disputa de raia ou arquivos, dentro do limite de agentes)."""
+        """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase
+        (dependencies merged, no lane or file contention, within the agent limit)."""
         with _estado() as (con, repo, agent):
             return core.ready_work(con, agent, config=config.carregar(repo))
 
-    @server.tool(annotations=_anota(mundo_aberto=True))  # fetch da base
+    @server.tool(annotations=_anota(mundo_aberto=True))  # fetch of the base
     def start_phase(phase_id: str) -> dict[str, Any]:
-        """Reserva a fase e cria o worktree a partir da base dela. Devolve branch, worktree,
-        escopo (`touches`), instruções e as variáveis de ambiente de isolamento."""
+        """Claims the phase and creates the worktree from its base. Returns branch, worktree, scope
+        (`touches`), instructions and the isolation environment variables."""
         with _estado() as (con, repo, agent):
             return core.start_phase(con, repo, agent, phase_id, config=config.carregar(repo))
 
     @server.tool(annotations=_GRAVA)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
-        """Pede review da fase do branch em que o worktree está. `tests`: comandos rodados e
-        resultado. `cwd`: o worktree da fase (padrão: o diretório do servidor)."""
+        """Asks for a review of the phase of the branch the worktree is on. `tests`: commands run
+        and their result. `cwd`: the phase's worktree (default: the server's directory)."""
         with _estado() as (con, repo, agent):
             return core.request_review(
                 con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.carregar(repo)
@@ -329,28 +331,28 @@ def _registrar_implementador(server: MCPServer) -> None:
 
     @server.tool(annotations=_RENOVA)
     def inbox() -> Mensagens:
-        """Vereditos ainda não confirmados. Ler não os remove; só o `ack`."""
+        """Verdicts not yet acknowledged. Reading does not remove them; only `ack` does."""
         with _estado() as (con, _repo, agent):
             return {"mensagens": core.inbox(con, agent)}
 
     @server.tool(annotations=_anota(idempotente=True))
     def ack(review_id: int) -> Confirmacao:
-        """Confirma a leitura do veredito de um review seu."""
+        """Acknowledges you read the verdict of one of your reviews."""
         with _estado() as (con, _repo, agent):
             core.ack(con, agent, review_id)
             return {"review": review_id, "confirmado": True}
 
     @server.tool(annotations=_LEITURA)
     def status() -> Visao:
-        """Visão geral: fases, status derivado, raias e agentes."""
+        """Overview: phases, derived status, lanes and agents."""
         with _estado() as (con, _repo, _agent):
-            # core.status devolve as chaves de `Visao`; o core não importa pydantic para tipá-lo
+            # core.status returns the keys of `Visao`; the core does not import pydantic to type it
             return cast(Visao, core.status(con))
 
     @server.tool(annotations=_LEITURA)
     def agents() -> Online:
-        """Agentes conectados agora (id, cliente, há quanto tempo, último sinal). Útil para saber se
-        o revisor ou o implementador está de pé antes de pedir algo a ele."""
+        """Agents connected right now (id, client, for how long, last signal). Useful to know
+        whether the reviewer or the implementer is up before asking something of them."""
         with _estado() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
 
@@ -358,8 +360,8 @@ def _registrar_implementador(server: MCPServer) -> None:
 def _registrar_diagnostico(server: MCPServer) -> None:
     @server.tool(annotations=_LEITURA)
     def whoami() -> dict[str, Any]:
-        """Quem sou eu para o ponte: agente, repositório, versão do código, se o servidor está
-        desatualizado (reinicie a sessão) e as ferramentas que este servidor expõe."""
+        """Who I am to ponte: agent, repository, code version, whether the server is stale
+        (restart the session) and the tools this server exposes."""
         with _estado() as (_con, repo, agent):
             return {
                 "agente": agent, "repo": str(repo), "versao": _versao_do_codigo(),
@@ -369,13 +371,13 @@ def _registrar_diagnostico(server: MCPServer) -> None:
 
     @server.tool(annotations=_LEITURA)
     def wait_for(what: Espera, timeout_s: int = 20) -> Resultado:
-        """Espera (até `timeout_s`, no máximo 25) por `inbox` (veredito para mim), `fila` (trabalho
-        novo para mim) ou `reviews` (review pendente para revisar). Devolve {achou, dados}. Se
-        `achou` for falso, chame de novo: o limite é curto porque o cliente MCP corta chamadas
-        longas (30 s). Só consulta; nunca renova reserva nem assume nada."""
+        """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `fila` (new work
+        for me) or `reviews` (a pending review to review). Returns {achou, dados}. If `achou` is
+        false, call again: the limit is short because the MCP client cuts long calls (30 s).
+        Read-only; never renews a claim nor takes anything."""
         if what not in ("inbox", "fila", "reviews"):
             raise ToolError(
-                _com_codigo("PARAMETER_INVALID", "what deve ser 'inbox', 'fila' ou 'reviews'")
+                _com_codigo("PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
             )
         limite = time.time() + max(1, min(timeout_s, 25))
         with _estado() as (con, repo, agent):
@@ -393,30 +395,30 @@ def _registrar_diagnostico(server: MCPServer) -> None:
 
 
 def _registrar_leitura(server: MCPServer) -> None:
-    """Prompt e resources somente leitura. As ferramentas equivalentes continuam existindo: nem
-    todo cliente MCP expõe prompts e resources."""
+    """Read-only prompt and resources. The equivalent tools still exist: not every MCP client
+    exposes prompts and resources."""
 
-    @server.prompt(name="prime", description="A memória do projeto e o estado da fila.")
+    @server.prompt(name="prime", description="The project memory and the queue state.")
     def prime_prompt() -> str:
         with _estado() as (con, repo, _agent):
             return memoria.prime(con, repo)
 
     @server.resource("ponte://status", mime_type="application/json")
     def status_resource() -> str:
-        """Visão geral: fases, status derivado, raias e agentes."""
+        """Overview: phases, derived status, lanes and agents."""
         with _estado_de_leitura() as (con, _repo, _agent):
             return json.dumps(core.status(con), ensure_ascii=False)
 
     @server.resource("ponte://queue", mime_type="application/json")
     def fila_resource() -> str:
-        """A fila do agente, só consulta: não renova reserva nem assume fase."""
+        """The agent's queue, read-only: renews no claim and takes no phase."""
         with _estado_de_leitura() as (con, repo, agent):
             fila = core.ready_work(con, agent, renovar=False, config=config.carregar(repo))
             return json.dumps(fila, ensure_ascii=False)
 
     @server.resource("ponte://phase/{phase_id}", mime_type="application/json")
     def fase_resource(phase_id: str) -> str:
-        """A ficha da fase: escopo, instruções, status derivado e dependências abertas."""
+        """The phase card: scope, instructions, derived status and open dependencies."""
         with _estado_de_leitura() as (con, _repo, _agent):
             return json.dumps(core.ficha_da_fase(con, phase_id), ensure_ascii=False)
 
@@ -424,8 +426,8 @@ def _registrar_leitura(server: MCPServer) -> None:
 def _registrar_memoria(server: MCPServer) -> None:
     @server.tool(annotations=_anota(idempotente=True))
     def remember(fact: str, tag: str | None = None) -> FatoGuardado:
-        """Guarda um fato durável do projeto (decisão, preferência, armadilha) para as próximas
-        sessões. Versionado em `.ponte/memoria.jsonl`; o mesmo fato dito duas vezes é um só."""
+        """Stores a durable project fact (decision, preference, pitfall) for the next sessions.
+        Versioned in `.ponte/memoria.jsonl`; the same fact said twice is just one."""
         with _estado() as (con, repo, agent):
             memoria.sincronizar(con, repo)
             mid = memoria.lembrar(con, fact, tag=tag, autor=agent)
@@ -434,7 +436,7 @@ def _registrar_memoria(server: MCPServer) -> None:
 
     @server.tool(annotations=_RENOVA)
     def prime() -> str:
-        """A memória do projeto e o estado da fila: leia ao abrir uma sessão."""
+        """The project memory and the queue state: read it when opening a session."""
         with _estado() as (con, repo, _agent):
             return memoria.prime(con, repo)
 
@@ -442,13 +444,13 @@ def _registrar_memoria(server: MCPServer) -> None:
 def _registrar_revisor(server: MCPServer) -> None:
     @server.tool(annotations=_LEITURA)
     def list_pending() -> Pendentes:
-        """Reviews esperando revisor, com resumo, arquivos e stat (nunca o diff inteiro)."""
+        """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff)."""
         with _estado() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
     @server.tool(annotations=_GRAVA)
     def claim_review(review_id: int) -> Assuncao:
-        """Assume o review de forma atômica. Recusa se o revisor for o autor da fase."""
+        """Claims the review atomically. Refused if the reviewer is the phase's author."""
         with _estado() as (con, _repo, agent):
             core.claim_review(con, agent, review_id)
             return {"review": review_id, "assumido_por": agent}
@@ -460,9 +462,10 @@ def _registrar_revisor(server: MCPServer) -> None:
         notes: str = "",
         findings: Achados = None,
     ) -> dict[str, Any]:
-        """Veredito: `merged` (só vale se o head já estiver na base da fase), `changes_requested`
-        (exige findings com file, line, problem, expected), `blocked` (exige notes) ou `approved`
-        (passou: o autor é avisado e só falta o merge do dono, que fecha o ciclo com `merged`)."""
+        """Verdict: `merged` (only holds if the head is already in the phase's base),
+        `changes_requested` (requires findings with file, line, problem, expected), `blocked`
+        (requires notes) or `approved` (passed: the author is told and only the owner's merge is
+        missing, which closes the cycle with `merged`)."""
         with _estado() as (con, repo, agent):
             return core.submit_review(
                 con, repo, agent, review_id, verdict, notes=notes, findings=findings
@@ -470,7 +473,7 @@ def _registrar_revisor(server: MCPServer) -> None:
 
 
 def _registrar_admin(server: MCPServer) -> None:
-    @server.tool(annotations=_anota(idempotente=True, destrutiva=True))  # sobrescreve a fase
+    @server.tool(annotations=_anota(idempotente=True, destrutiva=True))  # overwrites the phase
     def upsert_phase(  # noqa: PLR0913
         id: str,
         plan: str,
@@ -487,7 +490,7 @@ def _registrar_admin(server: MCPServer) -> None:
         touches: list[str] | None = None,
         blocked_by: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Cadastra ou atualiza uma fase e as dependências dela. Não altera o estado da fase."""
+        """Registers or updates a phase and its dependencies. Does not change the phase's state."""
         with _estado() as (con, _repo, _agent):
             core.upsert_phase(
                 con, id, plan=plan, phase=phase, slug=slug, title=title,
@@ -499,12 +502,14 @@ def _registrar_admin(server: MCPServer) -> None:
 
 
 def main() -> None:
-    if repo := os.environ.get("PONTE_REPO"):  # log persistente: o stderr do servidor some na sessão
+    if repo := os.environ.get(
+        "PONTE_REPO"
+    ):  # persistent log: the server's stderr vanishes inside the session
         os.environ.setdefault(
             "PONTE_LOG_ARQUIVO",
             str(core.caminho_estado(Path(repo).resolve()).with_name("servidor.log")),
         )
-    registrar(f"servidor MCP iniciado (agente {os.environ.get('PONTE_AGENT', '?')}, repo {repo})")
+    registrar(f"MCP server started (agent {os.environ.get('PONTE_AGENT', '?')}, repo {repo})")
     criar_servidor().run("stdio")
 
 

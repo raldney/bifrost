@@ -132,7 +132,7 @@ def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
             return await roteiro(s)
 
     res = asyncio.run(rodar())
-    assert res.is_error is True and "PONTE_REPO e PONTE_AGENT" in res.content[0].text
+    assert res.is_error is True and "PONTE_REPO and PONTE_AGENT" in res.content[0].text
 
 
 @pytest.mark.parametrize("campo", ["PONTE_REPO", "PONTE_AGENT"])
@@ -172,4 +172,4 @@ def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo
 
     ok, erro = conversar(repo, tmp_path / "s.db", "g7", roteiro)
     assert dados(ok) == {"achou": False, "dados": []}
-    assert "deve ser 'inbox'" in erro
+    assert "must be 'inbox'" in erro

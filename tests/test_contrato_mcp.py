@@ -71,7 +71,7 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
 
     v, w = conversar(repo, tmp_path / "s.db", "g1", roteiro)
     assert v.is_error and "invalid verdict 'talvez'" in v.content[0].text
-    assert w.is_error and "what deve ser 'inbox', 'fila' ou 'reviews'" in w.content[0].text
+    assert w.is_error and "what must be 'inbox', 'fila' or 'reviews'" in w.content[0].text
 
 
 # ── códigos de erro estáveis ──────────────────────────────────────────────────────────────
@@ -207,7 +207,7 @@ def test_codigo_config_invalida(repo, tmp_path):
 def test_codigo_wait_for_parametro_invalido(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "wait_for", {"what": "nada"})
-    _recusou(r, "PARAMETER_INVALID", "what deve ser 'inbox', 'fila' ou 'reviews'")
+    _recusou(r, "PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
 
 
 def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
@@ -228,7 +228,7 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
             await s.initialize()
             return await s.call_tool("status", {})
 
-    _recusou(asyncio.run(rodar()), "ENVIRONMENT_NOT_CONFIGURED", "PONTE_REPO e PONTE_AGENT")
+    _recusou(asyncio.run(rodar()), "ENVIRONMENT_NOT_CONFIGURED", "PONTE_REPO and PONTE_AGENT")
 
 
 # ── prompt e resources somente leitura ────────────────────────────────────────────────────
@@ -324,5 +324,5 @@ def test_chave_extra_do_aviso_de_servidor_desatualizado_continua_no_retorno(
     monkeypatch.setattr(server, "_codigo_mudou", lambda: True)
     r = asyncio.run(server.criar_servidor().call_tool("status", {}))
     assert r.structured_content is not None
-    assert "reinicie a sessão" in r.structured_content["aviso"]
+    assert "restart the client session" in r.structured_content["aviso"]
     assert r.structured_content["mescladas"] == "0/1"
