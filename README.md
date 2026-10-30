@@ -253,6 +253,39 @@ com as variáveis `PONTE_REPO` e `PONTE_AGENT` no ambiente (e `PONTE_AGENT` pró
 | `PONTE_CLIENT` | Nome do cliente (opcional), mostrado em `agents`: `gemini-cli`, `claude-code`. |
 | `PONTE_BATIMENTO_S` | Segundos entre batimentos de presença (padrão 20). |
 
+### 4.5 Configuração por repositório (.ponte/config.toml)
+
+O que varia de projeto para projeto fica em `<repo>/.ponte/config.toml` (o repositório alvo, o mesmo de
+`--repo`/`PONTE_REPO`, onde o ponte já guarda `memoria.jsonl` e `estado.jsonl`). Arquivo ausente = padrões.
+Chave desconhecida ou valor inválido é erro com o nome da chave e do arquivo; o ponte nunca ignora em silêncio.
+
+| Chave | Padrão | Efeito |
+|---|---|---|
+| `criticos` | `[]` | Lista de prefixos/arquivos; tocar em um deles torna o review crítico (o merge exige `--user-ok`). |
+| `branches_protegidas` | `["main", "master"]` | Branches de onde `request_review` recusa pedir review. |
+| `integrar` | ausente | Script de integração, relativo ao repo, usado por `ponte merge`. |
+| `fichas_glob` | `"ut-*.md"` | Padrão dos arquivos de ficha lidos por `ponte plan`. |
+| `specs_glob` | `"SPEC-*.md"` | Padrão dos arquivos de spec. |
+| `branch_padrao` | `"feat/[a-z0-9]+-(?P<fase>.+)"` | Regex do branch da fase; o grupo `fase` vira o sufixo passado ao script. |
+| `limite_agentes` | `3` | Fases em andamento ao mesmo tempo (inteiro >= 1). |
+| `max_rodadas` | `3` | Devoluções por fase antes de chamar o dono (inteiro >= 1). |
+
+```toml
+# ~/Projects/meu-repo/.ponte/config.toml
+criticos = ["db/migrations/", ".github/workflows/", "Dockerfile"]
+branches_protegidas = ["main", "master", "develop"]
+integrar = "tools/integrar.sh"
+fichas_glob = "ficha-*.md"
+branch_padrao = "feat/[a-z0-9]+-(?P<fase>.+)"
+limite_agentes = 2
+max_rodadas = 4
+```
+
+Contrato do script `integrar` (também aceito em `ponte merge --script`): roda com o diretório do repo como cwd e
+recebe três argumentos posicionais: `$1` o sufixo da fase (grupo `fase` de `branch_padrao`), `$2` o id do review
+aprovado e `$3` a mensagem do merge. Código de saída diferente de 0 faz o `ponte merge` falhar. Sem `integrar` e
+sem `--script`, `ponte merge` para com uma mensagem que aponta a chave.
+
 ---
 
 ## 5. Teste de fumaça
