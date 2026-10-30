@@ -302,6 +302,8 @@ def test_indice_usa_o_specs_glob(con, tmp_path):
 
 
 def _aprovada(repo, tmp_path, monkeypatch, fid="a"):
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)  # the owner at the terminal
+    monkeypatch.setattr("builtins.input", lambda _prompt: fid)
     db = tmp_path / "m.db"
     monkeypatch.setenv("PONTE_DB", str(db))
     con = core.abrir(db)
@@ -363,6 +365,8 @@ def test_merge_extrai_o_sufixo_pelo_grupo_fase_configurado(repo, tmp_path, monke
 
 def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch):
     # o padrão antigo (feat/[a-z]+-) recusava `feat/t2-a`
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
     db = tmp_path / "d.db"
     monkeypatch.setenv("PONTE_DB", str(db))
     con = core.abrir(db)

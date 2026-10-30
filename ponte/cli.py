@@ -1,6 +1,7 @@
 """ponte CLI: inspection, seed and the actions only the user takes (critical-phase go-ahead)."""
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -23,23 +24,37 @@ def _terminal_interativo() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _confirmar_ok_humano(con: sqlite3.Connection, review_id: int) -> None:
+def _confirmar_ok_humano(
+    con: sqlite3.Connection,
+    review_id: int,
+    *,
+    acao: str = "the critical merge",
+    codigo: str = "PONTE_ERROR",
+) -> None:
     """`--user-ok` only counts when typed by a person at a terminal: it requires interactive stdin
     and stdout and that the person types the phase id. It stops an agent that calls the CLI from a
     shell with no terminal; it is NOT a security boundary against whoever already has the same
     system user (README, §10)."""
     if not _terminal_interativo():
         raise core.ErroPonte(
-            "the user go-ahead requires an interactive terminal: run this command yourself"
+            f"{'' if codigo == 'PONTE_ERROR' else f'[{codigo}] '}"
+            "the user go-ahead requires an interactive terminal: run this command yourself, in "
+            "the owner's terminal",
+            codigo=codigo,
         )
     r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
         raise core.ErroPonte(f"review {review_id} does not exist")
-    digitado = input(
-        f"Authorize the critical merge of review {review_id}? Type the phase id ({r[0]}): "
-    )
+    digitado = input(f"Authorize {acao} of review {review_id}? Type the phase id ({r[0]}): ")
     if digitado.strip() != r[0]:
         raise core.ErroPonte("the confirmation does not match the phase; nothing was stored")
+
+
+def _usuario_do_sistema() -> str:
+    try:
+        return getpass.getuser()
+    except KeyError, OSError:
+        return "unknown"
 
 
 _AVISAR = {
@@ -279,13 +294,8 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         " ORDER BY id DESC LIMIT 1",
         (args.fase,),
     ).fetchone()
-    if f["critical"] or r["criticality"] == "critica":
-        if not args.user_ok:
-            raise core.ErroPonte(
-                "critical phase: the merge requires --user-ok (the owner's go-ahead)"
-            )
-        # --user-ok is the intent; the owner authorizes by typing at the terminal
-        _confirmar_ok_humano(con, r["id"])
+    if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
+        raise core.ErroPonte("critical phase: the merge requires --user-ok (the owner's go-ahead)")
     cfg = configuracao.carregar(repo)
     m = re.fullmatch(cfg.branch_padrao, f["branch"])
     if m is None:
@@ -309,8 +319,13 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         )
     msg = args.mensagem or f"merge: UT {f['phase']} {f['title']}"
     fase = m.group("fase")
+    # Nobody merges but the owner: any phase needs a person typing the phase id at a terminal.
+    _confirmar_ok_humano(con, r["id"], acao="the merge", codigo="MERGE_NEEDS_OWNER")
     registrar(f"merge {args.fase}: {script.name} {fase} {r['id']}")
-    rc = subprocess.run([str(script), fase, str(r["id"]), msg], cwd=repo, check=False).returncode
+    env = {**os.environ, "PONTE_MERGE_CONFIRMADO": f"{args.fase}:{r['id']}"}
+    rc = subprocess.run(
+        [str(script), fase, str(r["id"]), msg], cwd=repo, check=False, env=env
+    ).returncode
     if rc != 0:
         raise core.ErroPonte(f"the integration script {script.name} exited with code {rc}")
     return {"fase": args.fase, "review": r["id"], "merge": "ok"}

@@ -169,8 +169,58 @@ def test_merge_critico_sem_user_ok_e_recusado(repo, tmp_path, capsys, monkeypatc
     assert not rastro.exists()
 
 
-def test_merge_nao_critico_nao_pede_terminal_nem_confirmacao(repo, tmp_path, monkeypatch):
+def test_merge_nao_critico_sem_terminal_e_recusado_com_codigo_proprio(
+    repo, tmp_path, capsys, monkeypatch
+):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+    assert _merge(repo, db, script) == 1
+    assert "MERGE_NEEDS_OWNER" in capsys.readouterr().err
+    assert not rastro.exists()
+    assert _eventos_merge(db) == []
+
+
+def test_merge_nao_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "outra")
+    assert _merge(repo, db, script) == 1
+    assert "does not match" in capsys.readouterr().err
+    assert not rastro.exists()
+    assert _eventos_merge(db) == []
+
+
+def test_merge_nao_critico_com_terminal_e_id_certo_roda_o_script_com_a_variavel(
+    repo, tmp_path, monkeypatch
+):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.delenv("PONTE_MERGE_CONFIRMADO", raising=False)
+    script.write_text(f'#!/bin/sh\necho "$PONTE_MERGE_CONFIRMADO" > {rastro}\n')
     assert _merge(repo, db, script) == 0
-    assert rastro.exists()
+    con = core.abrir(db)
+    review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
+    con.close()
+    assert rastro.read_text().strip() == f"a:{review}"
+
+
+def test_merge_critico_continua_exigindo_user_ok_alem_do_terminal(
+    repo, tmp_path, capsys, monkeypatch
+):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    assert _merge(repo, db, script) == 1
+    assert "--user-ok" in capsys.readouterr().err
+    assert not rastro.exists()
+
+
+def _eventos_merge(db):
+    con = core.abrir(db)
+    try:
+        return con.execute(
+            "SELECT agent, ref, data FROM events WHERE kind='merge_confirmed'"
+        ).fetchall()
+    finally:
+        con.close()
