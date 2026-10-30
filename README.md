@@ -541,6 +541,10 @@ tests/            git de verdade, CLI e o servidor por stdio com cliente MCP
 
 ## 10. Limitações conhecidas
 
+Modelo de ameaça, garantias e limites completos: [SECURITY.md](SECURITY.md). O ponte é um portão de coordenação, não um sandbox.
+
+- **Mudanças de comportamento (segurança):** (1) `touches` usa glob por segmentos: `*` e `?` não cruzam `/` e `**` cruza diretórios; `src/*.py` deixou de casar `src/a/b.py` (use `src/**/*.py` ou `src/**`) e `*` sozinho só casa arquivos da raiz (para "tudo", `**`). (2) Críticos embutidos: mudar `.ponte/config.toml`, `.ponte/estado.jsonl`, `.ponte/memoria.jsonl` ou o script de `integrar` sempre torna o review crítico (OK humano), somado aos `criticos` do config, que não os desliga.
+- **Identidade autodeclarada** (`PONTE_AGENT`/`--agent`, sem token): documentado no SECURITY.md.
 - **Identidade por registro, não por sub-agente.** O `PONTE_AGENT` é fixo por cliente. Se o Gemini lança
   vários sub-agentes pelo mesmo registro, todos aparecem como `gemini-1`: funciona (as travas de raia e de
   escopo continuam valendo), mas o ponte não os distingue entre si. Para identidades separadas, registre
