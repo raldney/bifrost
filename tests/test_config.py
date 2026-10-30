@@ -28,6 +28,7 @@ def test_sem_arquivo_valem_os_padroes_genericos(tmp_path):
     assert c.integrar is None
     assert (c.fichas_glob, c.specs_glob) == ("ut-*.md", "SPEC-*.md")
     assert c.limite_agentes == 3 and c.max_rodadas == 3
+    assert c.comum == Path("_comum.md")
     assert re.fullmatch(c.branch_padrao, "feat/ut-1.4").group("fase") == "1.4"
     assert re.fullmatch(c.branch_padrao, "feat/t2-a").group("fase") == "a"  # dígito no plano
 
@@ -76,6 +77,9 @@ def test_config_e_imutavel():
         ('integrar = "/bin/sh"', "integrar"),
         ('integrar = "tools/../../x.sh"', "integrar"),
         ('integrar = "../x.sh"', "integrar"),
+        ('comum = "/etc/regras.md"', "comum"),
+        ('comum = "../regras.md"', "comum"),
+        ('comum = ""', "comum"),
         ("fichas_glob = 1", "fichas_glob"),
         ('specs_glob = ""', "specs_glob"),
         ('branch_padrao = "feat/("', "branch_padrao"),
@@ -249,6 +253,35 @@ def test_descobrir_specs_usa_o_specs_glob(tmp_path):
     unidades.mkdir(parents=True)
     assert plano.descobrir_specs(unidades) == []
     assert plano.descobrir_specs(unidades, config.Config(specs_glob="S-*.md")) == [area]
+
+
+def test_comum_configurado_vira_o_arquivo_de_regras_da_instrucao(con, repo, tmp_path):
+    _ficha(tmp_path, "ut-1.md", "p-1")
+    cfg = config.Config(comum=Path("regras.md"))
+    plano.sincronizar(
+        con,
+        repo,
+        plano.ler_fichas(tmp_path, config=cfg),
+        base_branch="integ",
+        plano="p",
+        config=cfg,
+    )
+    instrucao = con.execute("SELECT instructions FROM phases WHERE id='p-1'").fetchone()[0]
+    assert str(tmp_path / "regras.md") in instrucao and "_comum.md" not in instrucao
+
+
+def test_cli_plan_sync_usa_o_comum_da_config(repo, tmp_path, monkeypatch):
+    monkeypatch.setenv("PONTE_DB", str(tmp_path / "p.db"))
+    pasta = repo / "unidades"
+    pasta.mkdir()
+    _ficha(pasta, "ut-1.md", "p-1")
+    escrever(repo, 'comum = "regras.md"\n')
+    assert (
+        cli.main(["--repo", str(repo), "plan", "sync", str(pasta), "--base-branch", "integ"]) == 0
+    )
+    con = core.abrir(tmp_path / "p.db")
+    instrucao = con.execute("SELECT instructions FROM phases WHERE id='p-1'").fetchone()[0]
+    assert str(pasta / "regras.md") in instrucao
 
 
 def test_erro_de_plano_vazio_cita_o_glob_configurado(con, repo):

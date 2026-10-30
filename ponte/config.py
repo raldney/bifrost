@@ -24,6 +24,7 @@ class Config:
     integrar: Path | None = None  # script de integração, relativo ao repo
     fichas_glob: str = "ut-*.md"
     specs_glob: str = "SPEC-*.md"
+    comum: Path = Path("_comum.md")  # regras de execução comuns, ao lado das fichas
     branch_padrao: str = BRANCH_PADRAO  # regex com o grupo `fase`
     limite_agentes: int = 3
     max_rodadas: int = 3  # devoluções (changes_requested) por fase antes de chamar o dono
@@ -87,6 +88,7 @@ _LEITORES: dict[str, Any] = {
     "integrar": _caminho_relativo,
     "fichas_glob": _texto,
     "specs_glob": _texto,
+    "comum": _caminho_relativo,
     "branch_padrao": _regex,
     "limite_agentes": _inteiro,
     "max_rodadas": _inteiro,

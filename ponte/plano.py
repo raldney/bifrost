@@ -179,10 +179,10 @@ def sincronizar(  # noqa: PLR0913
     config: Config | None = None,
 ) -> dict[str, Any]:
     """Cadastra/atualiza no banco as fases das fichas (a fila). Estado de fase não é tocado."""
+    cfg = config or Config()
     if not fichas:
-        glob = (config or Config()).fichas_glob
-        raise core.ErroPonte(f"nenhuma ficha {glob} com front matter no diretório")
-    comum = comum or fichas[0].arquivo.parent / "_comum.md"
+        raise core.ErroPonte(f"nenhuma ficha {cfg.fichas_glob} com front matter no diretório")
+    comum = comum or fichas[0].arquivo.parent / cfg.comum
     dados: list[dict[str, Any]] = []
     for f in fichas:
         prefixo, _, fase = f.id.partition("-")

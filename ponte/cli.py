@@ -162,7 +162,7 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             fichas,
             base_branch=args.base_branch,
             plano=ref,
-            comum=Path(args.dir) / "_comum.md",
+            comum=Path(args.dir) / cfg.comum,
             config=cfg,
         )
         if args.prune:

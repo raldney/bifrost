@@ -266,6 +266,7 @@ Chave desconhecida ou valor inválido é erro com o nome da chave e do arquivo; 
 | `integrar` | ausente | Script de integração, usado por `ponte merge`. Caminho relativo ao repo, sem `..` e que resolva (symlinks inclusos) dentro do repo; absoluto ou `..` é erro. O `--script` da linha de comando continua livre. |
 | `fichas_glob` | `"ut-*.md"` | Padrão dos arquivos de ficha lidos por `ponte plan`. |
 | `specs_glob` | `"SPEC-*.md"` | Padrão dos arquivos de spec. |
+| `comum` | `"_comum.md"` | Arquivo de regras de execução comuns, relativo ao diretório das fichas (sem `..`); a instrução de cada fase aponta para ele. |
 | `branch_padrao` | `"feat/[a-z0-9]+-(?P<fase>.+)"` | Regex do branch da fase; o grupo `fase` vira o sufixo passado ao script. |
 | `limite_agentes` | `3` | Fases em andamento ao mesmo tempo (inteiro >= 1). |
 | `max_rodadas` | `3` | Devoluções por fase antes de chamar o dono (inteiro >= 1). |
@@ -280,6 +281,11 @@ branch_padrao = "feat/[a-z0-9]+-(?P<fase>.+)"
 limite_agentes = 2
 max_rodadas = 4
 ```
+
+Layout esperado de `ponte plan`: o diretório das fichas (`fichas_glob`) guarda também o arquivo `comum`; as specs
+(`specs_glob`) vêm de `--specs DIR` (repetível) ou, sem a flag, são descobertas por convenção em
+`<pai do pai das fichas>/specs/<área>/` (ex.: fichas em `docs/plans/unidades` -> `docs/specs/<área>/`). Fora desse
+layout, passe `--specs` explicitamente. A descoberta automática ainda presume essa convenção de pastas.
 
 Contrato do script `integrar` (também aceito em `ponte merge --script`): roda com o diretório do repo como cwd e
 recebe três argumentos posicionais: `$1` o sufixo da fase (grupo `fase` de `branch_padrao`), `$2` o id do review
