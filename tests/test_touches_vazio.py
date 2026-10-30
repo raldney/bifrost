@@ -42,7 +42,7 @@ def test_touches_vazio_valor_invalido_e_erro_claro(repo):
 def test_fase_com_touches_continua_checando_o_escopo(con, repo):
     wt = _wt(con, repo, ["src/**"])
     commitar(wt, "fora.txt")
-    with pytest.raises(ErroPonte, match=r"fora do escopo.*fora\.txt"):
+    with pytest.raises(ErroPonte, match=r"outside the phase's scope.*fora\.txt"):
         core.request_review(
             con, wt, "g1", "r", "ok", config=Config(touches_vazio="livre"), agora=T0
         )

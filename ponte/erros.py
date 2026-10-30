@@ -1,14 +1,15 @@
-"""Erros do ponte, em módulo neutro para `config` e `core` não se importarem em ciclo."""
+"""ponte errors, in a neutral module so `config` and `core` do not import each other in a cycle."""
 
 
 class ErroPonte(Exception):
-    """Operação recusada por uma trava; a mensagem diz o que corrigir.
+    """Operation refused by a guard; the message says what to fix.
 
-    `codigo` é curto e estável (por exemplo `FASE_BLOQUEADA`): quem automatiza decide pelo código,
-    não pelo texto da mensagem, que pode ser reescrito. Sem código explícito vale `ERRO_PONTE`."""
+    `codigo` is short and stable (for example `PHASE_BLOCKED`): automation should decide by the
+    code, not by the message text, which may be reworded. Without an explicit code it is
+    `PONTE_ERROR`."""
 
     codigo: str
 
-    def __init__(self, mensagem: str = "", *, codigo: str = "ERRO_PONTE") -> None:
+    def __init__(self, mensagem: str = "", *, codigo: str = "PONTE_ERROR") -> None:
         super().__init__(mensagem)
         self.codigo = codigo

@@ -47,7 +47,7 @@ def test_mcp_start_phase_respeita_limite_agentes_do_repo(repo, tmp_path):
 
     assert conversar(repo, db, "g1", asyncio_run(iniciar, "a")).is_error is False
     barrado = conversar(repo, db, "g2", asyncio_run(iniciar, "b"))
-    assert barrado.is_error is True and "limite de 1 agentes" in barrado.content[0].text
+    assert barrado.is_error is True and "limit of 1 agents" in barrado.content[0].text
 
 
 def asyncio_run(fabrica, fid):

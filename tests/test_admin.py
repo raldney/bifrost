@@ -21,7 +21,7 @@ def test_mark_merged_exige_ancestral_da_base_da_fase(con, repo):
     git(repo, "commit", "-q", "-m", "fora da base")
     fora = git(repo, "rev-parse", "HEAD")
     git(repo, "checkout", "-q", "main")
-    with pytest.raises(ErroPonte, match="não é ancestral de origin/integ"):
+    with pytest.raises(ErroPonte, match="is not an ancestor of origin/integ"):
         core.mark_merged(con, repo, "a", fora)
     dentro = git(repo, "rev-parse", "origin/integ")
     core.mark_merged(con, repo, "a", dentro)
@@ -39,16 +39,16 @@ def test_semear_ordena_por_dependencia_e_e_idempotente(con, repo):
 
 
 def test_semear_recusa_campo_desconhecido_dependencia_ausente_e_ciclo(con, repo):
-    with pytest.raises(ErroPonte, match="campo desconhecido: lane2"):
+    with pytest.raises(ErroPonte, match="unknown field: lane2"):
         core.semear(con, repo, [fase_seed("a", lane2="x")])
-    with pytest.raises(ErroPonte, match="depende de 'z'"):
+    with pytest.raises(ErroPonte, match="depends on 'z'"):
         core.semear(con, repo, [fase_seed("a", ["z"])])
-    with pytest.raises(ErroPonte, match="ciclo entre as fases do seed: a, b"):
+    with pytest.raises(ErroPonte, match="cycle among the seed phases: a, b"):
         core.semear(con, repo, [fase_seed("a", ["b"]), fase_seed("b", ["a"])])
 
 
 def test_semear_nao_marca_merged_com_sha_fora_da_base(con, repo):
-    with pytest.raises(ErroPonte, match="não é ancestral"):
+    with pytest.raises(ErroPonte, match="is not an ancestor"):
         core.semear(con, repo, [fase_seed("a", merged_sha="0" * 40)])
 
 

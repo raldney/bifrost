@@ -99,7 +99,7 @@ def test_editar_a_ficha_muda_a_fila(con, repo, docs):
 
 def test_dependencia_fora_das_fichas_e_erro(con, repo, docs):
     ficha(docs, "7", id='"pjc-7"', titulo='"X"', depende_de='["pjc-nao-existe"]')
-    with pytest.raises(ErroPonte, match=r"depende de 'pjc-nao-existe'"):
+    with pytest.raises(ErroPonte, match=r"depends on 'pjc-nao-existe'"):
         plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
 
 

@@ -31,7 +31,7 @@ def test_fase_so_destrava_quando_a_dependencia_esta_mesclada_na_base_nao_na_stag
     fase(con, "a", lane="A")
     fase(con, "b", blocked_by=["a"], lane="B")
     assert ids(core.ready_work(con, "g1", T0)) == ["a"]
-    assert core.ready_work(con, "g1", T0)["aguardando"] == [{"fase": "b", "motivo": "aguarda a"}]
+    assert core.ready_work(con, "g1", T0)["aguardando"] == [{"fase": "b", "motivo": "waits for a"}]
 
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
@@ -46,9 +46,9 @@ def test_fase_so_destrava_quando_a_dependencia_esta_mesclada_na_base_nao_na_stag
 def test_ciclo_e_recusado(con):
     fase(con, "a")
     fase(con, "b", blocked_by=["a"])
-    with pytest.raises(ErroPonte, match="ciclo"):
+    with pytest.raises(ErroPonte, match="cycle"):
         fase(con, "a", blocked_by=["b"])
-    with pytest.raises(ErroPonte, match="ciclo"):
+    with pytest.raises(ErroPonte, match="cycle"):
         fase(con, "a", blocked_by=["a"])
 
 
@@ -67,8 +67,8 @@ def test_mesma_raia_nao_roda_junto(con, repo):
     fase(con, "b", lane="B")
     core.start_phase(con, repo, "g1", "a", agora=T0)
     assert ids(core.ready_work(con, "g2", T0)) == []
-    assert core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"] == "raia B ocupada por a"
-    with pytest.raises(ErroPonte, match="raia B ocupada"):
+    assert core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"] == "lane B occupied by a"
+    with pytest.raises(ErroPonte, match="lane B occupied"):
         core.start_phase(con, repo, "g2", "b", agora=T0)
 
 
@@ -76,7 +76,7 @@ def test_arquivos_em_disputa_bloqueiam_mesmo_em_raias_diferentes(con, repo):
     fase(con, "a", lane="A", touches=["backend/x/**"])
     fase(con, "b", lane="B", touches=["backend/x/y.py"])
     core.start_phase(con, repo, "g1", "a", agora=T0)
-    assert "disputa" in core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"]
+    assert "contested" in core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"]
 
 
 def test_raias_diferentes_sem_disputa_rodam_em_paralelo_ate_o_limite(con, repo):
@@ -85,7 +85,7 @@ def test_raias_diferentes_sem_disputa_rodam_em_paralelo_ate_o_limite(con, repo):
     for n in "abc":
         core.start_phase(con, repo, f"g-{n}", n, agora=T0)
     assert ids(core.ready_work(con, "g-d", T0)) == []
-    assert "limite de 3" in core.ready_work(con, "g-d", T0)["aguardando"][0]["motivo"]
+    assert "limit of 3" in core.ready_work(con, "g-d", T0)["aguardando"][0]["motivo"]
 
 
 # ── reserva (lease) ─────────────────────────────────────────────────────────────────────────
@@ -136,7 +136,7 @@ def test_review_recusa_arvore_suja_e_zero_commits(con, repo):
     with pytest.raises(ErroPonte, match="0 commits"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     (wt / "solto.txt").write_text("x")
-    with pytest.raises(ErroPonte, match="sem commit"):
+    with pytest.raises(ErroPonte, match="uncommitted"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     assert d["fase"] == "a"
 
@@ -146,17 +146,17 @@ def test_review_exige_summary_e_tests(con, repo):
     core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "a.txt")
-    with pytest.raises(ErroPonte, match="obrigatórios"):
+    with pytest.raises(ErroPonte, match="required"):
         core.request_review(con, wt, "g1", "resumo", "  ", agora=T0)
 
 
 def test_review_recusa_branch_protegido_e_de_integracao(con, repo):
     fase(con, "a")
     git(repo, "checkout", "-q", "integ")
-    with pytest.raises(ErroPonte, match="protegido ou de integração"):
+    with pytest.raises(ErroPonte, match="protected or integration"):
         core.request_review(con, repo, "g1", "r", "ok", agora=T0)
     git(repo, "checkout", "-q", "main")
-    with pytest.raises(ErroPonte, match="protegido"):
+    with pytest.raises(ErroPonte, match="protected"):
         core.request_review(con, repo, "g1", "r", "ok", agora=T0)
 
 
@@ -166,7 +166,7 @@ def test_review_recusa_arquivo_fora_do_escopo(con, repo):
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "permitido/ok.txt")
     commitar(wt, "intruso.txt")
-    with pytest.raises(ErroPonte, match=r"fora do escopo.*intruso.txt"):
+    with pytest.raises(ErroPonte, match=r"outside the phase's scope.*intruso.txt"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
 
 
@@ -186,7 +186,7 @@ def test_review_recusa_git_mv_de_fora_do_escopo_para_dentro(con, repo):
     (wt / "src").mkdir()
     git(wt, "mv", "docs/x.md", "src/x.md")
     git(wt, "commit", "-q", "-m", "move")
-    with pytest.raises(ErroPonte, match=r"fora do escopo.*docs/x\.md"):
+    with pytest.raises(ErroPonte, match=r"outside the phase's scope.*docs/x\.md"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
 
 
@@ -227,7 +227,7 @@ def test_review_recusa_agente_que_nao_reservou_a_fase(con, repo):
     core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "a.txt")
-    with pytest.raises(ErroPonte, match="reservada para g1"):
+    with pytest.raises(ErroPonte, match="reserved for g1"):
         core.request_review(con, wt, "g2", "r", "ok", agora=T0)
 
 
@@ -265,10 +265,10 @@ def test_fase_critica_por_caminho_exige_user_ok_para_o_merge(con, repo):
 def test_revisor_igual_ao_autor_e_recusado_e_claim_e_atomico(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
-    with pytest.raises(ErroPonte, match="não pode ser o autor"):
+    with pytest.raises(ErroPonte, match="cannot be the phase's author"):
         core.claim_review(con, "g1", r["review"], T0)
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="não está disponível"):
+    with pytest.raises(ErroPonte, match="is not available"):
         core.claim_review(con, "c2", r["review"], T0)
     # a reserva do revisor expira e outro revisor pode assumir
     core.claim_review(con, "c2", r["review"], T0 + core.CLAIM_REVIEW_S + 1)
@@ -286,7 +286,7 @@ def test_merge_nao_verificado_e_recusado(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="não é ancestral de origin/integ"):
+    with pytest.raises(ErroPonte, match="is not an ancestor of origin/integ"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) == "IN_REVIEW"
 
@@ -299,7 +299,7 @@ def test_merge_em_staging_nao_conta_a_base_da_fase_e_a_integ(con, repo):
     git(repo, "merge", "--no-ff", "-q", "-m", "m", "feat/t-a")
     git(repo, "push", "-q", "origin", "staging")
     git(repo, "checkout", "-q", "main")
-    with pytest.raises(ErroPonte, match="não é ancestral"):
+    with pytest.raises(ErroPonte, match="is not an ancestor"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
 
 
@@ -307,17 +307,17 @@ def test_veredito_e_validado(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="inválido"):
+    with pytest.raises(ErroPonte, match="invalid"):
         core.submit_review(con, repo, "c1", r["review"], "talvez", agora=T0)
     with pytest.raises(ErroPonte, match="findings"):
         core.submit_review(con, repo, "c1", r["review"], "changes_requested", agora=T0)
-    with pytest.raises(ErroPonte, match=r"sem: expected, line"):
+    with pytest.raises(ErroPonte, match=r"is missing: expected, line"):
         core.submit_review(
             con, repo, "c1", r["review"], "changes_requested",
             findings=[{"file": "a", "problem": "p"}], agora=T0)  # fmt: skip
     with pytest.raises(ErroPonte, match="notes"):
         core.submit_review(con, repo, "c1", r["review"], "blocked", agora=T0)
-    with pytest.raises(ErroPonte, match="não está assumido por g9"):
+    with pytest.raises(ErroPonte, match="is not claimed by g9"):
         core.submit_review(con, repo, "g9", r["review"], "blocked", notes="x", agora=T0)
 
 
@@ -391,8 +391,8 @@ def test_fila_traz_uma_fase_por_raia_e_so_as_vagas_livres(con):
     fila = core.ready_work(con, "g1", T0)
     assert ids(fila) == ["a1", "b1", "c1"]  # uma por raia, no máximo 3 (limite de agentes)
     motivos = {x["fase"]: x["motivo"] for x in fila["aguardando"]}
-    assert motivos["a2"] == "mesma raia A de a1"
-    assert motivos["d1"].startswith("sem vaga")
+    assert motivos["a2"] == "same lane A as a1"
+    assert motivos["d1"].startswith("no slot")
 
 
 def test_fila_respeita_as_vagas_quando_ja_ha_agentes_ativos(con, repo):
@@ -430,9 +430,9 @@ def test_approved_so_promove_para_merged_pelo_mesmo_revisor(con, repo):
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
-    with pytest.raises(ErroPonte, match="não está assumido"):
+    with pytest.raises(ErroPonte, match="is not claimed"):
         core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0)
-    with pytest.raises(ErroPonte, match="não está assumido"):
+    with pytest.raises(ErroPonte, match="is not claimed"):
         core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
 
 
@@ -450,9 +450,9 @@ def test_changes_requested_vira_merged_quando_o_git_confirma_o_merge(con, repo):
         findings=[{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}],
         agora=T0,
     )
-    with pytest.raises(ErroPonte, match=r"merge|ancestral"):  # ainda não mesclado: o git manda
+    with pytest.raises(ErroPonte, match=r"merge|ancestor"):  # ainda não mesclado: o git manda
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 5)
-    with pytest.raises(ErroPonte, match="não está assumido"):
+    with pytest.raises(ErroPonte, match="is not claimed"):
         core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0 + 5)
     mesclar(repo, "feat/t-a")
     core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 10**6)
@@ -488,7 +488,7 @@ def test_teto_de_rodadas_recusa_o_review_e_liberar_rodada_abre_mais_uma(con, rep
         devolver(con, repo, wt, r["review"])
         if _ < Config().max_rodadas - 1:
             r = core.request_review(con, wt, "g1", "r", "t", agora=T0)
-    with pytest.raises(ErroPonte, match="teto de 3 devoluções"):
+    with pytest.raises(ErroPonte, match="limit of 3 returns"):
         core.request_review(con, wt, "g1", "r", "t", agora=T0)
     assert core.liberar_rodada(con, "a")["teto"] == 4
     assert core.request_review(con, wt, "g1", "r", "t", agora=T0)["review"]
@@ -498,10 +498,10 @@ def test_approved_recusa_achado_grave_e_aceita_menor(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="approved recusado"):
+    with pytest.raises(ErroPonte, match="approved refused"):
         core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
                            findings=[{**ACHADO, "severity": "IMPORTANTE"}])  # fmt: skip
-    with pytest.raises(ErroPonte, match="severity 'X' inválida"):
+    with pytest.raises(ErroPonte, match="invalid severity 'X'"):
         core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
                            findings=[{**ACHADO, "severity": "X"}])  # fmt: skip
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,

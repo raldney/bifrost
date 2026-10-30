@@ -70,7 +70,7 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
         return v, w
 
     v, w = conversar(repo, tmp_path / "s.db", "g1", roteiro)
-    assert v.is_error and "veredito 'talvez' inválido" in v.content[0].text
+    assert v.is_error and "invalid verdict 'talvez'" in v.content[0].text
     assert w.is_error and "what deve ser 'inbox', 'fila' ou 'reviews'" in w.content[0].text
 
 
@@ -78,9 +78,9 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
 
 
 def test_erro_ponte_tem_codigo_e_a_mensagem_continua_igual():
-    assert str(ErroPonte("x")) == "x" and ErroPonte("x").codigo == "ERRO_PONTE"
-    e = ErroPonte("y", codigo="FASE_BLOQUEADA")
-    assert str(e) == "y" and e.codigo == "FASE_BLOQUEADA"
+    assert str(ErroPonte("x")) == "x" and ErroPonte("x").codigo == "PONTE_ERROR"
+    e = ErroPonte("y", codigo="PHASE_BLOCKED")
+    assert str(e) == "y" and e.codigo == "PHASE_BLOCKED"
 
 
 def _banco(repo, tmp_path, *fases):
@@ -123,13 +123,13 @@ def _iniciar_e_commitar(repo, db, agent, fid, arquivo):
 def test_codigo_fase_inexistente(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "zzz"})
-    _recusou(r, "FASE_INEXISTENTE", "fase 'zzz' não existe")
+    _recusou(r, "PHASE_NOT_FOUND", "phase 'zzz' does not exist")
 
 
 def test_codigo_fase_bloqueada(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"), fase_dict("b", blocked_by=["a"]))
     r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "b"})
-    _recusou(r, "FASE_BLOQUEADA", "não está destravada: aguarda a")
+    _recusou(r, "PHASE_BLOCKED", "is not unblocked: waits for a")
 
 
 def test_codigo_limite_de_agentes(repo, tmp_path):
@@ -137,28 +137,28 @@ def test_codigo_limite_de_agentes(repo, tmp_path):
     _config(repo, "limite_agentes = 1\n")
     _chamar(repo, db, "g1", "start_phase", {"phase_id": "a"})
     r = _chamar(repo, db, "g2", "start_phase", {"phase_id": "b"})
-    _recusou(r, "LIMITE_AGENTES", "limite de 1 agentes")
+    _recusou(r, "AGENT_LIMIT", "limit of 1 agents")
 
 
 def test_codigo_fase_reservada_para_outro_agente(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "a.txt")
     r = _chamar(repo, db, "g2", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
-    _recusou(r, "FASE_RESERVADA_OUTRO_AGENTE", "está reservada para g1, não para g2")
+    _recusou(r, "PHASE_RESERVED_BY_OTHER_AGENT", "is reserved for g1, not for g2")
 
 
 def test_codigo_escopo_violado(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "fora.txt")
     r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
-    _recusou(r, "ESCOPO_VIOLADO", "arquivos fora do escopo (touches) da fase: fora.txt")
+    _recusou(r, "SCOPE_VIOLATION", "files outside the phase's scope (touches): fora.txt")
 
 
 def test_codigo_touches_vazio(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a", touches=[]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "x.txt")
     r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
-    _recusou(r, "TOUCHES_VAZIO", "não declara `touches`")
+    _recusou(r, "TOUCHES_EMPTY", "does not declare `touches`")
 
 
 @pytest.fixture
@@ -172,7 +172,7 @@ def review_pendente(repo, tmp_path):
 def test_codigo_revisor_igual_ao_autor(repo, tmp_path, review_pendente):
     db, rid = review_pendente
     r = _chamar(repo, db, "g1", "claim_review", {"review_id": rid})
-    _recusou(r, "REVISOR_IGUAL_AUTOR", "o revisor não pode ser o autor da fase")
+    _recusou(r, "REVIEWER_IS_AUTHOR", "the reviewer cannot be the phase's author")
 
 
 def test_codigo_review_nao_assumido(repo, tmp_path, review_pendente):
@@ -180,34 +180,34 @@ def test_codigo_review_nao_assumido(repo, tmp_path, review_pendente):
     r = _chamar(
         repo, db, "c1", "submit_review", {"review_id": rid, "verdict": "blocked", "notes": "n"}
     )
-    _recusou(r, "REVIEW_NAO_ASSUMIDO", f"o review {rid} não está assumido por c1")
+    _recusou(r, "REVIEW_NOT_CLAIMED", f"review {rid} is not claimed by c1")
 
 
 def test_codigo_veredito_invalido_e_review_inexistente(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"))
     v = _chamar(repo, db, "c1", "submit_review", {"review_id": 1, "verdict": "talvez"})
-    _recusou(v, "VEREDITO_INVALIDO", "veredito 'talvez' inválido")
+    _recusou(v, "VERDICT_INVALID", "invalid verdict 'talvez'")
     n = _chamar(repo, db, "c1", "claim_review", {"review_id": 99})
-    _recusou(n, "REVIEW_INEXISTENTE", "review 99 não existe")
+    _recusou(n, "REVIEW_NOT_FOUND", "review 99 does not exist")
 
 
 def test_codigo_ack_sem_veredito(repo, tmp_path, review_pendente):
     db, rid = review_pendente
     r = _chamar(repo, db, "g1", "ack", {"review_id": rid})
-    _recusou(r, "SEM_VEREDITO_PARA_CONFIRMAR", "não há veredito")
+    _recusou(r, "NO_VERDICT_TO_ACK", "there is no verdict")
 
 
 def test_codigo_config_invalida(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"))
     _config(repo, "limite_agentes = 0\n")
     r = _chamar(repo, db, "g1", "ready_work", {})
-    _recusou(r, "CONFIG_INVALIDA", "limite_agentes")
+    _recusou(r, "CONFIG_INVALID", "limite_agentes")
 
 
 def test_codigo_wait_for_parametro_invalido(repo, tmp_path):
     db = _banco(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "wait_for", {"what": "nada"})
-    _recusou(r, "PARAMETRO_INVALIDO", "what deve ser 'inbox', 'fila' ou 'reviews'")
+    _recusou(r, "PARAMETER_INVALID", "what deve ser 'inbox', 'fila' ou 'reviews'")
 
 
 def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
@@ -228,7 +228,7 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
             await s.initialize()
             return await s.call_tool("status", {})
 
-    _recusou(asyncio.run(rodar()), "AMBIENTE_NAO_CONFIGURADO", "PONTE_REPO e PONTE_AGENT")
+    _recusou(asyncio.run(rodar()), "ENVIRONMENT_NOT_CONFIGURED", "PONTE_REPO e PONTE_AGENT")
 
 
 # ── prompt e resources somente leitura ────────────────────────────────────────────────────
@@ -283,7 +283,7 @@ def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path)
         return erro, inicio
 
     erro, fila = conversar(repo, db, "g1", roteiro)
-    assert "fase 'zzz' não existe" in erro and [x["fase"] for x in fila] == ["a"]
+    assert "phase 'zzz' does not exist" in erro and [x["fase"] for x in fila] == ["a"]
 
 
 # ── outputSchema nas ferramentas de retorno estável ───────────────────────────────────────

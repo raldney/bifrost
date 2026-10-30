@@ -40,7 +40,7 @@ def test_seed_status_e_export(repo, tmp_path, capsys):
 def test_erro_vira_codigo_1_e_mensagem_no_stderr(repo, tmp_path, capsys):
     arq = seed_json(tmp_path, [fase("a", blocked_by=["z"])])
     assert rodar(repo, tmp_path / "s.db", "seed", arq) == 1
-    assert "depende de 'z'" in capsys.readouterr().err
+    assert "depends on 'z'" in capsys.readouterr().err
 
 
 def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypatch):

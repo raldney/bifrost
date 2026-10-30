@@ -115,7 +115,7 @@ def test_trava_do_core_chega_ao_cliente_como_erro_legivel(repo, tmp_path):
 
     r = conversar(repo, db, "g1", roteiro)
     assert r.is_error is True
-    assert "protegido ou de integração" in r.content[0].text
+    assert "protected or integration" in r.content[0].text
 
 
 def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):

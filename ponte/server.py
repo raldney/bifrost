@@ -63,7 +63,7 @@ def _estado() -> Generator[tuple[Connection, Path, str]]:
         if not repo or not agent:
             raise core.ErroPonte(
                 "defina PONTE_REPO e PONTE_AGENT na configuração do cliente MCP",
-                codigo="AMBIENTE_NAO_CONFIGURADO",
+                codigo="ENVIRONMENT_NOT_CONFIGURED",
             )
         caminho = Path(repo).resolve()
         con = core.abrir(os.environ.get("PONTE_DB") or core.caminho_estado(caminho))
@@ -375,7 +375,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
         longas (30 s). Só consulta; nunca renova reserva nem assume nada."""
         if what not in ("inbox", "fila", "reviews"):
             raise ToolError(
-                _com_codigo("PARAMETRO_INVALIDO", "what deve ser 'inbox', 'fila' ou 'reviews'")
+                _com_codigo("PARAMETER_INVALID", "what deve ser 'inbox', 'fila' ou 'reviews'")
             )
         limite = time.time() + max(1, min(timeout_s, 25))
         with _estado() as (con, repo, agent):

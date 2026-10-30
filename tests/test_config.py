@@ -152,7 +152,7 @@ def test_branch_protegido_configurado_bloqueia_o_pedido_de_review(con, repo):
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, "a.txt")
     cfg = config.Config(branches_protegidas=frozenset({"feat/t-a"}))
-    with pytest.raises(ErroPonte, match="protegido"):
+    with pytest.raises(ErroPonte, match="protected"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
 
 
@@ -182,7 +182,7 @@ def test_limite_agentes_barra_start_phase_alem_do_teto(con, repo):
     fase(con, "b", touches=["b/**"])
     cfg = config.Config(limite_agentes=1)
     core.start_phase(con, repo, "g1", "a", agora=T0, config=cfg)
-    with pytest.raises(ErroPonte, match="limite de 1 agentes"):
+    with pytest.raises(ErroPonte, match="limit of 1 agents"):
         core.start_phase(con, repo, "g2", "b", agora=T0, config=cfg)
 
 
@@ -205,7 +205,7 @@ def _devolver(con, repo, cfg, rodadas):
 def test_max_rodadas_configurado_barra_no_teto(con, repo):
     cfg = config.Config(max_rodadas=1)
     wt = _devolver(con, repo, cfg, 1)
-    with pytest.raises(ErroPonte, match="teto de 1 devoluções"):
+    with pytest.raises(ErroPonte, match="limit of 1 returns"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
 
 

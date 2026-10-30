@@ -1,11 +1,12 @@
-"""Núcleo do ponte: grafo de fases, reviews e travas de git, sem dependência do SDK MCP.
+"""ponte core: phase graph, reviews and git guards, with no dependency on the MCP SDK.
 
-Tudo recebe a conexão SQLite e, quando precisa de git, o caminho do repositório alvo. O estado vive
-fora do repositório (`caminho_estado`). `agora` (epoch, em segundos) é injetável para os testes.
+Everything takes the SQLite connection and, when it needs git, the path of the target repository.
+The state lives outside the repository (`caminho_estado`). `agora` (epoch, in seconds) can be
+injected for tests.
 
-Papéis: quem implementa pede review (`request_review`); outro agente o assume (`claim_review`) e
-decide (`submit_review`). O ponte não chama LLM nenhum: é um banco mais regras determinísticas que
-respondem "o que está destravado agora" (`ready_work`).
+Roles: whoever implements asks for a review (`request_review`); another agent claims it
+(`claim_review`) and decides (`submit_review`). ponte never calls an LLM: it is a database plus
+deterministic rules that answer "what is unblocked right now" (`ready_work`).
 """
 
 import hashlib
@@ -30,7 +31,7 @@ VEREDITOS = frozenset({"approved", "merged", "changes_requested", "blocked"})
 SEVERIDADES = frozenset({"BLOQUEANTE", "IMPORTANTE", "MENOR"})
 GRAVES = frozenset({"BLOQUEANTE", "IMPORTANTE"})
 STATUS_ATIVOS = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
-SESSAO_VENCIDA_S = 90  # sem batimento por tanto tempo, a sessão do agente é dada como perdida
+SESSAO_VENCIDA_S = 90  # with no heartbeat for this long, the agent's session is considered lost
 
 ESQUEMA = """
 CREATE TABLE IF NOT EXISTS phases (
@@ -93,9 +94,9 @@ CREATE TABLE IF NOT EXISTS events (
 
 
 def _identidade_repo(repo: Path) -> str:
-    """`<nome>-<hash>`: o hash vem do diretório git COMUM (o mesmo para o checkout principal e para
-    todos os worktrees), então dois repositórios com o mesmo nome em pastas diferentes não dividem o
-    banco, e um worktree usa o mesmo banco do repositório dele."""
+    """`<name>-<hash>`: the hash comes from the COMMON git directory (the same for the main checkout
+    and for every worktree), so two repositories with the same name in different folders do not
+    share a database, and a worktree uses the same database as its repository."""
     r = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
@@ -107,8 +108,8 @@ def _identidade_repo(repo: Path) -> str:
 
 
 def caminho_estado(repo: Path) -> Path:
-    """`~/.local/state/ponte/<nome>-<hash>/state.db`: fora da árvore, igual para todos os worktrees
-    do repositório e sem versionar."""
+    """`~/.local/state/ponte/<name>-<hash>/state.db`: outside the tree, the same for every worktree
+    of the repository and never versioned."""
     return Path.home() / ".local" / "state" / "ponte" / _identidade_repo(repo) / "state.db"
 
 
@@ -125,7 +126,7 @@ def abrir(caminho: Path | str) -> sqlite3.Connection:
 
 
 def _migrar(con: sqlite3.Connection) -> None:
-    """Colunas novas em bancos já existentes (o `CREATE TABLE IF NOT EXISTS` não as acrescenta)."""
+    """New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them)."""
     colunas = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
     if "extra_rounds" not in colunas:
         con.execute("ALTER TABLE phases ADD COLUMN extra_rounds INTEGER NOT NULL DEFAULT 0")
@@ -133,7 +134,7 @@ def _migrar(con: sqlite3.Connection) -> None:
 
 @contextmanager
 def transacao(con: sqlite3.Connection) -> Generator[None]:
-    """Transação que já trava a escrita (dois agentes não vencem a mesma disputa)."""
+    """Transaction that already locks writes (two agents cannot win the same race)."""
     con.execute("BEGIN IMMEDIATE")
     try:
         yield
@@ -159,7 +160,7 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
         check=False,
     )
     if check and r.returncode != 0:
-        raise ErroPonte(f"git {' '.join(args)} falhou: {(r.stderr or r.stdout).strip()}")
+        raise ErroPonte(f"git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()}")
     return r
 
 
@@ -167,7 +168,9 @@ def _ref_base(cwd: Path, base_branch: str) -> str:
     for ref in (f"origin/{base_branch}", base_branch):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
-    raise ErroPonte(f"base '{base_branch}' não existe (nem origin/{base_branch}) neste repositório")
+    raise ErroPonte(
+        f"base '{base_branch}' does not exist (nor origin/{base_branch}) in this repository"
+    )
 
 
 def _prefixo(padrao: str) -> str:
@@ -183,18 +186,18 @@ def _sobrepoe(a: Iterable[str], b: Iterable[str]) -> bool:
     )
 
 
-# ── fases e arestas ──────────────────────────────────────────────────────────────────────────
+# ── phases and edges ──────────────────────────────────────────────────────────────────────────
 
 
 def _fase(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row:
     f = con.execute("SELECT * FROM phases WHERE id=?", (fase_id,)).fetchone()
     if f is None:
-        raise ErroPonte(f"fase '{fase_id}' não existe", codigo="FASE_INEXISTENTE")
+        raise ErroPonte(f"phase '{fase_id}' does not exist", codigo="PHASE_NOT_FOUND")
     return f
 
 
 def _alcanca(con: sqlite3.Connection, origem: str, alvo: str) -> bool:
-    """Existe caminho `origem -> ... -> alvo` pelas arestas (quem bloqueia -> quem é bloqueado)?"""
+    """Is there a path `origem -> ... -> alvo` along the edges (blocker -> blocked)?"""
     visto: set[str] = set()
     pilha = [origem]
     while pilha:
@@ -229,15 +232,15 @@ def upsert_phase(  # noqa: PLR0913
     touches: Iterable[str] = (),
     blocked_by: Iterable[str] = (),
 ) -> None:
-    """Cadastra ou atualiza uma fase e as suas dependências (`blocked_by`). O estado (iniciada,
-    mesclada, reserva) nunca é tocado por um upsert. Ciclos são recusados."""
+    """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
+    merged, claim) is never touched by an upsert. Cycles are refused."""
     blocked_by = list(blocked_by)
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
     with transacao(con):
         for b in blocked_by:
             _fase(con, b)
             if b == id or _alcanca(con, id, b):
-                raise ErroPonte(f"ciclo: '{b}' já depende de '{id}'", codigo="CICLO_DE_FASES")
+                raise ErroPonte(f"cycle: '{b}' already depends on '{id}'", codigo="PHASE_CYCLE")
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
                                    critical, lane, touches, branch, base_branch)
@@ -264,9 +267,9 @@ def _ultimo_review(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row | None:
 
 
 def status_da_fase(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> str:
-    """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (aprovada, esperando o merge do
-    dono; segura a raia e os arquivos), BLOCKED, ABANDONED (reserva vencida) ou MERGED. Derivado,
-    nunca gravado: não há estado duplicado entre `phases` e `reviews`."""
+    """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (approved, waiting for the owner's
+    merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim) or MERGED. Derived,
+    never stored: there is no duplicated state between `phases` and `reviews`."""
     agora = _agora(agora)
     f = _fase(con, fase_id)
     if f["merged_sha"]:
@@ -301,12 +304,12 @@ def _bloqueadores_pendentes(con: sqlite3.Connection, fase_id: str, agora: float)
 
 
 def bloqueios(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> list[str]:
-    """Ids das dependências da fase que ainda não estão mescladas."""
+    """Ids of the phase's dependencies that are not merged yet."""
     return _bloqueadores_pendentes(con, fase_id, _agora(agora))
 
 
 def _conflito(con: sqlite3.Connection, fase: sqlite3.Row, agora: float) -> str | None:
-    """Raia ou arquivos já em uso por uma fase ativa (as UT da mesma raia não rodam juntas)."""
+    """Lane or files already in use by an active phase (units in the same lane do not run together)."""
     meus = json.loads(fase["touches"])
     for outra in _fases(con):
         if (
@@ -315,9 +318,9 @@ def _conflito(con: sqlite3.Connection, fase: sqlite3.Row, agora: float) -> str |
         ):
             continue
         if fase["lane"] and fase["lane"] == outra["lane"]:
-            return f"raia {fase['lane']} ocupada por {outra['id']}"
+            return f"lane {fase['lane']} occupied by {outra['id']}"
         if _sobrepoe(meus, json.loads(outra["touches"])):
-            return f"arquivos em disputa com {outra['id']}"
+            return f"files contested with {outra['id']}"
     return None
 
 
@@ -326,7 +329,7 @@ def _ativas(con: sqlite3.Connection, agora: float) -> list[str]:
 
 
 def _cfg(config: Config | None) -> Config:
-    """A configuração do repositório; sem ela, os padrões genéricos."""
+    """The repository configuration; without it, the generic defaults."""
     return config or Config()
 
 
@@ -335,16 +338,16 @@ def _motivo_inelegivel(
 ) -> str | None:
     pend = _bloqueadores_pendentes(con, fase["id"], agora)
     if pend:
-        return "aguarda " + ", ".join(pend)
+        return "waits for " + ", ".join(pend)
     if (c := _conflito(con, fase, agora)) is not None:
         return c
     if len(_ativas(con, agora)) >= limite:
-        return f"limite de {limite} agentes em paralelo"
+        return f"limit of {limite} agents in parallel"
     return None
 
 
 def _renovar(con: sqlite3.Connection, agent: str, agora: float) -> None:
-    """Cada chamada do agente renova a reserva das fases dele que ainda estão de pé."""
+    """Every call from the agent renews the claim on its phases that are still standing."""
     con.execute(
         "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL"
         " AND lease_until>=?",
@@ -355,17 +358,19 @@ def _renovar(con: sqlite3.Connection, agent: str, agora: float) -> None:
 def _limitar_candidatas(
     candidatas: list[dict[str, Any]], lanes: dict[str, str | None], vagas: int
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Das fases que podem começar, só uma por raia (as da mesma raia não rodam juntas) e no máximo
-    as vagas livres de agente. As demais viram `aguardando`, com o motivo."""
+    """Of the phases that can start, only one per lane (those in the same lane do not run together)
+    and at most the free agent slots. The rest become `aguardando`, with the reason."""
     fila: list[dict[str, Any]] = []
     adiadas: list[dict[str, str]] = []
     raias: dict[str, str] = {}
     for c in candidatas:
         raia = lanes[c["fase"]]
         if raia and raia in raias:
-            adiadas.append({"fase": c["fase"], "motivo": f"mesma raia {raia} de {raias[raia]}"})
+            adiadas.append({"fase": c["fase"], "motivo": f"same lane {raia} as {raias[raia]}"})
         elif len(fila) >= vagas:
-            adiadas.append({"fase": c["fase"], "motivo": f"sem vaga: cabem mais {vagas} agente(s)"})
+            adiadas.append(
+                {"fase": c["fase"], "motivo": f"no slot: room for {vagas} more agent(s)"}
+            )
         else:
             fila.append(c)
             if raia:
@@ -381,10 +386,10 @@ def ready_work(
     renovar: bool = True,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Fila do agente: P1 corrigir o que o revisor devolveu; P2 iniciar fase destravada (todas as
-    dependências MERGED, sem disputa de raia ou de arquivos). A P2 traz no máximo uma fase por raia
-    e só as vagas que ainda cabem no limite de agentes em paralelo. `renovar=False` só consulta
-    (quem espera por fora não pode manter vivas as fases de outro agente)."""
+    """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase (all
+    dependencies MERGED, no lane or file contention). P2 brings at most one phase per lane and only
+    the slots that still fit under the limit of parallel agents. `renovar=False` only reads (whoever
+    waits from outside must not keep another agent's phases alive)."""
     agora = _agora(agora)
     limite = _cfg(config).limite_agentes
     if renovar:
@@ -436,8 +441,8 @@ def start_phase(  # noqa: PLR0913
     fetch: bool = True,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Reserva a fase e cria o worktree `<repo>/.claude/worktrees/<branch>` a partir da base dela
-    (não da branch padrão do repositório). Devolve as variáveis de isolamento do agente."""
+    """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
+    (not from the repository's default branch). Returns the agent's isolation variables."""
     agora = _agora(agora)
     limite = _cfg(config).limite_agentes
     with transacao(con):
@@ -445,13 +450,13 @@ def start_phase(  # noqa: PLR0913
         st = status_da_fase(con, fase_id, agora)
         if st not in ("OPEN", "ABANDONED"):
             raise ErroPonte(
-                f"fase '{fase_id}' está {st}; só OPEN ou ABANDONED pode ser iniciada",
-                codigo="FASE_STATUS_INVALIDO",
+                f"phase '{fase_id}' is {st}; only OPEN or ABANDONED can be started",
+                codigo="PHASE_STATUS_INVALID",
             )
         motivo = _motivo_inelegivel(con, f, agora, limite)
         if motivo is not None:
-            codigo = "LIMITE_AGENTES" if motivo.startswith("limite de ") else "FASE_BLOQUEADA"
-            raise ErroPonte(f"fase '{fase_id}' não está destravada: {motivo}", codigo=codigo)
+            codigo = "AGENT_LIMIT" if motivo.startswith("limit of ") else "PHASE_BLOCKED"
+            raise ErroPonte(f"phase '{fase_id}' is not unblocked: {motivo}", codigo=codigo)
         anterior = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"])
         con.execute(
             "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
@@ -460,8 +465,8 @@ def start_phase(  # noqa: PLR0913
     try:
         destino, reaproveitado, aviso = _preparar_worktree(repo, f, fetch)
     except BaseException:
-        # o git falhou depois de a reserva ser gravada: devolve a fase ao estado de antes, para a
-        # raia e a vaga de agente não ficarem presas até a reserva expirar
+        # git failed after the claim was stored: put the phase back as it was, so the lane and the
+        # agent slot are not stuck until the claim expires
         con.execute(
             "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?"
             " WHERE id=? AND claimed_by=?",
@@ -488,13 +493,13 @@ def start_phase(  # noqa: PLR0913
 
 
 def _preparar_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
-    """Cria (ou reaproveita) o worktree da fase. O fetch que falha não impede o trabalho, mas vira
-    aviso: o branch nasce da referência local da base, que pode estar atrás do remoto."""
+    """Creates (or reuses) the phase's worktree. A failing fetch does not stop the work, but becomes
+    a warning: the branch is created from the local ref of the base, which may be behind the remote."""
     aviso = None
     if fetch and (erro := _atualizar_base(repo, f["base_branch"])) is not None:
         aviso = (
-            f"fetch de origin/{f['base_branch']} falhou ({erro}); o branch usa a referência local, "
-            "que pode estar desatualizada"
+            f"fetch of origin/{f['base_branch']} failed ({erro}); the branch uses the local ref, "
+            "which may be out of date"
         )
     destino = repo / ".claude" / "worktrees" / _nome_worktree(f["branch"])
     reaproveitado = destino.exists()
@@ -515,25 +520,27 @@ def _fase_do_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
     f = con.execute("SELECT * FROM phases WHERE branch=?", (branch,)).fetchone()
     if f is None:
         raise ErroPonte(
-            f"o branch '{branch}' não é de nenhuma fase cadastrada", codigo="BRANCH_SEM_FASE"
+            f"branch '{branch}' does not belong to any registered phase",
+            codigo="BRANCH_WITHOUT_PHASE",
         )
     return f
 
 
 def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
-    """Recusa `touches` vazio (salvo `touches_vazio = "livre"`) e arquivos fora do `touches`."""
+    """Refuses empty `touches` (unless `touches_vazio = "livre"`) and files outside `touches`."""
     escopo = json.loads(f["touches"])
     if not escopo and arquivos and cfg.touches_vazio == "recusar":
         raise ErroPonte(
-            f"a fase '{f['id']}' não declara `touches` e o review tem arquivos alterados: sem "
-            "escopo declarado, qualquer mudança passaria. Declare `toca` na ficha da fase ou, no "
-            '.ponte/config.toml do repo, use touches_vazio = "livre" para liberar',
-            codigo="TOUCHES_VAZIO",
+            f"phase '{f['id']}' does not declare `touches` and the review has changed files: with no "
+            "declared scope, any change would pass. Declare `toca` in the phase's ficha or, in the "
+            'repo\'s .ponte/config.toml, set touches_vazio = "livre" to allow it',
+            codigo="TOUCHES_EMPTY",
         )
     fora = [a for a in arquivos if escopo and not any(casa(a, p) for p in escopo)]
     if fora:
         raise ErroPonte(
-            "arquivos fora do escopo (touches) da fase: " + ", ".join(fora), codigo="ESCOPO_VIOLADO"
+            "files outside the phase's scope (touches): " + ", ".join(fora),
+            codigo="SCOPE_VIOLATION",
         )
 
 
@@ -547,27 +554,27 @@ def request_review(  # noqa: PLR0913
     agora: float | None = None,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Abre (ou substitui, na mesma rodada) o review da fase do branch atual. Recusa: árvore suja,
-    zero commits sobre a base, branch protegido ou de integração, arquivos fora do `touches`."""
+    """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses: dirty
+    tree, zero commits over the base, protected or integration branch, files outside `touches`."""
     agora = _agora(agora)
     cfg = _cfg(config)
     if not summary.strip() or not tests.strip():
         raise ErroPonte(
-            "summary e tests são obrigatórios (tests: comandos rodados e resultado)",
-            codigo="REVIEW_DADOS_OBRIGATORIOS",
+            "summary and tests are required (tests: commands run and their result)",
+            codigo="REVIEW_DATA_REQUIRED",
         )
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     bases = {r["base_branch"] for r in _fases(con)}
     if branch in cfg.branches_protegidas or branch in bases:
         raise ErroPonte(
-            f"'{branch}' é branch protegido ou de integração; peça review do branch da fase",
-            codigo="BRANCH_PROTEGIDO",
+            f"'{branch}' is a protected or integration branch; ask for a review of the phase's branch",
+            codigo="BRANCH_PROTECTED",
         )
     f = _fase_do_branch(con, branch)
     if f["claimed_by"] != agent:
         raise ErroPonte(
-            f"a fase '{f['id']}' está reservada para {f['claimed_by']}, não para {agent}",
-            codigo="FASE_RESERVADA_OUTRO_AGENTE",
+            f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
+            codigo="PHASE_RESERVED_BY_OTHER_AGENT",
         )
     devolvidas = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
@@ -575,19 +582,23 @@ def request_review(  # noqa: PLR0913
     if devolvidas >= cfg.max_rodadas + f["extra_rounds"]:
         teto = cfg.max_rodadas + f["extra_rounds"]
         raise ErroPonte(
-            f"teto de {teto} devoluções atingido em '{f['id']}': pare e "
-            f"relate ao dono; ele libera mais uma com `ponte liberar-rodada {f['id']}`",
-            codigo="TETO_DEVOLUCOES",
+            f"limit of {teto} returns reached in '{f['id']}': stop and "
+            f"report to the owner; they can allow one more with `ponte liberar-rodada {f['id']}`",
+            codigo="RETURN_LIMIT_REACHED",
         )
     sujo = _git(cwd, "status", "--porcelain").stdout.strip()
     if sujo:
-        raise ErroPonte("há arquivos sem commit; commite no branch antes do review:\n" + sujo)
+        raise ErroPonte(
+            "there are uncommitted files; commit to the branch before the review:\n" + sujo
+        )
     ref = _ref_base(cwd, f["base_branch"])
     commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
     if commits == 0:
-        raise ErroPonte(f"0 commits em {ref}..HEAD: não há nada para revisar")
+        raise ErroPonte(f"0 commits in {ref}..HEAD: nothing to review")
     saida = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
-    arquivos = [a for a in saida.split("\0") if a]  # -z: sem aspas nem quebra em espaço/acento
+    arquivos = [
+        a for a in saida.split("\0") if a
+    ]  # -z: no quoting and no splitting on spaces/accents
     _checar_escopo(f, arquivos, cfg)
     critica = f["critical"] or any(cfg.e_critico(a) for a in arquivos)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
@@ -602,9 +613,9 @@ def request_review(  # noqa: PLR0913
         ).fetchone()
         if pend is not None and pend["status"] == "CLAIMED" and (pend["claim_until"] or 0) >= agora:
             raise ErroPonte(
-                f"o review {pend['id']} está sendo revisado por {pend['claimed_by']}; "
-                "aguarde o veredito (ou a reserva do revisor expirar) antes de pedir de novo",
-                codigo="REVIEW_EM_ANDAMENTO",
+                f"review {pend['id']} is being reviewed by {pend['claimed_by']}; "
+                "wait for the verdict (or for the reviewer's claim to expire) before asking again",
+                codigo="REVIEW_IN_PROGRESS",
             )
         if pend is not None:
             con.execute(
@@ -628,7 +639,7 @@ def request_review(  # noqa: PLR0913
 
 
 def list_pending(con: sqlite3.Connection, agora: float | None = None) -> list[dict[str, Any]]:
-    """Reviews esperando revisor (PENDING, ou assumidos com a reserva vencida). Só o resumo."""
+    """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only."""
     agora = _agora(agora)
     linhas = con.execute(
         """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
@@ -650,21 +661,23 @@ def list_pending(con: sqlite3.Connection, agora: float | None = None) -> list[di
 def claim_review(
     con: sqlite3.Connection, agent: str, review_id: int, agora: float | None = None
 ) -> None:
-    """Assume o review de forma atômica; recusa quando o revisor é o autor."""
+    """Claims the review atomically; refuses when the reviewer is the author."""
     agora = _agora(agora)
     with transacao(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
-            raise ErroPonte(f"review {review_id} não existe", codigo="REVIEW_INEXISTENTE")
+            raise ErroPonte(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
         if r["implemented_by"] == agent:
-            raise ErroPonte("o revisor não pode ser o autor da fase", codigo="REVISOR_IGUAL_AUTOR")
+            raise ErroPonte(
+                "the reviewer cannot be the phase's author", codigo="REVIEWER_IS_AUTHOR"
+            )
         livre = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < agora
         )
         if not livre:
             raise ErroPonte(
-                f"review {review_id} não está disponível (já assumido ou decidido)",
-                codigo="REVIEW_INDISPONIVEL",
+                f"review {review_id} is not available (already claimed or decided)",
+                codigo="REVIEW_UNAVAILABLE",
             )
         con.execute(
             "UPDATE reviews SET status='CLAIMED', claimed_by=?, claim_until=? WHERE id=?",
@@ -676,7 +689,7 @@ def claim_review(
 def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     if not findings:
         raise ErroPonte(
-            "changes_requested exige `findings` não vazio", codigo="FINDINGS_OBRIGATORIOS"
+            "changes_requested requires non-empty `findings`", codigo="FINDINGS_REQUIRED"
         )
     return _checar_achados(findings)
 
@@ -686,19 +699,19 @@ def _checar_achados(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
         faltam = {"file", "line", "problem", "expected"} - set(a)
         if faltam:
             raise ErroPonte(
-                f"finding {i} sem: {', '.join(sorted(faltam))}", codigo="FINDING_INCOMPLETO"
+                f"finding {i} is missing: {', '.join(sorted(faltam))}", codigo="FINDING_INCOMPLETE"
             )
         sev = a.get("severity")
         if sev is not None and sev not in SEVERIDADES:
             raise ErroPonte(
-                f"finding {i}: severity '{sev}' inválida; use {sorted(SEVERIDADES)}",
-                codigo="SEVERIDADE_INVALIDA",
+                f"finding {i}: invalid severity '{sev}'; use {sorted(SEVERIDADES)}",
+                codigo="SEVERITY_INVALID",
             )
     return findings
 
 
 def severidade_do_achado(a: dict[str, Any]) -> str:
-    """O campo `severity`; sem ele, o prefixo `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` do problema."""
+    """The `severity` field; without it, the `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` prefix of the problem."""
     if a.get("severity") in SEVERIDADES:
         return str(a["severity"])
     prefixo = str(a.get("problem", "")).split(":", 1)[0].strip().upper()
@@ -706,25 +719,27 @@ def severidade_do_achado(a: dict[str, Any]) -> str:
 
 
 def _atualizar_base(repo: Path, base_branch: str) -> str | None:
-    """`git fetch` da base. Devolve a mensagem de erro, ou None se deu certo."""
+    """`git fetch` of the base. Returns the error message, or None on success."""
     r = _git(repo, "fetch", "-q", "origin", base_branch, check=False)
-    return None if r.returncode == 0 else (r.stderr or r.stdout).strip() or "falha sem mensagem"
+    return (
+        None if r.returncode == 0 else (r.stderr or r.stdout).strip() or "failure with no message"
+    )
 
 
 def _verificar_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> None:
-    """Falha fechada: se o fetch foi pedido e falhou, não confirma o merge contra uma referência
-    local que pode estar velha. Quem quer a referência local pede `fetch=False` de propósito."""
+    """Fail closed: if the fetch was requested and failed, do not confirm the merge against a local
+    ref that may be stale. Whoever wants the local ref asks for `fetch=False` on purpose."""
     if fetch and (erro := _atualizar_base(repo, base_branch)) is not None:
         raise ErroPonte(
-            f"não consegui atualizar origin/{base_branch} ({erro}); o merge não pode ser "
-            "verificado contra uma referência local possivelmente desatualizada",
-            codigo="MERGE_NAO_VERIFICADO",
+            f"could not update origin/{base_branch} ({erro}); the merge cannot be "
+            "verified against a possibly stale local ref",
+            codigo="MERGE_NOT_VERIFIED",
         )
     ref = _ref_base(repo, base_branch)
     if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
         raise ErroPonte(
-            f"{head_sha[:8]} não é ancestral de {ref}: o merge não foi verificado",
-            codigo="MERGE_NAO_VERIFICADO",
+            f"{head_sha[:8]} is not an ancestor of {ref}: the merge was not verified",
+            codigo="MERGE_NOT_VERIFIED",
         )
 
 
@@ -738,7 +753,7 @@ def _checar_veredito(  # noqa: PLR0913
     user_ok: bool,
     fetch: bool,
 ) -> list[dict[str, Any]]:
-    """Exigências de cada veredito; devolve os achados a gravar (vazio se não houver)."""
+    """Requirements of each verdict; returns the findings to store (empty if there are none)."""
     if verdict == "changes_requested":
         return _validar_achados(findings)
     if verdict == "approved":
@@ -746,18 +761,18 @@ def _checar_veredito(  # noqa: PLR0913
         graves = [a for a in achados if severidade_do_achado(a) in GRAVES]
         if graves:
             raise ErroPonte(
-                f"approved recusado: {len(graves)} achado(s) BLOQUEANTE/IMPORTANTE em aberto; "
-                "use changes_requested ou rebaixe a severidade",
-                codigo="APPROVED_COM_ACHADO_GRAVE",
+                f"approved refused: {len(graves)} open BLOQUEANTE/IMPORTANTE finding(s); "
+                "use changes_requested or lower the severity",
+                codigo="APPROVED_WITH_SEVERE_FINDING",
             )
         return achados
     if verdict == "blocked" and not notes.strip():
-        raise ErroPonte("blocked exige `notes` com o motivo", codigo="BLOCKED_SEM_NOTAS")
+        raise ErroPonte("blocked requires `notes` with the reason", codigo="BLOCKED_WITHOUT_NOTES")
     if verdict == "merged":
         if r["criticality"] == "critica" and not user_ok:
             raise ErroPonte(
-                "fase crítica: o merge exige user_ok=true (ok do usuário)",
-                codigo="FASE_CRITICA_SEM_USER_OK",
+                "critical phase: the merge requires user_ok=true (the user's go-ahead)",
+                codigo="CRITICAL_PHASE_WITHOUT_USER_OK",
             )
         _verificar_merge(repo, f["base_branch"], r["head_sha"], fetch)
     return []
@@ -776,26 +791,27 @@ def submit_review(  # noqa: PLR0913
     fetch: bool = True,
     agora: float | None = None,
 ) -> dict[str, Any]:
-    """Grava o veredito. `approved` avisa o autor que o review passou e que só falta o merge do
-    dono (a fase segura a raia até lá); depois do merge o mesmo revisor grava `merged`. `merged` só
-    vale se o head da fase já for ancestral do branch BASE dela (não de outro branch de integração),
-    e fase crítica exige `user_ok`. `changes_requested` exige achados
-    estruturados (file, line, problem, expected); `blocked` exige notas.
+    """Stores the verdict. `approved` tells the author the review passed and that only the owner's
+    merge is missing (the phase holds the lane until then); after the merge the same reviewer
+    stores `merged`. `merged` only holds if the phase's head is already an ancestor of ITS BASE
+    branch (not of another integration branch), and a critical phase requires `user_ok`.
+    `changes_requested` requires structured findings (file, line, problem, expected); `blocked`
+    requires notes.
 
-    O git é conferido fora da transação, mas a gravação só acontece se o review continuar exatamente
-    como foi validado: assumido por este revisor, com a reserva ainda valendo e o mesmo head_sha. Se
-    mudou (novo pedido, outro revisor, reserva vencida), nada é gravado."""
+    git is checked outside the transaction, but the write only happens if the review is still
+    exactly as it was validated: claimed by this reviewer, with the claim still valid and the same
+    head_sha. If it changed (new request, another reviewer, expired claim), nothing is written."""
     agora = _agora(agora)
     if verdict not in VEREDITOS:
         raise ErroPonte(
-            f"veredito '{verdict}' inválido; use {sorted(VEREDITOS)}", codigo="VEREDITO_INVALIDO"
+            f"invalid verdict '{verdict}'; use {sorted(VEREDITOS)}", codigo="VERDICT_INVALID"
         )
     r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
-        raise ErroPonte(f"review {review_id} não existe", codigo="REVIEW_INEXISTENTE")
-    # approved -> merged: o mesmo revisor fecha o ciclo depois do merge do dono (reserva vencida)
-    # o mesmo vale para changes_requested quando outro caminho corrigiu e mesclou sem novo pedido:
-    # o git (ancestral do BASE) e o `user_ok` das fases críticas seguem conferidos em
+        raise ErroPonte(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
+    # approved -> merged: the same reviewer closes the cycle after the owner's merge (expired claim)
+    # the same goes for changes_requested when another path fixed it and merged without a new
+    # request: git (ancestor of BASE) and the critical phases' `user_ok` are still checked in
     # _checar_veredito
     promove = (
         verdict == "merged"
@@ -806,12 +822,12 @@ def submit_review(  # noqa: PLR0913
         r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None
     ):
         raise ErroPonte(
-            f"o review {review_id} não está assumido por {agent}", codigo="REVIEW_NAO_ASSUMIDO"
+            f"review {review_id} is not claimed by {agent}", codigo="REVIEW_NOT_CLAIMED"
         )
     if not promove and (r["claim_until"] or 0) < agora:
         raise ErroPonte(
-            f"a reserva do review {review_id} expirou; assuma de novo para decidir",
-            codigo="RESERVA_EXPIRADA",
+            f"the claim on review {review_id} expired; claim it again to decide",
+            codigo="CLAIM_EXPIRED",
         )
     f = _fase(con, r["phase_id"])
     achados = _checar_veredito(r, f, repo, verdict, notes, findings, user_ok, fetch)
@@ -829,9 +845,9 @@ def submit_review(  # noqa: PLR0913
         ).rowcount
         if gravados == 0:
             raise ErroPonte(
-                f"o review {review_id} mudou desde que foi validado (novo pedido, outro revisor ou "
-                "reserva vencida); nada foi gravado. Releia com list_pending e assuma de novo",
-                codigo="REVIEW_MUDOU",
+                f"review {review_id} changed since it was validated (new request, another reviewer "
+                "or expired claim); nothing was stored. Re-read with list_pending and claim it again",
+                codigo="REVIEW_CHANGED",
             )
         if verdict == "merged":
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
@@ -842,9 +858,9 @@ def submit_review(  # noqa: PLR0913
 def inbox(
     con: sqlite3.Connection, agent: str, agora: float | None = None, *, renovar: bool = True
 ) -> list[dict[str, Any]]:
-    """Vereditos ainda não lidos. A leitura não os remove: só o `ack` (a mensagem não some se a
-    sessão cair no meio). `renovar=False` consulta sem tocar na reserva do agente (quem espera por
-    fora, como o `ponte wait`, não pode manter vivas as fases de outro)."""
+    """Verdicts not yet read. Reading does not remove them: only `ack` does (the message does not
+    vanish if the session drops midway). `renovar=False` reads without touching the agent's claim
+    (whoever waits from outside, like `ponte wait`, must not keep another agent's phases alive)."""
     if renovar:
         _renovar(con, agent, _agora(agora))
     linhas = con.execute(
@@ -866,13 +882,13 @@ def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
     ).rowcount
     if n == 0:
         raise ErroPonte(
-            f"não há veredito do review {review_id} para {agent} confirmar",
-            codigo="SEM_VEREDITO_PARA_CONFIRMAR",
+            f"there is no verdict on review {review_id} for {agent} to acknowledge",
+            codigo="NO_VERDICT_TO_ACK",
         )
 
 
 def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any]:
-    """Visão geral para o usuário (`ponte status`)."""
+    """Overview for the user (`ponte status`)."""
     agora = _agora(agora)
     fases = [
         {"id": f["id"], "status": status_da_fase(con, f["id"], agora), "lane": f["lane"],
@@ -888,8 +904,8 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
 def ficha_da_fase(
     con: sqlite3.Connection, fase_id: str, agora: float | None = None
 ) -> dict[str, Any]:
-    """A ficha de uma fase (leitura pura): o que foi cadastrado, o status derivado e as
-    dependências ainda abertas. Quem não existe é recusado como em qualquer outra operação."""
+    """A phase's card (pure read): what was registered, the derived status and the dependencies
+    still open. A phase that does not exist is refused like in any other operation."""
     agora = _agora(agora)
     f = _fase(con, fase_id)
     return {
@@ -905,7 +921,7 @@ def ficha_da_fase(
 def liberar_rodada(
     con: sqlite3.Connection, fase_id: str, n: int = 1, *, config: Config | None = None
 ) -> dict[str, Any]:
-    """O dono autoriza `n` devoluções a mais na fase (passou do teto de `max_rodadas`)."""
+    """The owner allows `n` more returns on the phase (it went over the `max_rodadas` limit)."""
     _fase(con, fase_id)
     con.execute("UPDATE phases SET extra_rounds = extra_rounds + ? WHERE id=?", (n, fase_id))
     f = _fase(con, fase_id)
@@ -913,7 +929,7 @@ def liberar_rodada(
 
 
 def stats(con: sqlite3.Connection) -> dict[str, Any]:
-    """Números por agente (quem implementou): fases, reviews, devoluções, achados por severidade."""
+    """Numbers per agent (who implemented): phases, reviews, returns, findings by severity."""
     agentes: dict[str, dict[str, Any]] = {}
     for r in con.execute("SELECT * FROM reviews ORDER BY id").fetchall():
         a = agentes.setdefault(
@@ -943,14 +959,14 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
     return saida
 
 
-# ── administração: merge já feito, exportação e seed ─────────────────────────────────────────
+# ── administration: merge already done, export and seed ─────────────────────────────────────────
 
 
 def mark_merged(
     con: sqlite3.Connection, repo: Path, fase_id: str, sha: str, *, fetch: bool = True
 ) -> None:
-    """Marca a fase como mesclada (fases que já entraram na base antes do ponte existir). O SHA só
-    vale se for ancestral da base da fase: o mesmo teste do `submit_review(merged)`."""
+    """Marks the phase as merged (phases that entered the base before ponte existed). The SHA only
+    counts if it is an ancestor of the phase's base: the same test as `submit_review(merged)`."""
     f = _fase(con, fase_id)
     _verificar_merge(repo, f["base_branch"], sha, fetch)
     with transacao(con):
@@ -958,8 +974,8 @@ def mark_merged(
 
 
 def exportar(con: sqlite3.Connection, agora: float | None = None) -> list[dict[str, Any]]:
-    """Uma linha por fase (JSON serializável) para leitura humana ou commit voluntário. Nunca é lido
-    de volta: o banco é a única fonte da verdade."""
+    """One row per phase (JSON serializable) for human reading or a voluntary commit. Never read
+    back: the database is the only source of truth."""
     agora = _agora(agora)
     saida: list[dict[str, Any]] = []
     for f in _fases(con):
@@ -994,25 +1010,23 @@ _CAMPOS_SEED = frozenset(
 def semear(
     con: sqlite3.Connection, repo: Path, fases: list[dict[str, Any]], *, fetch: bool = True
 ) -> dict[str, Any]:
-    """Cadastra um conjunto de fases (em ordem topológica, porque o upsert exige que a dependência
-    já exista) e marca como mescladas as que trazem `merged_sha`, verificando no git.
-    Idempotente."""
+    """Registers a set of phases (in topological order, because the upsert requires the dependency
+    to already exist) and marks as merged those carrying `merged_sha`, verifying in git.
+    Idempotent."""
     por_id = {f["id"]: f for f in fases}
     for f in fases:
         extras = set(f) - _CAMPOS_SEED
         if extras:
-            raise ErroPonte(f"fase '{f['id']}' com campo desconhecido: {', '.join(sorted(extras))}")
+            raise ErroPonte(f"phase '{f['id']}' has unknown field: {', '.join(sorted(extras))}")
         for b in f.get("blocked_by", []):
             if b not in por_id:
-                raise ErroPonte(f"fase '{f['id']}' depende de '{b}', que não está no seed")
+                raise ErroPonte(f"phase '{f['id']}' depends on '{b}', which is not in the seed")
     feitas: list[str] = []
     pendentes = list(fases)
     while pendentes:
         prontas = [f for f in pendentes if all(b in feitas for b in f.get("blocked_by", []))]
         if not prontas:
-            raise ErroPonte(
-                "ciclo entre as fases do seed: " + ", ".join(f["id"] for f in pendentes)
-            )
+            raise ErroPonte("cycle among the seed phases: " + ", ".join(f["id"] for f in pendentes))
         for f in prontas:
             dados = {k: v for k, v in f.items() if k not in ("merged_sha", "id")}
             upsert_phase(con, f["id"], **dados)
@@ -1026,7 +1040,7 @@ def semear(
     return {"fases": len(fases), "mescladas_verificadas": marcadas}
 
 
-# ── presença e eventos ───────────────────────────────────────────────────────────────────────
+# ── presence and events ───────────────────────────────────────────────────────────────────────
 
 
 def _evento(
@@ -1037,7 +1051,7 @@ def _evento(
     agora: float | None = None,
     **dados: Any,
 ) -> None:
-    """Registra um fato para `ponte watch` e para auditoria. Nunca é lido de volta pelas regras."""
+    """Records a fact for `ponte watch` and for auditing. Never read back by the rules."""
     con.execute(
         "INSERT INTO events (ts, kind, agent, ref, data) VALUES (?,?,?,?,?)",
         (_agora(agora), kind, agent, ref, json.dumps(dados, ensure_ascii=False)),
@@ -1066,7 +1080,7 @@ def agent_connect(  # noqa: PLR0913
     client: str | None = None,
     agora: float | None = None,
 ) -> str:
-    """Abre uma sessão do agente (o servidor MCP chama ao subir) e devolve o id dela."""
+    """Opens an agent session (the MCP server calls this on startup) and returns its id."""
     agora = _agora(agora)
     sessao = uuid.uuid4().hex[:12]
     with transacao(con):
@@ -1080,9 +1094,9 @@ def agent_connect(  # noqa: PLR0913
 
 
 def agent_heartbeat(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
-    """Sinal de vida da sessão. Enquanto o servidor MCP do agente bate ponto, as fases que ele
-    reservou continuam dele: quem passa mais de 30 min implementando, sem chamar nenhuma ferramenta,
-    não pode ser dado como sumido. Se a sessão cair, os batimentos param e a reserva expira."""
+    """Session heartbeat. While the agent's MCP server keeps beating, the phases it claimed stay
+    its own: someone who spends more than 30 min implementing, without calling any tool, cannot be
+    taken as gone. If the session drops, the heartbeats stop and the claim expires."""
     agora = _agora(agora)
     r = con.execute(
         "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (sessao,)
@@ -1097,7 +1111,7 @@ def agent_heartbeat(con: sqlite3.Connection, sessao: str, agora: float | None = 
 
 
 def agent_touch(con: sqlite3.Connection, agent: str, agora: float | None = None) -> None:
-    """Toda chamada de ferramenta também conta como sinal de vida do agente."""
+    """Every tool call also counts as a sign of life from the agent."""
     con.execute(
         "UPDATE agents SET last_seen=? WHERE agent=? AND ended_at IS NULL", (_agora(agora), agent)
     )
@@ -1131,8 +1145,9 @@ def agents_online(
     vencida_s: float = SESSAO_VENCIDA_S,
     verificar_pid: bool = True,
 ) -> list[dict[str, Any]]:
-    """Agentes conectados agora. Sessão sem batimento por `vencida_s`, ou cujo processo morreu, é
-    encerrada aqui mesmo e vira o evento `agent_lost` (o servidor caiu sem se despedir)."""
+    """Agents connected right now. A session with no heartbeat for `vencida_s`, or whose process
+    died, is closed right here and becomes the `agent_lost` event (the server went down without
+    saying goodbye)."""
     agora = _agora(agora)
     online: list[dict[str, Any]] = []
     abertas = con.execute(
