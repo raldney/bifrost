@@ -27,6 +27,24 @@ compilador PJC (branch de integração, raias, escopo por fase, limite de agente
 
 ---
 
+## Começar rápido: `init`, `guard` e `install-hook`
+
+Guia curto em inglês: [docs/quickstart.md](docs/quickstart.md).
+
+- **`ponte init`** (dentro do repositório alvo, ou `--repo`): cria `.ponte/config.toml` com todas as chaves
+  comentadas e os padrões, acrescenta `.claude/worktrees/` ao `.gitignore` (sem duplicar) e avisa, sem falhar,
+  se não houver `origin`. Idempotente: não sobrescreve o config existente (`--force` refaz). Não registra
+  clientes MCP: isso é do `ponte connect`. Termina listando os próximos passos (`connect`, `plan sync`, `doctor`).
+- **`ponte guard`**: roda num worktree de fase e recusa (saída 1, listando os arquivos e citando a fase) o commit
+  com arquivo em stage fora do `touches`, com o mesmo casamento de padrão e a mesma regra de `touches_vazio` do
+  `request_review`. Branch que não é de nenhuma fase: sai 0 sem fazer nada.
+- **`ponte install-hook`**: grava o `pre-commit` (no diretório de hooks do git comum, que os worktrees
+  compartilham) chamando `ponte guard`. Marcado com um comentário-assinatura; é idempotente e **recusa** sobrescrever
+  um `pre-commit` que não seja do ponte (chame `ponte guard` dentro dele). O hook aponta para o `bin/ponte` desta
+  instalação. `git commit --no-verify` o contorna: o `request_review` continua sendo a trava final.
+
+---
+
 ## 1. Como funciona, em uma figura
 
 Quatro papéis. Os dois primeiros são agentes; os outros dois são você.
