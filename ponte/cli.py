@@ -154,6 +154,7 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
     registrar(f"plan {args.acao}: {len(fichas)} unidades no plano")
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
+        apagadas: list[str] | None = None
         if args.prune:  # antes do sync: o sync recria as dependências do que sobrou
             apagadas = plano.podar(con, fichas)
             registrar(f"plan sync: podadas {len(apagadas)} fases fora do plano {apagadas or ''}")
@@ -166,7 +167,7 @@ def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any
             comum=Path(args.dir) / cfg.comum,
             config=cfg,
         )
-        if args.prune:
+        if apagadas is not None:
             resumo["podadas"] = apagadas
         if args.plan:
             resumo["plano_atualizado"] = plano.gravar_tabela(
@@ -318,11 +319,6 @@ def _estado(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
     novos = estado.importar(con, arquivo)
     registrar(f"state: importado de {arquivo}: {novos}")
     return novos
-
-
-def _servicos(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    """plan e memória: comandos que trabalham sobre o banco e o repositório."""
-    return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
 
 
 def _executar(args: argparse.Namespace) -> Any:  # noqa: C901

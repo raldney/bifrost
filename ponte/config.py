@@ -6,9 +6,10 @@ e o arquivo; nunca se ignora em silêncio.
 
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ponte.erros import ErroPonte
 
@@ -58,9 +59,11 @@ def _texto(chave: str, valor: Any) -> str:
 
 
 def _lista(chave: str, valor: Any) -> list[str]:
-    if not isinstance(valor, list) or not all(isinstance(x, str) for x in valor):
-        raise ValueError(f"'{chave}' deve ser uma lista de textos, veio {valor!r}")
-    return valor
+    if isinstance(valor, list):
+        itens = cast(list[Any], valor)  # só se confere o tipo de cada item logo abaixo
+        if all(isinstance(x, str) for x in itens):
+            return [x for x in itens if isinstance(x, str)]
+    raise ValueError(f"'{chave}' deve ser uma lista de textos, veio {valor!r}")
 
 
 def _itens(chave: str, valor: Any) -> list[str]:
@@ -97,9 +100,17 @@ def _touches_vazio(chave: str, valor: Any) -> str:
     return str(valor)
 
 
-_LEITORES: dict[str, Any] = {
-    "criticos": lambda k, v: tuple(_itens(k, v)),
-    "branches_protegidas": lambda k, v: frozenset(_itens(k, v)),
+def _tupla_de_itens(chave: str, valor: Any) -> tuple[str, ...]:
+    return tuple(_itens(chave, valor))
+
+
+def _conjunto_de_itens(chave: str, valor: Any) -> frozenset[str]:
+    return frozenset(_itens(chave, valor))
+
+
+_LEITORES: dict[str, Callable[[str, Any], Any]] = {
+    "criticos": _tupla_de_itens,
+    "branches_protegidas": _conjunto_de_itens,
     "integrar": _caminho_relativo,
     "fichas_glob": _texto,
     "specs_glob": _texto,

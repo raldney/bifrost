@@ -14,6 +14,7 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, cast
 
 from ponte.log import registrar
 
@@ -96,7 +97,7 @@ def arquivo_opencode() -> Path:
     return base / "opencode" / "opencode.json"
 
 
-def _ler_opencode(arquivo: Path) -> dict:
+def _ler_opencode(arquivo: Path) -> dict[str, Any]:
     if not arquivo.exists():
         return {"$schema": "https://opencode.ai/config.json"}
     try:
@@ -105,10 +106,10 @@ def _ler_opencode(arquivo: Path) -> dict:
         raise ValueError(f"{arquivo} não é JSON puro ({e}); registre à mão") from e
     if not isinstance(dado, dict):
         raise ValueError(f"{arquivo} não é um objeto JSON")
-    return dado
+    return cast(dict[str, Any], dado)  # objeto JSON: as chaves são sempre texto
 
 
-def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict:
+def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict[str, Any]:
     return {
         "type": "local",
         "command": [str(lancador)],
@@ -118,7 +119,7 @@ def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict:
     }
 
 
-def _gravar_opencode(arquivo: Path, dado: dict) -> None:
+def _gravar_opencode(arquivo: Path, dado: dict[str, Any]) -> None:
     """Escreve com cópia `.ponte.bak` do arquivo anterior (uma vez), sem tocar no resto."""
     arquivo.parent.mkdir(parents=True, exist_ok=True)
     bak = arquivo.with_name(arquivo.name + ".ponte.bak")
@@ -280,10 +281,12 @@ def desconectar(
 def _registrado(cliente: str, repo: Path, executar: Executar) -> Verificacao:
     if cliente == "opencode":
         try:
-            entrada = _ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME)
+            entrada: dict[str, Any] = (
+                _ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME) or {}
+            )
         except ValueError as e:
             return Verificacao("opencode: registro", False, str(e)[:120])
-        env = (entrada or {}).get("environment", {})
+        env: dict[str, Any] = entrada.get("environment", {})
         ok = bool(entrada) and env.get("PONTE_REPO") == str(repo)
         dica = "" if ok else "ponte connect --client opencode"
         if entrada and not ok:

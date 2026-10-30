@@ -21,7 +21,7 @@ import json
 import os
 import subprocess
 import time
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Sized
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from sqlite3 import Connection
@@ -150,11 +150,26 @@ def _versao_do_codigo() -> str:
 def _resumo(valor: Any) -> str:
     """Uma linha do que a ferramenta devolveu, para o log (sem despejar o conteúdo inteiro)."""
     if isinstance(valor, dict):
-        partes = []
-        for k, v in valor.items():
-            partes.append(f"{k}={len(v)} itens" if isinstance(v, (list, dict)) else f"{k}={v}")
+        campos = cast(dict[str, Any], valor)  # retorno de ferramenta: chaves de texto
+        partes: list[str] = []
+        for k, v in campos.items():
+            if isinstance(v, (list, dict)):
+                # v é list/dict de conteúdo desconhecido; só o tamanho interessa
+                partes.append(f"{k}={len(cast(Sized, v))} itens")
+            else:
+                partes.append(f"{k}={v}")
         return ", ".join(partes)[:200]
     return str(valor)[:200]
+
+
+def _avisar(r: Any) -> Any:
+    """Aviso de servidor desatualizado no retorno (dict ganha a chave, texto ganha a nota)."""
+    if isinstance(r, dict):
+        corpo = cast(dict[str, Any], r)  # retorno de ferramenta: chaves de texto
+        return {**corpo, "aviso": _AVISO_REINICIAR}
+    if isinstance(r, str):
+        return f"{r}\n\nAVISO: {_AVISO_REINICIAR}"
+    return r
 
 
 def _com_log(server: MCPServer) -> None:
@@ -173,17 +188,12 @@ def _com_log(server: MCPServer) -> None:
                 quem = os.environ.get("PONTE_AGENT", "?")
                 registrar(f"{fn.__name__}({_resumo(kw) if kw else ''})", quem=f"mcp[{quem}]")
                 try:
-                    r = fn(*args, **kw)
+                    r: Any = fn(*args, **kw)
                 except Exception as e:
                     registrar(f"  {fn.__name__} FALHOU: {e}", quem=f"mcp[{quem}]")
                     raise
                 registrar(f"  {fn.__name__} -> {_resumo(r)}", quem=f"mcp[{quem}]")
-                if _codigo_mudou():
-                    if isinstance(r, dict):
-                        r = {**r, "aviso": _AVISO_REINICIAR}
-                    elif isinstance(r, str):
-                        r = f"{r}\n\nAVISO: {_AVISO_REINICIAR}"
-                return r
+                return _avisar(r) if _codigo_mudou() else r
 
             return deco(chamada)
 

@@ -56,7 +56,7 @@ def importar(con: sqlite3.Connection, arquivo: Path) -> dict[str, int]:
         raise core.ErroPonte(f"{arquivo} não existe")
     novos = {"phase": 0, "edge": 0, "review": 0, "merged_sha": 0}
     linhas = [json.loads(x) for x in arquivo.read_text(encoding="utf-8").splitlines() if x.strip()]
-    with core._tx(con):
+    with core.transacao(con):
         for ordem in ("phase", "edge", "review"):
             for d in (x for x in linhas if x["t"] == ordem):
                 d = {k: v for k, v in d.items() if k != "t"}

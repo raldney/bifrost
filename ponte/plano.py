@@ -211,7 +211,8 @@ def sincronizar(  # noqa: PLR0913
         for r in con.execute("SELECT DISTINCT to_id FROM edges")
     }  # fmt: skip
     resumo = core.semear(con, repo, dados, fetch=False)
-    novas, mudadas = [], []
+    novas: list[str] = []
+    mudadas: list[str] = []
     for d in dados:
         ja = antes.get(d["id"])
         if ja is None:
@@ -236,7 +237,7 @@ def podar(con: sqlite3.Connection, fichas: list[Ficha], agora: float | None = No
     no_plano = {f.id for f in fichas}
     prefixos = {f.id.partition("-")[0] for f in fichas}
     apagadas: list[str] = []
-    with core._tx(con):
+    with core.transacao(con):
         for r in con.execute("SELECT id, plan, merged_sha FROM phases").fetchall():
             if r["plan"] not in prefixos or r["id"] in no_plano or r["merged_sha"]:
                 continue

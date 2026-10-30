@@ -132,7 +132,7 @@ def _migrar(con: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _tx(con: sqlite3.Connection) -> Generator[None]:
+def transacao(con: sqlite3.Connection) -> Generator[None]:
     """Transação que já trava a escrita (dois agentes não vencem a mesma disputa)."""
     con.execute("BEGIN IMMEDIATE")
     try:
@@ -233,7 +233,7 @@ def upsert_phase(  # noqa: PLR0913
     mesclada, reserva) nunca é tocado por um upsert. Ciclos são recusados."""
     blocked_by = list(blocked_by)
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
-    with _tx(con):
+    with transacao(con):
         for b in blocked_by:
             _fase(con, b)
             if b == id or _alcanca(con, id, b):
@@ -440,7 +440,7 @@ def start_phase(  # noqa: PLR0913
     (não da branch padrão do repositório). Devolve as variáveis de isolamento do agente."""
     agora = _agora(agora)
     limite = _cfg(config).limite_agentes
-    with _tx(con):
+    with transacao(con):
         f = _fase(con, fase_id)
         st = status_da_fase(con, fase_id, agora)
         if st not in ("OPEN", "ABANDONED"):
@@ -594,7 +594,7 @@ def request_review(  # noqa: PLR0913
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
     dados = (head, summary.strip(), tests.strip(), json.dumps(arquivos), commits, stat,
              "critica" if critica else "normal")  # fmt: skip
-    with _tx(con):
+    with transacao(con):
         pend = con.execute(
             "SELECT id, status, claimed_by, claim_until FROM reviews"
             " WHERE phase_id=? AND verdict IS NULL",
@@ -652,7 +652,7 @@ def claim_review(
 ) -> None:
     """Assume o review de forma atômica; recusa quando o revisor é o autor."""
     agora = _agora(agora)
-    with _tx(con):
+    with transacao(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
             raise ErroPonte(f"review {review_id} não existe", codigo="REVIEW_INEXISTENTE")
@@ -815,7 +815,7 @@ def submit_review(  # noqa: PLR0913
         )
     f = _fase(con, r["phase_id"])
     achados = _checar_veredito(r, f, repo, verdict, notes, findings, user_ok, fetch)
-    with _tx(con):
+    with transacao(con):
         condicao = (
             "verdict IN ('approved','changes_requested')"
             if promove
@@ -953,7 +953,7 @@ def mark_merged(
     vale se for ancestral da base da fase: o mesmo teste do `submit_review(merged)`."""
     f = _fase(con, fase_id)
     _verificar_merge(repo, f["base_branch"], sha, fetch)
-    with _tx(con):
+    with transacao(con):
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, fase_id))
 
 
@@ -1069,7 +1069,7 @@ def agent_connect(  # noqa: PLR0913
     """Abre uma sessão do agente (o servidor MCP chama ao subir) e devolve o id dela."""
     agora = _agora(agora)
     sessao = uuid.uuid4().hex[:12]
-    with _tx(con):
+    with transacao(con):
         con.execute(
             "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
             " VALUES (?,?,?,?,?,?,?)",
@@ -1105,7 +1105,7 @@ def agent_touch(con: sqlite3.Connection, agent: str, agora: float | None = None)
 
 def agent_disconnect(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
     agora = _agora(agora)
-    with _tx(con):
+    with transacao(con):
         r = con.execute(
             "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (sessao,)
         ).fetchone()
@@ -1141,7 +1141,7 @@ def agents_online(
     for r in abertas:
         perdida = r["last_seen"] < agora - vencida_s or (verificar_pid and not _pid_vivo(r["pid"]))
         if perdida:
-            with _tx(con):
+            with transacao(con):
                 con.execute(
                     "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
                     (r["last_seen"], r["session"]),
