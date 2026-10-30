@@ -403,6 +403,21 @@ unblock the following ones. If the `fetch` fails, ponte **also refuses** (it doe
 local ref that may be stale). Without network, and only if the local ref is trustworthy, the CLI accepts
 `submit ... --sem-fetch`.
 
+#### Merging with `ponte merge <phase>`
+
+**Agents do not merge; the owner commands it.** `ponte merge <phase>` refuses unless stdin and stdout are an
+interactive terminal and the person types the phase id. Without a terminal it fails with `MERGE_NEEDS_OWNER`: run
+the command yourself in your own terminal. This applies to every phase; a critical one additionally requires
+`--user-ok`.
+
+Contract with the integration script (`integrar` or `--script`): after the confirmation, `ponte merge` runs it with
+the environment variable `PONTE_MERGE_CONFIRMADO=<phase_id>:<review_id>` (for example `pjc-3.5:60`), besides the
+usual arguments. The script should refuse to run without a value consistent with its own arguments. It also records
+a `merge_confirmed` event (shown by `ponte watch` as `<system user> owner confirmed merge of <phase>`).
+
+This is an obstacle against naive automation, **not a security boundary**: every agent runs as the same system user
+and can set the variable by hand (see §10 and SECURITY.md).
+
 ### 6.4 Critical phase
 
 If the phase touches `backend/migrations/`, `.github/workflows/`, `Dockerfile` or `backend/server.py` (or has
@@ -550,6 +565,7 @@ Everything below only adds: tool names and return fields are the same as ever.
 | `FINDINGS_REQUIRED` / `FINDING_INCOMPLETE` / `SEVERITY_INVALID` | findings missing, missing a required field or with an invalid severity |
 | `APPROVED_WITH_SEVERE_FINDING` / `BLOCKED_WITHOUT_NOTES` | `approved` with a severe finding / `blocked` without `notes` |
 | `CRITICAL_PHASE_WITHOUT_USER_OK` | critical-phase merge without the owner's go-ahead |
+| `MERGE_NEEDS_OWNER` | `ponte merge` without an interactive terminal (only the owner merges) |
 | `MERGE_NOT_VERIFIED` | the head is not in the base or the fetch failed |
 | `NO_VERDICT_TO_ACK` | `ack` without a verdict |
 | `PHASE_CYCLE` | circular dependency in `upsert_phase` |

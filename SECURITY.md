@@ -37,6 +37,9 @@ Out of scope (ponte cannot defend against these):
 - **Human OK on critical phases:** approving or merging a critical phase requires an interactive
   terminal and the phase id typed by the person. This stops agents that call the CLI without a
   terminal; it does not stop a same-user process that fakes one.
+- **Owner-only `ponte merge`:** any phase needs an interactive terminal and the typed phase id
+  (`MERGE_NEEDS_OWNER` otherwise), and the script gets `PONTE_MERGE_CONFIRMADO`. This blocks naive
+  automation, not a same-user process that sets the variable or runs `git merge` itself.
 
 ## Known limit: self-declared identity
 
