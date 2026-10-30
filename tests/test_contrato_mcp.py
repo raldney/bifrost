@@ -284,3 +284,45 @@ def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path)
 
     erro, fila = conversar(repo, db, "g1", roteiro)
     assert "fase 'zzz' não existe" in erro and [x["fase"] for x in fila] == ["a"]
+
+
+# ── outputSchema nas ferramentas de retorno estável ───────────────────────────────────────
+
+SAIDAS = {
+    "ack": {"review", "confirmado"},
+    "claim_review": {"review", "assumido_por"},
+    "remember": {"id"},
+    "inbox": {"mensagens"},
+    "agents": {"online"},
+    "list_pending": {"reviews"},
+    "wait_for": {"achou", "dados"},
+    "status": {"mescladas", "fases"},
+}
+
+
+def test_ferramentas_de_retorno_estavel_declaram_output_schema(repo, tmp_path):
+    tools = _tools(repo, tmp_path)
+    for nome, chaves in SAIDAS.items():
+        esquema = tools[nome].output_schema
+        assert esquema is not None and set(esquema["properties"]) == chaves, nome
+        assert set(esquema["required"]) == chaves, nome
+    # as de forma variável seguem com o esquema genérico (objeto aberto)
+    assert "properties" not in tools["ready_work"].output_schema
+
+
+def test_chave_extra_do_aviso_de_servidor_desatualizado_continua_no_retorno(
+    repo, tmp_path, monkeypatch
+):
+    import asyncio
+
+    from ponte import server
+
+    db = _banco(repo, tmp_path, fase_dict("a"))
+    monkeypatch.setenv("PONTE_REPO", str(repo))
+    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("PONTE_AGENT", "g1")
+    monkeypatch.setattr(server, "_codigo_mudou", lambda: True)
+    r = asyncio.run(server.criar_servidor().call_tool("status", {}))
+    assert r.structured_content is not None
+    assert "reinicie a sessão" in r.structured_content["aviso"]
+    assert r.structured_content["mescladas"] == "0/1"

@@ -25,14 +25,14 @@ from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from sqlite3 import Connection
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict, cast
 
 import anyio
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.types import ToolAnnotations
-from pydantic import Field
-from pydantic.config import JsonDict
+from pydantic import Field, with_config
+from pydantic.config import ConfigDict, JsonDict
 
 from ponte import config, core, memoria
 from ponte.log import registrar
@@ -223,6 +223,56 @@ _ACHADO: JsonDict = {
 Achado = Annotated[dict[str, Any], Field(json_schema_extra=_ACHADO)]
 Achados = list[Achado] | None
 
+# Retornos de forma estável viram TypedDict: o SDK publica o `outputSchema` e o valor devolvido
+# continua sendo o mesmo dict. `extra="allow"` mantém chaves a mais (o `aviso` de servidor
+# desatualizado, de `_com_log`); sem isso o pydantic as descartaria.
+_ABERTO = ConfigDict(extra="allow")
+
+
+@with_config(_ABERTO)
+class Confirmacao(TypedDict):
+    review: int
+    confirmado: bool
+
+
+@with_config(_ABERTO)
+class Assuncao(TypedDict):
+    review: int
+    assumido_por: str
+
+
+@with_config(_ABERTO)
+class FatoGuardado(TypedDict):
+    id: str
+
+
+@with_config(_ABERTO)
+class Mensagens(TypedDict):
+    mensagens: list[dict[str, Any]]
+
+
+@with_config(_ABERTO)
+class Online(TypedDict):
+    online: list[dict[str, Any]]
+
+
+@with_config(_ABERTO)
+class Pendentes(TypedDict):
+    reviews: list[dict[str, Any]]
+
+
+@with_config(_ABERTO)
+class Resultado(TypedDict):
+    achou: bool
+    dados: Any
+
+
+@with_config(_ABERTO)
+class Visao(TypedDict):
+    mescladas: str
+    fases: list[dict[str, Any]]
+
+
 _LEITURA = _anota(leitura=True)
 # Renova a reserva do agente ou sincroniza a memória: grava no ponte, mas sem apagar e repetível.
 _RENOVA = _anota(idempotente=True)
@@ -268,26 +318,27 @@ def _registrar_implementador(server: MCPServer) -> None:
             )
 
     @server.tool(annotations=_RENOVA)
-    def inbox() -> dict[str, Any]:
+    def inbox() -> Mensagens:
         """Vereditos ainda não confirmados. Ler não os remove; só o `ack`."""
         with _estado() as (con, _repo, agent):
             return {"mensagens": core.inbox(con, agent)}
 
     @server.tool(annotations=_anota(idempotente=True))
-    def ack(review_id: int) -> dict[str, Any]:
+    def ack(review_id: int) -> Confirmacao:
         """Confirma a leitura do veredito de um review seu."""
         with _estado() as (con, _repo, agent):
             core.ack(con, agent, review_id)
             return {"review": review_id, "confirmado": True}
 
     @server.tool(annotations=_LEITURA)
-    def status() -> dict[str, Any]:
+    def status() -> Visao:
         """Visão geral: fases, status derivado, raias e agentes."""
         with _estado() as (con, _repo, _agent):
-            return core.status(con)
+            # core.status devolve as chaves de `Visao`; o core não importa pydantic para tipá-lo
+            return cast(Visao, core.status(con))
 
     @server.tool(annotations=_LEITURA)
-    def agents() -> dict[str, Any]:
+    def agents() -> Online:
         """Agentes conectados agora (id, cliente, há quanto tempo, último sinal). Útil para saber se
         o revisor ou o implementador está de pé antes de pedir algo a ele."""
         with _estado() as (con, _repo, _agent):
@@ -307,7 +358,7 @@ def _registrar_diagnostico(server: MCPServer) -> None:
             }  # fmt: skip
 
     @server.tool(annotations=_LEITURA)
-    def wait_for(what: Espera, timeout_s: int = 20) -> dict[str, Any]:
+    def wait_for(what: Espera, timeout_s: int = 20) -> Resultado:
         """Espera (até `timeout_s`, no máximo 25) por `inbox` (veredito para mim), `fila` (trabalho
         novo para mim) ou `reviews` (review pendente para revisar). Devolve {achou, dados}. Se
         `achou` for falso, chame de novo: o limite é curto porque o cliente MCP corta chamadas
@@ -362,7 +413,7 @@ def _registrar_leitura(server: MCPServer) -> None:
 
 def _registrar_memoria(server: MCPServer) -> None:
     @server.tool(annotations=_anota(idempotente=True))
-    def remember(fact: str, tag: str | None = None) -> dict[str, Any]:
+    def remember(fact: str, tag: str | None = None) -> FatoGuardado:
         """Guarda um fato durável do projeto (decisão, preferência, armadilha) para as próximas
         sessões. Versionado em `.ponte/memoria.jsonl`; o mesmo fato dito duas vezes é um só."""
         with _estado() as (con, repo, agent):
@@ -380,13 +431,13 @@ def _registrar_memoria(server: MCPServer) -> None:
 
 def _registrar_revisor(server: MCPServer) -> None:
     @server.tool(annotations=_LEITURA)
-    def list_pending() -> dict[str, Any]:
+    def list_pending() -> Pendentes:
         """Reviews esperando revisor, com resumo, arquivos e stat (nunca o diff inteiro)."""
         with _estado() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
     @server.tool(annotations=_GRAVA)
-    def claim_review(review_id: int) -> dict[str, Any]:
+    def claim_review(review_id: int) -> Assuncao:
         """Assume o review de forma atômica. Recusa se o revisor for o autor da fase."""
         with _estado() as (con, _repo, agent):
             core.claim_review(con, agent, review_id)
