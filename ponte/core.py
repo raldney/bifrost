@@ -309,7 +309,7 @@ def bloqueios(con: sqlite3.Connection, fase_id: str, agora: float | None = None)
 
 
 def _conflito(con: sqlite3.Connection, fase: sqlite3.Row, agora: float) -> str | None:
-    """Lane or files already in use by an active phase (units in the same lane do not run together)."""
+    """Lane or files already in use by an active phase (units in a lane do not run together)."""
     meus = json.loads(fase["touches"])
     for outra in _fases(con):
         if (
@@ -494,7 +494,7 @@ def start_phase(  # noqa: PLR0913
 
 def _preparar_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
     """Creates (or reuses) the phase's worktree. A failing fetch does not stop the work, but becomes
-    a warning: the branch is created from the local ref of the base, which may be behind the remote."""
+    a warning: the branch is created from the base's local ref, which may be behind the remote."""
     aviso = None
     if fetch and (erro := _atualizar_base(repo, f["base_branch"])) is not None:
         aviso = (
@@ -531,8 +531,8 @@ def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
     escopo = json.loads(f["touches"])
     if not escopo and arquivos and cfg.touches_vazio == "recusar":
         raise ErroPonte(
-            f"phase '{f['id']}' does not declare `touches` and the review has changed files: with no "
-            "declared scope, any change would pass. Declare `toca` in the phase's ficha or, in the "
+            f"phase '{f['id']}' does not declare `touches` and the review has changed files: "
+            "with no declared scope, any change would pass. Declare `toca` in the phase's ficha or, in the "
             'repo\'s .ponte/config.toml, set touches_vazio = "livre" to allow it',
             codigo="TOUCHES_EMPTY",
         )
@@ -554,8 +554,9 @@ def request_review(  # noqa: PLR0913
     agora: float | None = None,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses: dirty
-    tree, zero commits over the base, protected or integration branch, files outside `touches`."""
+    """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses:
+    dirty tree, zero commits over the base, protected or integration branch, files outside
+    `touches`."""
     agora = _agora(agora)
     cfg = _cfg(config)
     if not summary.strip() or not tests.strip():
@@ -567,7 +568,8 @@ def request_review(  # noqa: PLR0913
     bases = {r["base_branch"] for r in _fases(con)}
     if branch in cfg.branches_protegidas or branch in bases:
         raise ErroPonte(
-            f"'{branch}' is a protected or integration branch; ask for a review of the phase's branch",
+            f"'{branch}' is a protected or integration branch; "
+            "ask for a review of the phase's branch",
             codigo="BRANCH_PROTECTED",
         )
     f = _fase_do_branch(con, branch)
@@ -711,7 +713,7 @@ def _checar_achados(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def severidade_do_achado(a: dict[str, Any]) -> str:
-    """The `severity` field; without it, the `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` prefix of the problem."""
+    """The `severity` field; without it, the `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` problem prefix."""
     if a.get("severity") in SEVERIDADES:
         return str(a["severity"])
     prefixo = str(a.get("problem", "")).split(":", 1)[0].strip().upper()
@@ -846,7 +848,7 @@ def submit_review(  # noqa: PLR0913
         if gravados == 0:
             raise ErroPonte(
                 f"review {review_id} changed since it was validated (new request, another reviewer "
-                "or expired claim); nothing was stored. Re-read with list_pending and claim it again",
+                "or expired claim); nothing was stored. Re-read with list_pending and claim again",
                 codigo="REVIEW_CHANGED",
             )
         if verdict == "merged":
