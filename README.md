@@ -1,5 +1,7 @@
 # ponte
 
+> New here? Read the [quickstart](docs/quickstart.md) (English, three commands).
+
 Coordena vários agentes de código (Gemini, Claude, Codex…) sobre um repositório git. Cada agente pega uma
 **fase** (unidade de trabalho) num branch e worktree próprios, entrega com **review** estruturado, e o ponte
 **trava** o que não pode acontecer: duas fases na mesma raia, arquivo fora do escopo, árvore suja, merge que
