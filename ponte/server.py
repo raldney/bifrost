@@ -108,9 +108,12 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
         return
     caminho_db = os.environ.get("PONTE_DB") or core.caminho_estado(Path(repo).resolve())
     con = core.abrir(caminho_db)
-    sessao = core.agent_connect(
-        con, agent, pid=os.getpid(), cwd=os.getcwd(), client=os.environ.get("PONTE_CLIENT")
-    )
+    pid, cwd, client = os.getpid(), os.getcwd(), os.environ.get("PONTE_CLIENT")
+    if (base := core.familia_do_agente(agent)) is None:
+        sessao = core.agent_connect(con, agent, pid=pid, cwd=cwd, client=client)
+    else:  # a family (`claude-1`): this session takes the lowest free number of the family
+        agent, sessao = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
+        os.environ["PONTE_AGENT"] = agent  # whoami, heartbeats and all tools use this name
     intervalo = float(os.environ.get("PONTE_BATIMENTO_S", "20"))
     try:
         async with anyio.create_task_group() as tg:

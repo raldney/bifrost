@@ -306,6 +306,13 @@ Any stdio MCP client works: command `/home/raldney/Projects/ponte/bin/ponte-serv
 | `PONTE_CLIENT` | Client name (optional), shown in `agents`: `gemini-cli`, `claude-code`. |
 | `PONTE_BATIMENTO_S` | Seconds between presence heartbeats (default 20). |
 
+`PONTE_AGENT=claude-1` names a **family**: every session started with it gets the lowest free number of that family
+(`claude-1`, `claude-2`, `claude-3`...), so simultaneous sessions stay distinguishable in phase claims, reviews and
+`agents`. Restarting a session reuses its number if the previous one is already dead. Limitation: if the old session
+is still alive when the new one starts, the new one takes the next number and does not see the old session's phase
+reservation (`PHASE_RESERVED_BY_OTHER_AGENT`) until that session expires. A name with no numeric suffix (`doctor`,
+`ci`) is used exactly as it is.
+
 ### 4.5 Per-repository configuration (.ponte/config.toml)
 
 What varies from project to project lives in `<repo>/.ponte/config.toml` (the target repository, the same as

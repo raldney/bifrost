@@ -12,6 +12,7 @@ deterministic rules that answer "what is unblocked right now" (`ready_work`).
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -1149,15 +1150,74 @@ def agent_connect(  # noqa: PLR0913
 ) -> str:
     """Opens an agent session (the MCP server calls this on startup) and returns its id."""
     agora = _agora(agora)
-    sessao = uuid.uuid4().hex[:12]
     with transacao(con):
-        con.execute(
-            "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
-            " VALUES (?,?,?,?,?,?,?)",
-            (sessao, agent, pid, cwd, client, agora, agora),
-        )
-        _evento(con, "agent_connected", agent, sessao, agora, pid=pid, client=client)
+        return _inserir_sessao(con, agent, pid=pid, cwd=cwd, client=client, agora=agora)
+
+
+def _inserir_sessao(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    agent: str,
+    *,
+    pid: int,
+    cwd: str | None,
+    client: str | None,
+    agora: float,
+) -> str:
+    """Inserts the session and its event. The caller must already hold the write lock."""
+    sessao = uuid.uuid4().hex[:12]
+    con.execute(
+        "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
+        " VALUES (?,?,?,?,?,?,?)",
+        (sessao, agent, pid, cwd, client, agora, agora),
+    )
+    _evento(con, "agent_connected", agent, sessao, agora, pid=pid, client=client)
     return sessao
+
+
+_FAMILIA = re.compile(r"(?P<base>.+)-(?P<n>\d+)")
+
+
+def familia_do_agente(valor: str) -> str | None:
+    """`claude-1` -> `claude`: the family that gets numbered sessions. A value with no numeric
+    suffix (`doctor`) is not a family: it is used exactly as it is."""
+    casou = _FAMILIA.fullmatch(valor)
+    return casou["base"] if casou else None
+
+
+def _do_slot(agent: str, base: str) -> bool:
+    """True when `agent` is `base-<digits>`, a number of this family."""
+    return re.fullmatch(re.escape(base) + r"-\d+", agent) is not None
+
+
+def agent_connect_slot(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    base: str,
+    *,
+    pid: int,
+    cwd: str | None = None,
+    client: str | None = None,
+    agora: float | None = None,
+) -> tuple[str, str]:
+    """Opens a session in the family `base` under the lowest free number (`base-1`, `base-2`...)
+    and returns `(name, session id)`. Sessions of the family that were lost (no heartbeat, dead
+    process) are closed first, so their number is free at once. The whole decision happens under
+    the write lock: two concurrent connections never get the same name."""
+    agora = _agora(agora)
+    with transacao(con):
+        ocupados: set[int] = set()
+        for r in con.execute("SELECT * FROM agents WHERE ended_at IS NULL").fetchall():
+            if not _do_slot(r["agent"], base):
+                continue
+            if _perdida(r, agora, SESSAO_VENCIDA_S, verificar_pid=True):
+                _fechar_perdida(con, r, agora)
+                continue
+            ocupados.add(int(r["agent"].rsplit("-", 1)[1]))
+        n = 1
+        while n in ocupados:
+            n += 1
+        nome = f"{base}-{n}"
+        sessao = _inserir_sessao(con, nome, pid=pid, cwd=cwd, client=client, agora=agora)
+    return nome, sessao
 
 
 def agent_heartbeat(con: sqlite3.Connection, sessao: str, agora: float | None = None) -> None:
@@ -1206,6 +1266,20 @@ def _pid_vivo(pid: int) -> bool:
     return True
 
 
+def _perdida(r: sqlite3.Row, agora: float, vencida_s: float, verificar_pid: bool) -> bool:
+    """No heartbeat for `vencida_s`, or the process is gone."""
+    return r["last_seen"] < agora - vencida_s or (verificar_pid and not _pid_vivo(r["pid"]))
+
+
+def _fechar_perdida(con: sqlite3.Connection, r: sqlite3.Row, agora: float) -> None:
+    """Closes a lost session as of its last sign of life. The caller must hold the write lock."""
+    con.execute(
+        "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
+        (r["last_seen"], r["session"]),
+    )
+    _evento(con, "agent_lost", r["agent"], r["session"], agora, pid=r["pid"])
+
+
 def agents_online(
     con: sqlite3.Connection,
     agora: float | None = None,
@@ -1221,14 +1295,9 @@ def agents_online(
         "SELECT * FROM agents WHERE ended_at IS NULL ORDER BY started_at"
     ).fetchall()
     for r in abertas:
-        perdida = r["last_seen"] < agora - vencida_s or (verificar_pid and not _pid_vivo(r["pid"]))
-        if perdida:
+        if _perdida(r, agora, vencida_s, verificar_pid):
             with transacao(con):
-                con.execute(
-                    "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
-                    (r["last_seen"], r["session"]),
-                )
-                _evento(con, "agent_lost", r["agent"], r["session"], agora, pid=r["pid"])
+                _fechar_perdida(con, r, agora)
             continue
         online.append(
             {"agent": r["agent"], "session": r["session"], "pid": r["pid"], "cwd": r["cwd"],

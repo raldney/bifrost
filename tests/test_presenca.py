@@ -146,12 +146,12 @@ def test_servidor_registra_a_sessao_ao_subir_e_encerra_ao_sair(repo, tmp_path):
 def test_chamar_uma_ferramenta_do_servidor_renova_o_sinal_de_vida(repo, tmp_path):
     db = tmp_path / "s.db"
     con = core.abrir(db)
-    antiga = core.agent_connect(con, "gemini-1", pid=os.getpid(), agora=time.time() - 60)
+    antiga = core.agent_connect(con, "gemini", pid=os.getpid(), agora=time.time() - 60)
     con.close()
     env = {
         "PONTE_REPO": str(repo),
         "PONTE_DB": str(db),
-        "PONTE_AGENT": "gemini-1",
+        "PONTE_AGENT": "gemini",  # sem sufixo numérico: não é família, não ganha número
         "PONTE_BATIMENTO_S": "600",
     }  # batimento fora do caminho: só a chamada pode renovar
     params = StdioServerParameters(
