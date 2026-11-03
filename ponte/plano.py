@@ -33,11 +33,11 @@ from ponte.log import registrar
 
 MARCA_INICIO = "<!-- ponte:fila:inicio -->"
 MARCA_FIM = "<!-- ponte:fila:fim -->"
-_CAMPOS = {
+CAMPOS = {
     "id", "titulo", "raia", "prioridade", "depende_de", "toca", "branch", "critica", "plano",
     "absorve",
 }  # fmt: skip
-_OBRIGATORIOS = {"id", "titulo"}
+OBRIGATORIOS = {"id", "titulo"}
 
 _SELO = {
     "MERGED": "✅ merged",
@@ -86,10 +86,10 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
         meta: dict[str, Any] = tomllib.loads(texto[4:fim])
     except tomllib.TOMLDecodeError as e:
         raise core.ErroPonte(f"{arquivo.name}: invalid front matter ({e})") from e
-    desconhecidos = set(meta) - _CAMPOS
+    desconhecidos = set(meta) - CAMPOS
     if desconhecidos:
         raise core.ErroPonte(f"{arquivo.name}: unknown field: {', '.join(sorted(desconhecidos))}")
-    faltam = _OBRIGATORIOS - set(meta)
+    faltam = OBRIGATORIOS - set(meta)
     if faltam:
         raise core.ErroPonte(f"{arquivo.name}: missing {', '.join(sorted(faltam))}")
     return Ficha(

@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, estado, guarda, memoria, plano
+from ponte import conectar, core, estado, guarda, memoria, plano, specs
 from ponte import config as configuracao
 from ponte import init as inicio
 from ponte.log import registrar
@@ -347,6 +347,33 @@ def _estado(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
     return novos
 
 
+def _mescladas(args: argparse.Namespace, repo: Path) -> set[str]:
+    """Ids das fases já mescladas no estado do ponte; sem banco, nenhuma (não cria o banco)."""
+    banco = Path(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
+    if not banco.exists():
+        return set()
+    con = core.abrir(banco)
+    try:
+        return {r[0] for r in con.execute("SELECT id FROM phases WHERE merged_sha IS NOT NULL")}
+    finally:
+        con.close()
+
+
+def _specs(args: argparse.Namespace) -> int:
+    """`specs check`: checks fichas and specs; exit 1 if there is an error."""
+    pastas = [Path(s) for s in args.specs] if args.specs else None
+    repo = _repo(args)
+    rel = specs.verificar(repo, Path(args.dir), pastas, _mescladas(args, repo))
+    if args.json:
+        _imprimir(specs.para_json(rel))
+    else:
+        for p in rel.problemas:
+            rotulo = {"erro": "error", "aviso": "warning"}[p.nivel]
+            print(f"{rotulo}: {p.mensagem}")  # noqa: T201
+        print(f"{rel.unidades} specs, {rel.erros} errors, {rel.avisos} warnings")  # noqa: T201
+    return rel.codigo()
+
+
 def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
     repo = _repo(args)
     con = core.abrir(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
@@ -505,6 +532,12 @@ def montar_parser() -> argparse.ArgumentParser:
     pl.add_argument("--out", help="`index` only: file to write the index to")
     pl.add_argument("--plan", help="plan file with the queue markers (writes the table)")
     pl.add_argument("--base-branch", default="main", help="integration branch of the phases")
+    sp = sub.add_parser("specs", help="checks fichas and specs (fields, graph, project rules)")
+    sp_sub = sp.add_subparsers(dest="acao_specs", required=True)
+    ck = sp_sub.add_parser("check", help="lists the problems; exit 1 if there is an error")
+    ck.add_argument("dir", nargs="?", default=".", help="directory of the fichas (ut-*.md)")
+    ck.add_argument("--specs", action="append", help="specs folder (SPEC-*.md), repeatable")
+    ck.add_argument("--json", action="store_true", help="prints the result as JSON")
     lr = sub.add_parser("liberar-rodada", help="allows more returns on a phase that hit the limit")
     lr.add_argument("fase")
     lr.add_argument("--n", type=int, default=1)
@@ -598,6 +631,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _instalar_hook(args)
         if args.comando == "init":
             return _iniciar(args)
+        if args.comando == "specs":
+            return _specs(args)
         if args.comando in ("connect", "disconnect", "doctor"):
             return _gerenciar(args)
         resultado = _executar(args)

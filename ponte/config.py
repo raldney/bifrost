@@ -7,7 +7,7 @@ and the file; it is never ignored silently.
 import re
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,6 +36,7 @@ class Config:
     limite_agentes: int = 3
     max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
     touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
+    specs: dict[str, Any] = field(default_factory=dict)  # `[specs]` table, read by specs.py
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: an item ending in "/" matches everything under the directory; the others,
@@ -103,6 +104,12 @@ def _touches_vazio(chave: str, valor: Any) -> str:
     return str(valor)
 
 
+def _tabela(chave: str, valor: Any) -> dict[str, Any]:
+    if isinstance(valor, dict):
+        return dict(cast(dict[str, Any], valor))
+    raise ValueError(f"'{chave}' must be a table, got {valor!r}")
+
+
 def _tupla_de_itens(chave: str, valor: Any) -> tuple[str, ...]:
     return tuple(_itens(chave, valor))
 
@@ -122,6 +129,7 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "limite_agentes": _inteiro,
     "max_rodadas": _inteiro,
     "touches_vazio": _touches_vazio,
+    "specs": _tabela,
 }
 
 

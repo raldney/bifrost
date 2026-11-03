@@ -37,6 +37,7 @@ _DESCRICOES: dict[str, str] = {
         'Phase without `touches` and with files in the review: "recusar" (safe) or "livre" '
         "(no check)."
     ),
+    "specs": "Project rules for `ponte specs check` (proibir_padroes, exigir_caminhos_existentes).",
 }
 _EXEMPLOS = {"integrar": "tools/integrar.sh"}
 

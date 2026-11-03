@@ -161,6 +161,30 @@ discarded) in the plans the fichas cover. It never deletes a merged phase, one w
 `docs/specs/<area>/SPEC-*.md` and lists area, title, the spec's `| **Estado** |` row and the phase's state in
 ponte. It is generated: do not edit it by hand.
 
+**Checking the fichas and specs:** `ponte specs check [DIR] [--specs DIR ...] [--json]` validates the units
+before they reach the queue (`DIR` defaults to the current directory; without `--specs` it uses the specs folders
+next to the plan, as `plan sync` does). Generic rules, always on: front matter fields and types (`id` and
+`titulo` required, an unknown field is an error), a repeated `id`, `depende_de` or `absorve` naming an id that does
+not exist, a dependency cycle, a unit that absorbs itself or two that absorb each other. It only **warns** when two
+units of the same lane, with no dependency between them (direct or transitive), have overlapping `toca`; units
+already merged in ponte's state are left out of that warning. A spec with the same `id` as a ficha replaces it (as
+in `plan sync`); repeating an `id` within the same kind is an error. Exit code 1 if there is an error, 0 if there
+are only warnings or nothing; `--json` prints the same data.
+
+Rules that belong to one project live in the `specs` table of `.ponte/config.toml` (without it only the generic
+rules run):
+
+```toml
+[[specs.proibir_padroes]]
+padrao = "TODO"                 # regex that must not appear in the text of any unit
+motivo = "close before merging"
+
+[specs]
+exigir_caminhos_existentes = '`(src/[\w./-]+)`'   # regex with one group: the cited path
+```
+
+A cited path must exist in the repo root or match a glob of the unit's own `toca`.
+
 ### 3.1 Old alternative: JSON seed
 
 The phases come from a JSON. The file is an object `{"fases": [...]}`; there is an example with 2 fictitious
@@ -299,6 +323,7 @@ unknown key or an invalid value is an error naming the key and the file; ponte n
 | `limite_agentes` | `3` | Phases in progress at the same time (integer >= 1). |
 | `max_rodadas` | `3` | Returns per phase before calling the owner (integer >= 1). |
 | `touches_vazio` | `"recusar"` | What to do when the phase declares no `touches` (`toca` in the ficha) and the review has changed files. `"recusar"` (default, safe): `request_review` is refused, because without a scope any change would pass. `"livre"`: the old behavior, no scope check. Any other value is an error. **Behavior change (default):** before, an empty `touches` allowed everything. |
+| `specs` | `{}` | Table with the project rules of `ponte specs check`: `proibir_padroes` (list of `padrao` + `motivo`) and `exigir_caminhos_existentes` (regex with one group). See section 3.0. |
 
 ```toml
 # ~/Projects/meu-repo/.ponte/config.toml
@@ -578,6 +603,7 @@ Everything below only adds: tool names and return fields are the same as ever.
 
 `uv run python -m ponte [--repo R] [--db D] <command>` (or `PONTE_REPO` / `PONTE_DB`):
 `connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
+`specs check [DIR] [--specs DIR ...] [--json]`,
 `status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out file]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
