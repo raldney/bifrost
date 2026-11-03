@@ -326,11 +326,13 @@ def _script(repo: Path, nome: str = "integrar.sh") -> Path:
     return s
 
 
-def test_merge_sem_integrar_explica_a_chave_de_config(repo, tmp_path, monkeypatch, capsys):
+def test_merge_sem_integrar_e_nativo_e_explica_o_checkout_de_integracao(
+    repo, tmp_path, monkeypatch, capsys
+):
     _aprovada(repo, tmp_path, monkeypatch)
     assert cli.main(["--repo", str(repo), "merge", "a"]) == 1
     err = capsys.readouterr().err
-    assert "integrar" in err and ".ponte/config.toml" in err and "--script" in err
+    assert "[merge].worktree" in err  # sem script: merge nativo; o checkout atual não está na base
 
 
 def test_merge_com_integrar_configurado_roda_o_script_com_o_contrato(repo, tmp_path, monkeypatch):

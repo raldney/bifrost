@@ -143,6 +143,7 @@ def test_doctor_tudo_certo(con, tmp_path):
                               lancador=lancador_executavel(tmp_path), executar=ex,
                               procurar=instalados("uv", "claude", "agy"))  # fmt: skip
     assert [x.nome for x in v] == ["launcher", "uv", "target repository", "phase database",
+                                   "open reviews",
                                    "claude: registration", "agy: registration"]  # fmt: skip
     assert all(x.ok for x in v), [x for x in v if not x.ok]
 

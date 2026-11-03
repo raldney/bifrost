@@ -9,10 +9,12 @@ Roles: whoever implements asks for a review (`request_review`); another agent cl
 deterministic rules that answer "what is unblocked right now" (`ready_work`).
 """
 
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -22,7 +24,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ponte.config import Config
+from ponte.config import Config, ReviewGate
 from ponte.erros import ErroPonte
 from ponte.globs import casa
 
@@ -137,6 +139,49 @@ def _migrar(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
     if "dropped_reason" not in colunas:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
+    _indice_um_aberto(con)
+
+
+def _indice_um_aberto(con: sqlite3.Connection) -> None:
+    """Invariant in the database itself: at most 1 open review (verdict IS NULL) per phase.
+    A legacy database with duplicates cannot get the index yet; `reparar_reviews_abertos` (via
+    `ponte doctor --reparar`) marks the extras SUPERSEDED and creates it."""
+    with contextlib.suppress(sqlite3.IntegrityError):
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_um_aberto"
+            " ON reviews(phase_id) WHERE verdict IS NULL"
+        )
+
+
+def fases_com_review_duplicado(con: sqlite3.Connection) -> dict[str, list[int]]:
+    """Phases with more than 1 open review (PENDING or CLAIMED): `{phase: [review ids]}`."""
+    saida: dict[str, list[int]] = {}
+    for r in con.execute(
+        "SELECT phase_id, id FROM reviews WHERE verdict IS NULL ORDER BY phase_id, created_at, id"
+    ):
+        saida.setdefault(r["phase_id"], []).append(r["id"])
+    return {k: v for k, v in saida.items() if len(v) > 1}
+
+
+def _superseder(con: sqlite3.Connection, ids: list[int]) -> None:
+    """Closes reviews without a verdict from a reviewer; history stays (nothing is deleted)."""
+    con.executemany(
+        "UPDATE reviews SET status='SUPERSEDED', verdict='superseded', claimed_by=NULL,"
+        " claim_until=NULL, acked=1 WHERE id=? AND verdict IS NULL",
+        [(i,) for i in ids],
+    )
+
+
+def reparar_reviews_abertos(con: sqlite3.Connection) -> dict[str, list[int]]:
+    """Keeps the newest open review of each phase and marks the older ones SUPERSEDED. Returns
+    `{phase: [superseded ids]}`. Recreates the unique index afterwards."""
+    feito: dict[str, list[int]] = {}
+    with transacao(con):
+        for fid, ids in fases_com_review_duplicado(con).items():
+            _superseder(con, ids[:-1])
+            feito[fid] = ids[:-1]
+    _indice_um_aberto(con)
+    return feito
 
 
 @contextmanager
@@ -554,6 +599,88 @@ def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
         )
 
 
+def _rodar_gate(cwd: Path, arquivos: list[str], gate: ReviewGate) -> None:
+    """Runs `[review_gate]` over the changed files with the configured extensions that still exist
+    and live under `gate.cwd`. Refuses listing each failed command and the tail of its output."""
+    base = (cwd / gate.cwd).resolve()
+    alvos: list[str] = []
+    for a in arquivos:
+        p = (cwd / a).resolve()
+        if p.suffix in gate.extensoes and p.is_file() and p.is_relative_to(base):
+            alvos.append(p.relative_to(base).as_posix())
+    if not alvos:
+        return
+    falhas: list[str] = []
+    for modelo in gate.comandos:
+        partes = shlex.split(modelo)
+        cmd = [x for p in partes for x in (alvos if p == "{arquivos}" else [p])]
+        mostrado = " ".join(shlex.quote(x) for x in cmd)
+        try:
+            r = subprocess.run(
+                cmd, cwd=base, capture_output=True, text=True, timeout=gate.timeout_s, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            falhas.append(f"$ {mostrado}\n{type(e).__name__}: {e}")
+            continue
+        if r.returncode != 0:
+            saida = "\n".join((r.stdout + r.stderr).strip().splitlines()[-40:])
+            falhas.append(
+                f"$ {mostrado}  (exit {r.returncode}, cwd {gate.cwd.as_posix()})\n{saida}"
+            )
+    if falhas:
+        raise ErroPonte(
+            "review_gate failed on the files changed by the phase; fix and commit before asking "
+            "for review:\n" + "\n\n".join(falhas),
+            codigo="REVIEW_GATE_FAILED",
+        )
+
+
+def _gravar_pedido(
+    con: sqlite3.Connection, f: sqlite3.Row, agent: str, dados: tuple[Any, ...], agora: float
+) -> int:
+    """Inside the transaction: keeps 1 open review per phase and returns its id."""
+    abertos = con.execute(
+        "SELECT id, status, claimed_by, claim_until FROM reviews"
+        " WHERE phase_id=? AND verdict IS NULL ORDER BY created_at, id",
+        (f["id"],),
+    ).fetchall()
+    # never 2 open reviews in a phase: one being reviewed refuses the new request (safe: the
+    # reviewer's work is not thrown away); otherwise the newest is replaced in place and any
+    # extra (legacy data) is closed as SUPERSEDED
+    for o in abertos:
+        if o["status"] == "CLAIMED" and (o["claim_until"] or 0) >= agora:
+            raise ErroPonte(
+                f"review {o['id']} is being reviewed by {o['claimed_by']}; "
+                "wait for the verdict (or for the reviewer's claim to expire) before asking "
+                "again",
+                codigo="REVIEW_IN_PROGRESS",
+            )
+    pend = abertos[-1] if abertos else None
+    _superseder(con, [o["id"] for o in abertos[:-1]])
+    # asking again proves the author read the earlier verdicts of this phase: they leave the inbox
+    con.execute(
+        "UPDATE reviews SET acked=1 WHERE phase_id=? AND implemented_by=?"
+        " AND verdict IS NOT NULL AND acked=0",
+        (f["id"], agent),
+    )
+    if pend is not None:
+        con.execute(
+            """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
+               stat=?, criticality=?, status='PENDING', claimed_by=NULL, claim_until=NULL
+               WHERE id=?""",
+            (*dados, pend["id"]),
+        )
+        review_id = pend["id"]
+    else:
+        review_id = con.execute(
+            """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
+               changed_files, commits, stat, criticality, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (f["id"], agent, *dados, agora),
+        ).lastrowid
+    return int(review_id or 0)
+
+
 def request_review(  # noqa: PLR0913
     con: sqlite3.Connection,
     cwd: Path,
@@ -617,38 +744,15 @@ def request_review(  # noqa: PLR0913
         a for a in saida.split("\0") if a
     ]  # -z: no quoting and no splitting on spaces/accents
     _checar_escopo(f, arquivos, cfg)
+    if cfg.review_gate is not None:
+        _rodar_gate(cwd, arquivos, cfg.review_gate)
     critica = f["critical"] or any(cfg.e_critico(a) for a in arquivos)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
     dados = (head, summary.strip(), tests.strip(), json.dumps(arquivos), commits, stat,
              "critica" if critica else "normal")  # fmt: skip
     with transacao(con):
-        pend = con.execute(
-            "SELECT id, status, claimed_by, claim_until FROM reviews"
-            " WHERE phase_id=? AND verdict IS NULL",
-            (f["id"],),
-        ).fetchone()
-        if pend is not None and pend["status"] == "CLAIMED" and (pend["claim_until"] or 0) >= agora:
-            raise ErroPonte(
-                f"review {pend['id']} is being reviewed by {pend['claimed_by']}; "
-                "wait for the verdict (or for the reviewer's claim to expire) before asking again",
-                codigo="REVIEW_IN_PROGRESS",
-            )
-        if pend is not None:
-            con.execute(
-                """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
-                   stat=?, criticality=?, status='PENDING', claimed_by=NULL, claim_until=NULL
-                   WHERE id=?""",
-                (*dados, pend["id"]),
-            )
-            review_id = pend["id"]
-        else:
-            review_id = con.execute(
-                """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
-                   changed_files, commits, stat, criticality, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
-                (f["id"], agent, *dados, agora),
-            ).lastrowid
+        review_id = _gravar_pedido(con, f, agent, dados, agora)
         _renovar(con, agent, agora)
         _evento(con, "review_requested", agent, f["id"], agora, review=review_id, commits=commits)
     return {"review": review_id, "fase": f["id"], "head_sha": head, "commits": commits,

@@ -37,9 +37,22 @@ _DESCRICOES: dict[str, str] = {
         'Phase without `touches` and with files in the review: "recusar" (safe) or "livre" '
         "(no check)."
     ),
+    "review_gate": (
+        "Quality gate run by request_review over the changed files: a table with `comandos` "
+        "(each with {arquivos}), `cwd`, `extensoes`, `timeout_s`. Absent = runs nothing."
+    ),
+    "merge": (
+        "Native `ponte merge`: `checks` (commands run in the phase's worktree), `cwd`, `worktree` "
+        "(integration checkout), `depois` (hooks after the merge). Absent = plain merge."
+    ),
     "specs": "Project rules for `ponte specs check` (proibir_padroes, exigir_caminhos_existentes).",
 }
-_EXEMPLOS = {"integrar": "tools/integrar.sh"}
+_EXEMPLOS = {
+    "integrar": "tools/integrar.sh",
+    "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
+    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
+}
+_BRUTOS = frozenset({"review_gate", "merge"})  # TOML tables: the example is already TOML text
 
 
 def _valor(v: Any) -> str:
@@ -61,7 +74,12 @@ def modelo_config() -> str:
     ]
     for campo in dataclasses.fields(config.Config):
         atual = getattr(padroes, campo.name)
-        valor = _valor(_EXEMPLOS[campo.name] if atual is None else atual)
+        exemplo = _EXEMPLOS.get(campo.name)
+        valor = (
+            exemplo
+            if campo.name in _BRUTOS
+            else _valor(_EXEMPLOS[campo.name] if atual is None else atual)
+        )
         linhas += [f"# {_DESCRICOES[campo.name]}", f"# {campo.name} = {valor}", ""]
     return "\n".join(linhas)
 

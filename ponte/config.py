@@ -24,6 +24,26 @@ BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
 
 
 @dataclass(frozen=True)
+class ReviewGate:
+    """Quality gate run by `request_review` over the files the phase changed (`[review_gate]`)."""
+
+    comandos: tuple[str, ...]  # each one must contain {arquivos}
+    cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
+    extensoes: tuple[str, ...] = (".py",)
+    timeout_s: int = 300
+
+
+@dataclass(frozen=True)
+class MergeCfg:
+    """`[merge]`: what the native `ponte merge` does besides `git merge --no-ff` + push."""
+
+    checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
+    cwd: Path = Path()
+    worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
+    depois: tuple[str, ...] = ()  # hooks after the merge (PONTE_* in the environment)
+
+
+@dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
     criticos: tuple[str, ...] = ()
@@ -36,6 +56,8 @@ class Config:
     limite_agentes: int = 3
     max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
     touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
+    merge: MergeCfg = MergeCfg()
+    review_gate: ReviewGate | None = None  # absent = ponte runs nothing (it is generic)
     specs: dict[str, Any] = field(
         default_factory=dict[str, Any]
     )  # `[specs]` table, read by specs.py
@@ -120,6 +142,36 @@ def _conjunto_de_itens(chave: str, valor: Any) -> frozenset[str]:
     return frozenset(_itens(chave, valor))
 
 
+def _review_gate(chave: str, valor: Any) -> ReviewGate:
+    tabela = _tabela(chave, valor)
+    desconhecidas = sorted(set(tabela) - {"comandos", "cwd", "extensoes", "timeout_s"})
+    if desconhecidas:
+        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
+    comandos = _tupla_de_itens(f"{chave}.comandos", tabela.get("comandos"))
+    if not comandos:
+        raise ValueError(f"'{chave}.comandos' must have at least one command")
+    for c in comandos:
+        if "{arquivos}" not in c:
+            raise ValueError(f"'{chave}.comandos': {c!r} needs the {{arquivos}} placeholder")
+    cwd = _caminho_relativo(f"{chave}.cwd", tabela["cwd"]) if "cwd" in tabela else Path()
+    ext = _tupla_de_itens(f"{chave}.extensoes", tabela.get("extensoes", [".py"]))
+    timeout = _inteiro(f"{chave}.timeout_s", tabela["timeout_s"]) if "timeout_s" in tabela else 300
+    return ReviewGate(comandos=comandos, cwd=cwd, extensoes=ext, timeout_s=timeout)
+
+
+def _merge(chave: str, valor: Any) -> MergeCfg:
+    t = _tabela(chave, valor)
+    desconhecidas = sorted(set(t) - {"checks", "cwd", "worktree", "depois"})
+    if desconhecidas:
+        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
+    return MergeCfg(
+        checks=_tupla_de_itens(f"{chave}.checks", t.get("checks", [])),
+        cwd=_caminho_relativo(f"{chave}.cwd", t["cwd"]) if "cwd" in t else Path(),
+        worktree=Path(_texto(f"{chave}.worktree", t["worktree"])) if "worktree" in t else None,
+        depois=_tupla_de_itens(f"{chave}.depois", t.get("depois", [])),
+    )
+
+
 _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "criticos": _tupla_de_itens,
     "branches_protegidas": _conjunto_de_itens,
@@ -132,6 +184,8 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "max_rodadas": _inteiro,
     "touches_vazio": _touches_vazio,
     "specs": _tabela,
+    "review_gate": _review_gate,
+    "merge": _merge,
 }
 
 

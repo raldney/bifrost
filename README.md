@@ -331,6 +331,8 @@ unknown key or an invalid value is an error naming the key and the file; ponte n
 | `limite_agentes` | `3` | Phases in progress at the same time (integer >= 1). |
 | `max_rodadas` | `3` | Returns per phase before calling the owner (integer >= 1). |
 | `touches_vazio` | `"recusar"` | What to do when the phase declares no `touches` (`toca` in the ficha) and the review has changed files. `"recusar"` (default, safe): `request_review` is refused, because without a scope any change would pass. `"livre"`: the old behavior, no scope check. Any other value is an error. **Behavior change (default):** before, an empty `touches` allowed everything. |
+| `review_gate` | absent | Quality gate of `request_review` (table, see below). Absent = ponte runs nothing. |
+| `merge` | `{}` | Native `ponte merge` (table, see §6.3). |
 | `specs` | `{}` | Table with the project rules of `ponte specs check`: `proibir_padroes` (list of `padrao` + `motivo`) and `exigir_caminhos_existentes` (regex with one group). See section 3.0. |
 
 ```toml
@@ -345,6 +347,28 @@ max_rodadas = 4
 touches_vazio = "recusar"
 ```
 
+**`[review_gate]`: quality gate before the review.** `request_review` runs each command of `comandos` over the
+`.py` files (`extensoes`, default `[".py"]`) the phase changed against its base (`git diff base...HEAD`), existing
+and under `cwd` (relative to the worktree; default `.`). `{arquivos}` is replaced by those paths, relative to `cwd`,
+as separate arguments (no shell). If any command fails (or does not exist, or exceeds `timeout_s`, default 300),
+the request is refused with `REVIEW_GATE_FAILED`, listing each failed command and the last lines of its output;
+nothing is stored. With no changed matching file nothing runs. Without the table, ponte runs nothing (it is generic).
+Example for a Python backend living in `backend/`:
+
+```toml
+[review_gate]
+comandos = ["ruff check {arquivos}", "ruff format --check {arquivos}"]
+cwd = "backend"
+```
+
+**One open review per phase.** A phase never has more than 1 open review (`PENDING` or `CLAIMED`): the database has
+a unique partial index on it. A new `request_review` while the previous one is only `PENDING` replaces it in place;
+while a reviewer is working on it (live claim) the new request is refused with `REVIEW_IN_PROGRESS` (the reviewer's
+work is not discarded). `approved` and `changes_requested` close the review. Asking again also acknowledges the
+author's earlier verdicts of that phase (they leave the `inbox`), because the earlier `changes_requested` used to
+stay unread beside the next review. Legacy data with duplicates: `ponte doctor` reports the phase (`open reviews`)
+and `ponte doctor --reparar` marks the older ones `SUPERSEDED` (status and verdict `superseded`; nothing is deleted).
+
 Expected layout of `ponte plan`: the fichas directory (`fichas_glob`) also holds the `comum` file; the specs
 (`specs_glob`) come from `--specs DIR` (repeatable) or, without the flag, are discovered by convention in
 `<parent of the parent of the fichas>/specs/<area>/` (e.g. fichas in `docs/plans/unidades` ->
@@ -354,7 +378,7 @@ folder convention.
 Contract of the `integrar` script (also accepted in `ponte merge --script`): it runs with the repo directory as
 cwd and receives three positional arguments: `$1` the phase suffix (the `fase` group of `branch_padrao`), `$2` the
 approved review id and `$3` the merge message. An exit code other than 0 makes `ponte merge` fail. Without
-`integrar` and without `--script`, `ponte merge` stops with a message that points to the key.
+`integrar` and without `--script`, `ponte merge` is the native merge (§6.3).
 
 ---
 
@@ -436,7 +460,31 @@ unblock the following ones. If the `fetch` fails, ponte **also refuses** (it doe
 local ref that may be stale). Without network, and only if the local ref is trustworthy, the CLI accepts
 `submit ... --sem-fetch`.
 
-#### Merging with `ponte merge <phase>`
+#### Merging with `ponte merge <phase>` (native)
+
+With neither `integrar` nor `--script`, `ponte merge <phase>` does the whole merge itself, after the owner's
+confirmation (below): (1) the phase branch's HEAD must equal the approved review's `head_sha`, else
+`MERGE_HEAD_DIVERGED`; (2) each `[merge].checks` command runs in the phase's worktree (under `cwd`; empty = nothing;
+failure = `MERGE_CHECK_FAILED` with the output); (3) in the integration checkout (`[merge].worktree`, or the repo's
+own checkout) which must be clean and on **the phase's `base_branch` from the database** (`MERGE_WRONG_BASE`
+otherwise), ponte fetches and fast-forwards the base, runs `git merge --no-ff` of the approved sha (conflict:
+aborted, `MERGE_CONFLICT`) and pushes with 3 attempts (`MERGE_PUSH_FAILED`); (4) git must confirm the sha is an
+ancestor of `origin/<base>`, then the phase is MERGED; (5) each `[merge].depois` command runs in the integration
+checkout with `PONTE_FASE`, `PONTE_BRANCH`, `PONTE_BASE_BRANCH` and `PONTE_REVIEW` in the environment. The branch
+need not match `branch_padrao`.
+
+```toml
+[merge]
+worktree = "../integracao"          # checkout of the base (staging, say); relative to the repo
+checks = ["make check"]             # run in the phase's worktree
+cwd = "backend"                     # optional, relative to the worktree
+depois = ["./tools/notificar.sh"]   # optional hooks
+```
+
+`integrar`/`--script` is now **legacy**: if set, ponte keeps the old behavior (the script does the whole merge,
+receiving `$1` suffix, `$2` review, `$3` message, plus `PONTE_FASE`, `PONTE_BRANCH`, `PONTE_BASE_BRANCH`).
+
+#### Owner's confirmation
 
 **Agents do not merge; the owner commands it.** `ponte merge <phase>` refuses unless stdin and stdout are an
 interactive terminal and the person types the phase id. Without a terminal it fails with `MERGE_NEEDS_OWNER`: run

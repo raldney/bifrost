@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from ponte import core
 from ponte.log import registrar
 
 NOME = "ponte"
@@ -333,6 +334,8 @@ def diagnosticar(
                          f"{repo} (origin: {git[1] or 'missing'})",
                          "the repository must be git and have an `origin`"))  # fmt: skip
     v.append(_banco(caminho_db))
+    if caminho_db.exists():  # without a database, `phase database` already fails
+        v.append(_reviews_abertos(caminho_db))
     v.extend(_registrado(c, repo, executar) for c in detectar(achar))
     return v
 
@@ -347,6 +350,23 @@ def _banco(caminho_db: Path) -> Verificacao:
     finally:
         con.close()
     return Verificacao("phase database", n > 0, f"{n} phases", "ponte seed <file.json>")
+
+
+def _reviews_abertos(caminho_db: Path) -> Verificacao:
+    """Invariant: a phase never has more than 1 open review (PENDING or CLAIMED)."""
+    nome = "open reviews"
+    con = sqlite3.connect(f"file:{caminho_db}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        dup = core.fases_com_review_duplicado(con)
+    finally:
+        con.close()
+    if not dup:
+        return Verificacao(nome, True, "at most 1 per phase", "")
+    texto = "; ".join(f"{k}: reviews {v}" for k, v in dup.items())
+    return Verificacao(
+        nome, False, texto[:200], "ponte doctor --reparar (marks the older ones SUPERSEDED)"
+    )
 
 
 async def _conversar(repo: Path, agente: str, banco: Path, lancador: Path) -> list[str]:

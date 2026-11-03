@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, estado, guarda, memoria, plano, specs
+from ponte import conectar, core, estado, guarda, memoria, mesclar, plano, specs
 from ponte import config as configuracao
 from ponte import init as inicio
 from ponte.log import registrar
@@ -283,9 +283,14 @@ def _stats(con: sqlite3.Connection) -> Any:
 def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`ponte merge FASE`: runs the integration script of the APPROVED phase with the right review.
 
-    Script contract (config `integrar` or `--script`; runs with cwd in the repo): three positional
+    Native (default, when neither `integrar` nor `--script` is set): see `ponte/mesclar.py` and the
+    `[merge]` table (checks, worktree, depois). Legacy script (config `integrar` or `--script`;
+    the script does the whole merge itself; runs with cwd in the repo): three positional
     arguments, `$1` = phase suffix (the `fase` group of `branch_padrao`), `$2` = approved review
-    id, `$3` = merge message. An exit code other than 0 is a failure."""
+    id, `$3` = merge message. An exit code other than 0 is a failure.
+
+    Legacy environment (besides `$1`..`$3`): `PONTE_FASE`, `PONTE_BRANCH` (stored in the
+    database), `PONTE_BASE_BRANCH` (stored in the database), `PONTE_MERGE_CONFIRMADO`."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (args.fase,)).fetchone()
     if f is None:
         raise core.ErroPonte(f"phase '{args.fase}' does not exist")
@@ -300,6 +305,16 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
     if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
         raise core.ErroPonte("critical phase: the merge requires --user-ok (the owner's go-ahead)")
     cfg = configuracao.carregar(repo)
+    nativo = not args.script and cfg.integrar is None
+    if nativo:
+        mesclar.preparar(con, repo, args.fase)  # head == approved review, before asking the owner
+        _confirmar_ok_humano(con, r["id"], acao="the merge", codigo="MERGE_NEEDS_OWNER")
+        core._evento(  # pyright: ignore[reportPrivateUsage]
+            con, "merge_confirmed", _usuario_do_sistema(), args.fase,
+            review=r["id"], tty=_terminal_interativo(),
+        )  # fmt: skip
+        registrar(f"merge {args.fase}: native")
+        return mesclar.mesclar_fase(con, repo, cfg, args.fase, mensagem=args.mensagem or "")
     m = re.fullmatch(cfg.branch_padrao, f["branch"])
     if m is None:
         raise core.ErroPonte(
@@ -307,7 +322,8 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         )
     if args.script:
         script = Path(args.script)
-    elif cfg.integrar is not None:
+    else:
+        assert cfg.integrar is not None  # `nativo` is False without --script, so it is set
         script = repo / cfg.integrar
         if not script.resolve().is_relative_to(repo.resolve()):
             raise core.ErroPonte(
@@ -315,11 +331,6 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
                 f"{script.resolve()}, outside the repository; use a script inside the repo or "
                 "--script"
             )
-    else:
-        raise core.ErroPonte(
-            'do not know which script integrates the phase: set `integrar = "path/to/script"` in '
-            f"{repo / configuracao.ARQUIVO} (path relative to the repo) or pass --script"
-        )
     msg = args.mensagem or f"merge: UT {f['phase']} {f['title']}"
     fase = m.group("fase")
     # Nobody merges but the owner: any phase needs a person typing the phase id at a terminal.
@@ -329,7 +340,13 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         review=r["id"], tty=_terminal_interativo(),
     )  # fmt: skip
     registrar(f"merge {args.fase}: {script.name} {fase} {r['id']}")
-    env = {**os.environ, "PONTE_MERGE_CONFIRMADO": f"{args.fase}:{r['id']}"}
+    env = {
+        **os.environ,
+        "PONTE_MERGE_CONFIRMADO": f"{args.fase}:{r['id']}",
+        "PONTE_FASE": args.fase,
+        "PONTE_BRANCH": f["branch"],
+        "PONTE_BASE_BRANCH": f["base_branch"],
+    }
     rc = subprocess.run(
         [str(script), fase, str(r["id"]), msg], cwd=repo, check=False, env=env
     ).returncode
@@ -462,6 +479,13 @@ def _gerenciar(args: argparse.Namespace) -> int:
             raise core.ErroPonte(str(e)) from e
         return _imprimir_resultados(resultados)
     banco = Path(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
+    if args.reparar and banco.exists():
+        con = core.abrir(banco)
+        try:
+            for fid, ids in core.reparar_reviews_abertos(con).items():
+                print(f"repaired {fid}: reviews {ids} marked SUPERSEDED")  # noqa: T201
+        finally:
+            con.close()
     verificacoes = conectar.diagnosticar(repo, caminho_db=banco)
     if args.sondar:
         verificacoes.append(conectar.sondar_servidor(repo, banco=banco))
@@ -550,11 +574,13 @@ def montar_parser() -> argparse.ArgumentParser:
     ab.add_argument("--reason", required=True, help="why the phase leaves the plan")
     sub.add_parser("stats", help="numbers per agent: phases, returns, findings by severity")
     mg = sub.add_parser(
-        "merge", help="runs the integration script (config `integrar`) of the APPROVED phase"
+        "merge",
+        help="merges the APPROVED phase (native; `integrar`/--script = legacy script)",
     )
     mg.add_argument("fase")
     mg.add_argument(
-        "--script", help="integration script (default: the `integrar` key of .ponte/config.toml)"
+        "--script",
+        help="LEGACY integration script (replaces the native merge; also the `integrar` key)",
     )
     mg.add_argument("--mensagem")
     mg.add_argument("--user-ok", action="store_true", help="owner's go-ahead for a critical phase")
@@ -583,6 +609,11 @@ def montar_parser() -> argparse.ArgumentParser:
     dx = sub.add_parser("disconnect", help="removes ponte's registration from the clients")
     dx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repeatable")
     dg = sub.add_parser("doctor", help="diagnoses the installation and the registrations")
+    dg.add_argument(
+        "--reparar",
+        action="store_true",
+        help="phases with more than 1 open review: marks the older ones SUPERSEDED (keeps history)",
+    )
     dg.add_argument(
         "--sondar", action="store_true", help="starts the server and does the MCP handshake"
     )

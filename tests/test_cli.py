@@ -244,3 +244,26 @@ def test_recusa_sem_terminal_leva_o_codigo_estavel_merge_needs_owner(tmp_path, m
     with pytest.raises(core.ErroPonte) as e:
         cli._confirmar_ok_humano(con, 1, codigo="MERGE_NEEDS_OWNER")  # pyright: ignore[reportPrivateUsage]
     assert e.value.codigo == "MERGE_NEEDS_OWNER"
+
+
+def test_merge_passa_fase_branch_e_base_do_banco_ao_script_por_ambiente(
+    repo, tmp_path, monkeypatch
+):
+    """Branch que o script não consegue deduzir do sufixo: ele lê PONTE_* e não adivinha."""
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
+    script.write_text(
+        f'#!/bin/sh\necho "$1|$2|$PONTE_FASE|$PONTE_BRANCH|$PONTE_BASE_BRANCH" > {rastro}\n'
+    )
+    con = core.abrir(db)
+    con.execute("UPDATE phases SET branch='feat/cancel-1-1-perfect' WHERE id='a'")
+    con.commit()
+    base = con.execute("SELECT base_branch FROM phases").fetchone()[0]
+    con.close()
+    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    assert rodar(repo, db, "merge", "a", "--script", str(script)) == 0
+    sufixo, review, fase_id, branch, base_env = rastro.read_text().strip().split("|")
+    assert (sufixo, fase_id, branch, base_env) == (
+        "1-1-perfect", "a", "feat/cancel-1-1-perfect", base
+    )  # fmt: skip
+    assert review.isdigit()
