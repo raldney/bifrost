@@ -80,6 +80,7 @@ stored:
 ```
 OPEN → IN_PROGRESS → IN_REVIEW → CHANGES_REQUESTED | BLOCKED | MERGED
                  └─ ABANDONED (the 30-minute claim expired without the agent giving a sign of life)
+OPEN | ABANDONED | CHANGES_REQUESTED | BLOCKED → DROPPED (`ponte abandon`: out of the plan for good)
 ```
 
 ---
@@ -528,6 +529,13 @@ reused.
 **A phase does not show up in `ready_work`:** look at the `aguardando` field, which carries the reason
 (`waits for pjc-1.1`, `same lane B as pjc-1.1`, `no slot`, `files contested with …`).
 
+**A phase leaves the plan for good:** `ponte abandon <fase> --reason "<text>"` marks it `DROPPED` (no review, no
+merge). It is allowed from `OPEN`, `ABANDONED` (expired claim), `CHANGES_REQUESTED` and `BLOCKED`. It is refused
+while someone works on it (`IN_PROGRESS`, `IN_REVIEW`, `APPROVED`: wait for the decision and the return) and while a
+live phase still depends on it (remove that dependency from the plan first). A dropped phase leaves `ready_work`,
+does not hold its lane or its files and cannot be started; `plan sync` does not bring it back, and `plan sync
+--prune` does not delete it. It is not counted in the `mescladas` total of `status`.
+
 **Starting over from scratch:** delete the directory `~/.local/state/ponte/<name>-<hash>/` of the repository and
 run `seed`. git branches and worktrees are not touched; remove them by hand (`git worktree remove`,
 `git branch -D`).
@@ -594,6 +602,12 @@ Everything below only adds: tool names and return fields are the same as ever.
 | `MERGE_NOT_VERIFIED` | the head is not in the base or the fetch failed |
 | `NO_VERDICT_TO_ACK` | `ack` without a verdict |
 | `PHASE_CYCLE` | circular dependency in `upsert_phase` |
+| `DROP_REASON_REQUIRED` | `abandon` without a reason (empty or only spaces) |
+| `PHASE_ALREADY_MERGED` | `abandon` on a merged phase |
+| `PHASE_ALREADY_DROPPED` | `abandon` on a phase that is already DROPPED |
+| `PHASE_DROPPED` | `request_review` on a phase that was dropped from the plan |
+| `PHASE_IN_USE` | `abandon` while the phase is IN_PROGRESS, IN_REVIEW or APPROVED |
+| `PHASE_HAS_DEPENDENTS` | `abandon` on a phase that a live (not merged, not dropped) phase depends on |
 | `CONFIG_INVALID` | invalid `.ponte/config.toml` |
 | `ENVIRONMENT_NOT_CONFIGURED` | `PONTE_REPO`/`PONTE_AGENT` missing |
 | `PARAMETER_INVALID` | `what` of `wait_for` outside the set |
@@ -604,7 +618,7 @@ Everything below only adds: tool names and return fields are the same as ever.
 `uv run python -m ponte [--repo R] [--db D] <command>` (or `PONTE_REPO` / `PONTE_DB`):
 `connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
 `specs check [DIR] [--specs DIR ...] [--json]`,
-`status`, `pending`, `agents`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out file]`, `claim <review> --agent A`,
+`status`, `pending`, `agents`, `abandon <fase> --reason TEXTO`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out file]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
 ### Guards

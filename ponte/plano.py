@@ -47,6 +47,7 @@ _SELO = {
     "CHANGES_REQUESTED": "🔁 being fixed",
     "BLOCKED": "⛔ blocked",
     "ABANDONED": "♻️ abandoned",
+    "DROPPED": "🗑 dropped",
 }
 
 

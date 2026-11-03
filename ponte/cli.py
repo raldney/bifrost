@@ -253,6 +253,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
     match args.comando:
         case "liberar-rodada":
             return core.liberar_rodada(con, args.fase, args.n, config=configuracao.carregar(repo))
+        case "abandon":
+            return core.abandonar(con, args.fase, args.reason)
         case "stats":
             return _stats(con)
         case "merge":
@@ -388,7 +390,7 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
                 return _esperar(con, args, configuracao.carregar(repo) if args.ready else None)
             case "plan" | "remember" | "forget" | "prime":
                 return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
-            case "liberar-rodada" | "stats" | "merge" | "state":
+            case "liberar-rodada" | "abandon" | "stats" | "merge" | "state":
                 return _extras(con, repo, args)
             case "seed":
                 fases = json.loads(Path(args.arquivo).read_text())["fases"]
@@ -541,6 +543,11 @@ def montar_parser() -> argparse.ArgumentParser:
     lr = sub.add_parser("liberar-rodada", help="allows more returns on a phase that hit the limit")
     lr.add_argument("fase")
     lr.add_argument("--n", type=int, default=1)
+    ab = sub.add_parser(
+        "abandon", help="takes a phase out of the plan for good (DROPPED): no review, no merge"
+    )
+    ab.add_argument("fase")
+    ab.add_argument("--reason", required=True, help="why the phase leaves the plan")
     sub.add_parser("stats", help="numbers per agent: phases, returns, findings by severity")
     mg = sub.add_parser(
         "merge", help="runs the integration script (config `integrar`) of the APPROVED phase"

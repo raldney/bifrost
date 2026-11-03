@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS phases (
     started INTEGER NOT NULL DEFAULT 0,
     merged_sha TEXT,
     claimed_by TEXT,
-    lease_until REAL
+    lease_until REAL,
+    dropped_at REAL,
+    dropped_reason TEXT
 );
 CREATE TABLE IF NOT EXISTS edges (
     from_id TEXT NOT NULL REFERENCES phases(id),
@@ -130,6 +132,10 @@ def _migrar(con: sqlite3.Connection) -> None:
     colunas = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
     if "extra_rounds" not in colunas:
         con.execute("ALTER TABLE phases ADD COLUMN extra_rounds INTEGER NOT NULL DEFAULT 0")
+    if "dropped_at" not in colunas:
+        con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
+    if "dropped_reason" not in colunas:
+        con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
 
 
 @contextmanager
@@ -268,12 +274,15 @@ def _ultimo_review(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row | None:
 
 def status_da_fase(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> str:
     """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (approved, waiting for the owner's
-    merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim) or MERGED. Derived,
-    never stored: there is no duplicated state between `phases` and `reviews`."""
+    merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
+    (taken out of the plan for good by `abandonar`; checked after MERGED and before the reviews).
+    Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
     agora = _agora(agora)
     f = _fase(con, fase_id)
     if f["merged_sha"]:
         return "MERGED"
+    if f["dropped_at"] is not None:
+        return "DROPPED"
     r = _ultimo_review(con, fase_id)
     if r is not None:
         if r["verdict"] == "changes_requested":
@@ -300,7 +309,7 @@ def _bloqueadores_pendentes(con: sqlite3.Connection, fase_id: str, agora: float)
             "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (fase_id,)
         ).fetchall()
     ]
-    return [i for i in ids if status_da_fase(con, i, agora) != "MERGED"]
+    return [i for i in ids if status_da_fase(con, i, agora) not in ("MERGED", "DROPPED")]
 
 
 def bloqueios(con: sqlite3.Connection, fase_id: str, agora: float | None = None) -> list[str]:
@@ -573,6 +582,11 @@ def request_review(  # noqa: PLR0913
             codigo="BRANCH_PROTECTED",
         )
     f = _fase_do_branch(con, branch)
+    if f["dropped_at"] is not None and not f["merged_sha"]:
+        raise ErroPonte(
+            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
+            codigo="PHASE_DROPPED",
+        )
     if f["claimed_by"] != agent:
         raise ErroPonte(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
@@ -897,8 +911,9 @@ def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any
          "agente": f["claimed_by"], "branch": f["branch"]}
         for f in _fases(con)
     ]  # fmt: skip
+    vivas = [f for f in fases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {
-        "mescladas": f"{sum(1 for f in fases if f['status'] == 'MERGED')}/{len(fases)}",
+        "mescladas": f"{sum(1 for f in vivas if f['status'] == 'MERGED')}/{len(vivas)}",
         "fases": fases,
     }
 
@@ -928,6 +943,56 @@ def liberar_rodada(
     con.execute("UPDATE phases SET extra_rounds = extra_rounds + ? WHERE id=?", (n, fase_id))
     f = _fase(con, fase_id)
     return {"fase": fase_id, "teto": _cfg(config).max_rodadas + f["extra_rounds"]}
+
+
+def abandonar(
+    con: sqlite3.Connection, fase_id: str, motivo: str, agora: float | None = None
+) -> dict[str, Any]:
+    """Takes the phase out of the plan for good (status DROPPED): no review and no merge needed.
+    Allowed from OPEN, ABANDONED (expired claim), CHANGES_REQUESTED and BLOCKED. Refused if the
+    phase is merged or already dropped, if someone is working on it (IN_PROGRESS, IN_REVIEW,
+    APPROVED) or if a live phase still depends on it: the owner removes that dependency first."""
+    agora = _agora(agora)
+    texto = motivo.strip()
+    if not texto:
+        raise ErroPonte(
+            "abandon needs a reason: say why the phase leaves the plan",
+            codigo="DROP_REASON_REQUIRED",
+        )
+    with transacao(con):
+        f = _fase(con, fase_id)
+        if f["merged_sha"]:
+            raise ErroPonte(
+                f"phase '{fase_id}' is already merged: it cannot be dropped",
+                codigo="PHASE_ALREADY_MERGED",
+            )
+        st = status_da_fase(con, fase_id, agora)
+        if st == "DROPPED":
+            raise ErroPonte(f"phase '{fase_id}' is already DROPPED", codigo="PHASE_ALREADY_DROPPED")
+        if st in ("IN_PROGRESS", "IN_REVIEW", "APPROVED"):
+            raise ErroPonte(
+                f"phase '{fase_id}' is {st}: someone is working on it or the owner has not "
+                "decided yet; drop it only after its review is decided and it is sent back",
+                codigo="PHASE_IN_USE",
+            )
+        dependentes = [
+            r["to_id"]
+            for r in con.execute(
+                "SELECT to_id FROM edges WHERE from_id=? AND relation='blocks' ORDER BY to_id",
+                (fase_id,),
+            ).fetchall()
+            if status_da_fase(con, r["to_id"], agora) not in ("MERGED", "DROPPED")
+        ]
+        if dependentes:
+            raise ErroPonte(
+                f"phase '{fase_id}' is a dependency of {', '.join(dependentes)} (not merged nor "
+                "dropped): remove that dependency from the plan first",
+                codigo="PHASE_HAS_DEPENDENTS",
+            )
+        con.execute(
+            "UPDATE phases SET dropped_at=?, dropped_reason=? WHERE id=?", (agora, texto, fase_id)
+        )
+    return {"fase": fase_id, "status": "DROPPED", "motivo": texto}
 
 
 def stats(con: sqlite3.Connection) -> dict[str, Any]:
