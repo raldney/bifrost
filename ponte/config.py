@@ -40,6 +40,7 @@ class MergeCfg:
     checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
+    worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
     depois: tuple[str, ...] = ()  # hooks after the merge (PONTE_* in the environment)
 
 
@@ -161,13 +162,17 @@ def _review_gate(chave: str, valor: Any) -> ReviewGate:
 
 def _merge(chave: str, valor: Any) -> MergeCfg:
     t = _tabela(chave, valor)
-    desconhecidas = sorted(set(t) - {"checks", "cwd", "worktree", "depois"})
+    desconhecidas = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "depois"})
     if desconhecidas:
         raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
     return MergeCfg(
         checks=_tupla_de_itens(f"{chave}.checks", t.get("checks", [])),
         cwd=_caminho_relativo(f"{chave}.cwd", t["cwd"]) if "cwd" in t else Path(),
         worktree=Path(_texto(f"{chave}.worktree", t["worktree"])) if "worktree" in t else None,
+        worktrees={
+            str(k): Path(_texto(f"{chave}.worktrees.{k}", v))
+            for k, v in _tabela(f"{chave}.worktrees", t.get("worktrees", {})).items()
+        },
         depois=_tupla_de_itens(f"{chave}.depois", t.get("depois", [])),
     )
 

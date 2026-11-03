@@ -479,6 +479,10 @@ worktree = "../integracao"          # checkout of the base (staging, say); relat
 checks = ["make check"]             # run in the phase's worktree
 cwd = "backend"                     # optional, relative to the worktree
 depois = ["./tools/notificar.sh"]   # optional hooks
+
+[merge.worktrees]                   # optional: one checkout per base; wins over `worktree` and the repo
+staging = "."
+"refactor/pjc-compilador" = ".claude/worktrees/integ-pjc"
 ```
 
 `integrar`/`--script` is now **legacy**: if set, ponte keeps the old behavior (the script does the whole merge,

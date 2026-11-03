@@ -60,7 +60,8 @@ def _head_da_branch(repo: Path, branch: str) -> str:
 
 
 def _integracao(repo: Path, cfg: Config, base: str) -> Path:
-    destino = repo if cfg.merge.worktree is None else repo / cfg.merge.worktree
+    escolhido = cfg.merge.worktrees.get(base, cfg.merge.worktree)  # map > single > repo
+    destino = repo if escolhido is None else repo / escolhido
     if not destino.is_dir():
         raise ErroPonte(
             f"integration checkout {destino} does not exist", codigo="MERGE_NO_WORKTREE"
