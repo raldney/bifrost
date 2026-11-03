@@ -129,7 +129,7 @@ def test_cli_sem_script_usa_o_merge_nativo(montado, repo, tmp_path, monkeypatch)
         f'branch_padrao = "wip/(?P<fase>.+)"\n[merge]\nworktree = "{integ}"\nchecks = []\n'
     )
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "cancel-1.1")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert rodar(repo, db, "merge", "cancel-1.1") == 0
     con = core.abrir(db)
     assert core.status_da_fase(con, "cancel-1.1") == "MERGED"

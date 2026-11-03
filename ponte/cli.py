@@ -31,10 +31,10 @@ def _confirmar_ok_humano(
     acao: str = "the critical merge",
     codigo: str = "PONTE_ERROR",
 ) -> None:
-    """`--user-ok` only counts when typed by a person at a terminal: it requires interactive stdin
-    and stdout and that the person types the phase id. It stops an agent that calls the CLI from a
-    shell with no terminal; it is NOT a security boundary against whoever already has the same
-    system user (README, §10)."""
+    """`--user-ok` only counts when answered by a person at a terminal: it requires interactive
+    stdin and stdout and a `y` at the prompt. It stops an agent that calls the CLI from a shell
+    with no terminal; it is NOT a security boundary against whoever already has the same system
+    user (README, §10)."""
     if not _terminal_interativo():
         raise core.ErroPonte(
             f"{'' if codigo == 'PONTE_ERROR' else f'[{codigo}] '}"
@@ -45,9 +45,9 @@ def _confirmar_ok_humano(
     r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
         raise core.ErroPonte(f"review {review_id} does not exist")
-    digitado = input(f"Authorize {acao} of review {review_id}? Type the phase id ({r[0]}): ")
-    if digitado.strip() != r[0]:
-        raise core.ErroPonte("the confirmation does not match the phase; nothing was stored")
+    resposta = input(f"Authorize {acao} of review {review_id} (phase {r[0]})? [y/N]: ")
+    if resposta.strip().lower() not in ("y", "yes", "s", "sim"):
+        raise core.ErroPonte("not confirmed; nothing was stored")
 
 
 def _usuario_do_sistema() -> str:

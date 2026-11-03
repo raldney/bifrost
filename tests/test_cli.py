@@ -45,7 +45,7 @@ def test_erro_vira_codigo_1_e_mensagem_no_stderr(repo, tmp_path, capsys):
 
 def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     db = tmp_path / "s.db"
     con = core.abrir(db)
     core.semear(con, repo, [fase("a")])
@@ -106,10 +106,10 @@ def test_user_ok_sem_terminal_interativo_e_recusado(repo, tmp_path, capsys, monk
 def test_user_ok_com_confirmacao_errada_nao_grava(repo, tmp_path, capsys, monkeypatch):
     db, review = montar_review_critico(repo, tmp_path)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "outra-coisa")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
     assert rodar(repo, db, *args) == 1
-    assert "does not match" in capsys.readouterr().err
+    assert "not confirmed" in capsys.readouterr().err
 
 
 def montar_fase_aprovada(repo, tmp_path, *, critica):
@@ -147,16 +147,16 @@ def test_merge_critico_sem_terminal_e_recusado(repo, tmp_path, capsys, monkeypat
 def test_merge_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "outra")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     assert _merge(repo, db, script, "--user-ok") == 1
-    assert "does not match" in capsys.readouterr().err
+    assert "not confirmed" in capsys.readouterr().err
     assert not rastro.exists()
 
 
 def test_merge_critico_com_terminal_e_id_certo_roda_o_script(repo, tmp_path, monkeypatch):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert _merge(repo, db, script, "--user-ok") == 0
     assert rastro.exists()
 
@@ -183,9 +183,9 @@ def test_merge_nao_critico_sem_terminal_e_recusado_com_codigo_proprio(
 def test_merge_nao_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "outra")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     assert _merge(repo, db, script) == 1
-    assert "does not match" in capsys.readouterr().err
+    assert "not confirmed" in capsys.readouterr().err
     assert not rastro.exists()
     assert _eventos_merge(db) == []
 
@@ -195,7 +195,7 @@ def test_merge_nao_critico_com_terminal_e_id_certo_roda_o_script_com_a_variavel(
 ):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     monkeypatch.delenv("PONTE_MERGE_CONFIRMADO", raising=False)
     script.write_text(f'#!/bin/sh\necho "$PONTE_MERGE_CONFIRMADO" > {rastro}\n')
     assert _merge(repo, db, script) == 0
@@ -210,7 +210,7 @@ def test_merge_critico_continua_exigindo_user_ok_alem_do_terminal(
 ):
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert _merge(repo, db, script) == 1
     assert "--user-ok" in capsys.readouterr().err
     assert not rastro.exists()
@@ -229,7 +229,7 @@ def _eventos_merge(db):
 def test_merge_grava_evento_merge_confirmed_so_no_caso_certo(repo, tmp_path, monkeypatch):
     db, script, _ = montar_fase_aprovada(repo, tmp_path, critica=False)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     monkeypatch.setattr(cli, "_usuario_do_sistema", lambda: "dono")
     assert _merge(repo, db, script) == 0
     [(agente, ref, dados)] = _eventos_merge(db)
@@ -260,7 +260,7 @@ def test_merge_passa_fase_branch_e_base_do_banco_ao_script_por_ambiente(
     base = con.execute("SELECT base_branch FROM phases").fetchone()[0]
     con.close()
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "a")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert rodar(repo, db, "merge", "a", "--script", str(script)) == 0
     sufixo, review, fase_id, branch, base_env = rastro.read_text().strip().split("|")
     assert (sufixo, fase_id, branch, base_env) == (

@@ -491,7 +491,7 @@ receiving `$1` suffix, `$2` review, `$3` message, plus `PONTE_FASE`, `PONTE_BRAN
 #### Owner's confirmation
 
 **Agents do not merge; the owner commands it.** `ponte merge <phase>` refuses unless stdin and stdout are an
-interactive terminal and the person types the phase id. Without a terminal it fails with `MERGE_NEEDS_OWNER`: run
+interactive terminal and the person answers `y` to the prompt. Without a terminal it fails with `MERGE_NEEDS_OWNER`: run
 the command yourself in your own terminal. This applies to every phase; a critical one additionally requires
 `--user-ok`.
 
@@ -507,7 +507,7 @@ and can set the variable by hand (see §10 and SECURITY.md).
 
 If the phase touches `backend/migrations/`, `.github/workflows/`, `Dockerfile` or `backend/server.py` (or has
 `critical: true`), `merged` requires your go-ahead. This parameter does not exist in MCP; the go-ahead comes from
-the CLI, which requires an **interactive terminal** (stdin and stdout) and that you **type the phase id** to
+the CLI, which requires an **interactive terminal** (stdin and stdout) and that you answer **y** to
 confirm:
 
 ```bash
@@ -515,7 +515,7 @@ cd ~/Projects/ponte
 uv run python -m ponte --repo ~/Projects/extrator-calculos claim <review_id> --agent claude-1
 uv run python -m ponte --repo ~/Projects/extrator-calculos submit <review_id> --agent claude-1 \
   --verdict merged --user-ok
-# Authorize the critical merge of review 7? Type the phase id (pjc-1.4): pjc-1.4
+# Authorize the critical merge of review 7 (phase pjc-1.4)? [y/N]: y
 ```
 
 This stops an agent that calls the CLI from a shell with no terminal, but it is **not a security boundary**: see
@@ -855,7 +855,7 @@ to see what an agent is doing: `tail -f` that file.
 - **`ponte stats`:** per agent: phases, merged, reviews, returns, returns per phase and findings by severity. It
   is each agent's objective grade.
 - **`ponte merge <fase>`:** runs the `integrar.sh` of the `APPROVED` phase with the right review (no typing the
-  suffix nor the id). A critical phase requires `--user-ok` **and** an interactive terminal with the phase id
+  suffix nor the id). A critical phase requires `--user-ok` **and** an interactive terminal with a `y` confirmation
   typed (the same confirmation as `submit`); without a terminal the merge is refused: run it yourself.
 - **`ponte state export|import`:** mirrors phases, dependencies and reviews into `.ponte/estado.jsonl` (version it
   in git) to resume on another computer; `import` only adds and brings the missing `merged_sha`.
