@@ -36,7 +36,9 @@ class Config:
     limite_agentes: int = 3
     max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
     touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
-    specs: dict[str, Any] = field(default_factory=dict)  # `[specs]` table, read by specs.py
+    specs: dict[str, Any] = field(
+        default_factory=dict[str, Any]
+    )  # `[specs]` table, read by specs.py
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: an item ending in "/" matches everything under the directory; the others,
