@@ -1,10 +1,11 @@
 """Checks the plan's fichas and specs. Knows no project: what is specific to each repo lives in
 `.ponte/config.toml`, section `[specs]`.
 
-Generic rules (always): fields and types of the front matter, repeated `id`, `depende_de` and
-`absorve` citing an id that does not exist, dependency cycle, a unit that absorbs itself or that
-absorbs each other with another unit, and a warning for overlapping `toca` between units of the
-same lane with no dependency between them.
+Generic rules (always): fields and types of the front matter, repeated `id`, `depends_on` and
+`absorbs` citing an id that does not exist, dependency cycle, a unit that absorbs itself or that
+absorbs each other with another unit, and a warning for overlapping `touches` between units of the
+same lane with no dependency between them. The old spellings (`depende_de`, `absorve`, `toca`...)
+are read as aliases; messages quote the spelling the author wrote.
 
 Project rules (without the section, they do not run):
 
@@ -15,25 +16,24 @@ Project rules (without the section, they do not run):
     [specs]
     exigir_caminhos_existentes = '`(src/[\\w./-]+)`'   # regex with one group: the cited path
 
-The cited path must exist at the repository root or match a glob of the unit's `toca`.
+The cited path must exist at the repository root or match a glob of the unit's `touches`.
 """
 
 import fnmatch
 import re
-import tomllib
 from collections.abc import Collection, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from itertools import combinations
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
 from ponte import config as configuracao
-from ponte import plano
+from ponte import frontmatter, plano
 from ponte.erros import ErroPonte
 
 CONFIG = Path(".ponte") / "config.toml"
-_LISTAS = ("depende_de", "absorve", "toca")
-_DESCRICAO = {"prioridade": "integer", "critica": "true or false"}
+_LISTAS = ("depends_on", "absorbs", "touches")
+_DESCRICAO = {"priority": "integer", "critica": "true or false"}
 _DESCRICAO.update({campo: "list of strings" for campo in _LISTAS})
 
 
@@ -66,11 +66,16 @@ class Relatorio:
 class _Unidade:
     arquivo: Path
     texto: str
-    meta: dict[str, Any]
+    meta: dict[str, Any]  # canonical keys (see `frontmatter.normalizar`)
+    escrito: dict[str, str] = field(default_factory=dict[str, str])  # canonical -> alias written
 
     @property
     def id(self) -> str:
         return str(self.meta.get("id"))
+
+    def nome(self, campo: str) -> str:
+        """The spelling of the field as the author wrote it (for messages)."""
+        return self.escrito.get(campo, campo)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,19 +115,6 @@ def _regras(cfg: dict[str, Any]) -> _Regras:
     return _Regras(tuple(proibidos), caminho)
 
 
-def _front_matter(texto: str) -> tuple[dict[str, Any] | None, str | None]:
-    """(meta, error). Without front matter, (None, None): the file is not a unit."""
-    if not texto.startswith("+++\n"):
-        return None, None
-    fim = texto.find("\n+++\n", 4)
-    if fim < 0:
-        return None, "no closing '+++' line"
-    try:
-        return tomllib.loads(texto[4:fim]), None
-    except tomllib.TOMLDecodeError as e:
-        return None, f"invalid TOML ({e})"
-
-
 def _achado(nivel: str, arquivo: Path, campo: str, msg: str) -> Problema:
     return Problema(nivel, arquivo.name, campo, f"{arquivo.name}: {msg}")
 
@@ -132,7 +124,7 @@ def _lista_de_textos(valor: object) -> TypeGuard[list[str]]:
 
 
 def _tipo_ok(campo: str, valor: object) -> bool:
-    if campo == "prioridade":
+    if campo == "priority":
         return isinstance(valor, int) and not isinstance(valor, bool)
     if campo == "critica":
         return isinstance(valor, bool)
@@ -158,8 +150,9 @@ def _tipos(u: _Unidade) -> list[Problema]:
     for campo, valor in m.items():
         if campo in plano.CAMPOS and not _tipo_ok(campo, valor):
             esperado = _DESCRICAO.get(campo, "text")
+            nome = u.nome(campo)
             achados.append(_achado(
-                "erro", u.arquivo, campo, f"field {campo} must be {esperado}, got {valor!r}"
+                "erro", u.arquivo, nome, f"field {nome} must be {esperado}, got {valor!r}"
             ))  # fmt: skip
     return achados
 
@@ -187,16 +180,18 @@ def _mapear(unidades: list[_Unidade]) -> tuple[dict[str, _Unidade], list[Problem
 def _referencias(por_id: dict[str, _Unidade]) -> list[Problema]:
     achados: list[Problema] = []
     for u in por_id.values():
-        for campo in ("depende_de", "absorve"):
+        for campo in ("depends_on", "absorbs"):
+            nome = u.nome(campo)
             for alvo in _lista(u.meta, campo):
                 if alvo not in por_id:
                     achados.append(_achado(
-                        "erro", u.arquivo, campo,
-                        f"field {campo} cites '{alvo}', which does not exist",
+                        "erro", u.arquivo, nome,
+                        f"field {nome} cites '{alvo}', which does not exist",
                     ))  # fmt: skip
-        if u.id in _lista(u.meta, "absorve"):
+        if u.id in _lista(u.meta, "absorbs"):
+            nome = u.nome("absorbs")
             achados.append(_achado(
-                "erro", u.arquivo, "absorve", "field absorve cites the unit itself"
+                "erro", u.arquivo, nome, f"field {nome} cites the unit itself"
             ))  # fmt: skip
     return achados
 
@@ -205,15 +200,16 @@ def _absorcoes_mutuas(por_id: dict[str, _Unidade]) -> list[Problema]:
     achados: list[Problema] = []
     pares: set[tuple[str, str]] = set()
     for u in por_id.values():
-        for a in _lista(u.meta, "absorve"):
-            if a == u.id or a not in por_id or u.id not in _lista(por_id[a].meta, "absorve"):
+        for a in _lista(u.meta, "absorbs"):
+            if a == u.id or a not in por_id or u.id not in _lista(por_id[a].meta, "absorbs"):
                 continue
             par = (min(u.id, a), max(u.id, a))
             if par not in pares:
                 pares.add(par)
+                nome = u.nome("absorbs")
                 achados.append(_achado(
-                    "erro", u.arquivo, "absorve",
-                    f"field absorve: {par[0]} and {par[1]} absorb each other",
+                    "erro", u.arquivo, nome,
+                    f"field {nome}: {par[0]} and {par[1]} absorb each other",
                 ))  # fmt: skip
     return achados
 
@@ -260,38 +256,40 @@ def _conflitos(por_id: dict[str, _Unidade], mescladas: Collection[str] = ()) -> 
     absorbed ones). A unit already merged does not compete for files: a pair that includes it
     raises no warning."""
     dona = {
-        a: u.id for u in por_id.values() for a in _lista(u.meta, "absorve")
+        a: u.id for u in por_id.values() for a in _lista(u.meta, "absorbs")
         if a in por_id and a != u.id
     }  # fmt: skip
     fila = {i: u for i, u in por_id.items() if i not in dona}
     grafo = {
-        i: sorted({n for d in _lista(u.meta, "depende_de")
+        i: sorted({n for d in _lista(u.meta, "depends_on")
                    if (n := dona.get(d, d)) in fila and n != i})
         for i, u in fila.items()
     }  # fmt: skip
     achados: list[Problema] = []
     for ciclo in _ciclos(grafo):
         arquivo = fila[ciclo[0]].arquivo
+        nome = fila[ciclo[0]].nome("depends_on")
         achados.append(_achado(
-            "erro", arquivo, "depende_de", f"field depende_de forms a cycle: {' -> '.join(ciclo)}"
+            "erro", arquivo, nome, f"field {nome} forms a cycle: {' -> '.join(ciclo)}"
         ))  # fmt: skip
     for x, y in combinations(fila, 2):
         if x in mescladas or y in mescladas:
             continue
         ux, uy = fila[x], fila[y]
-        raia = ux.meta.get("raia")
-        if raia is None or raia != uy.meta.get("raia"):
+        raia = ux.meta.get("lane")
+        if raia is None or raia != uy.meta.get("lane"):
             continue
         if y in _alcance(grafo, x) or x in _alcance(grafo, y):
             continue
         pares = sorted({
-            (p, q) for p in _lista(ux.meta, "toca") for q in _lista(uy.meta, "toca") if _casa(p, q)
+            (p, q) for p in _lista(ux.meta, "touches") for q in _lista(uy.meta, "touches") if _casa(p, q)
         })  # fmt: skip
         if pares:
             comuns = ", ".join(p if p == q else f"{p} ~ {q}" for p, q in pares)
+            nome = ux.nome("touches")
             achados.append(_achado(
-                "aviso", ux.arquivo, "toca",
-                f"field toca of {x} conflicts with {y} (lane {raia}, no dependency between them):"
+                "aviso", ux.arquivo, nome,
+                f"field {nome} of {x} conflicts with {y} (lane {raia}, no dependency between them):"
                 f" {comuns}",
             ))  # fmt: skip
     return achados
@@ -308,12 +306,13 @@ def _textos(u: _Unidade, repo: Path, regras: _Regras) -> list[Problema]:
     if regras.caminho is not None:
         citados = dict.fromkeys(m.group(1) for m in regras.caminho.finditer(u.texto))
         for p in citados:
-            toca = _lista(u.meta, "toca")
+            toca = _lista(u.meta, "touches")
             if (repo / p).exists() or any(fnmatch.fnmatchcase(p, t) for t in toca):
                 continue
             achados.append(_achado(
                 "erro", u.arquivo, "texto",
-                f"cites the path '{p}', which does not exist at the repo root nor match the toca",
+                f"cites the path '{p}', which does not exist at the repo root nor match the "
+                f"{u.nome('touches')}",
             ))  # fmt: skip
     return achados
 
@@ -326,7 +325,7 @@ def verificar(
 ) -> Relatorio:
     """Checks the `ut-*.md` files in `pasta` and the `SPEC-*.md` files in `pastas_specs`
     (default: the spec folders next to the plan, as in `plan sync`). `mescladas`: ids already
-    merged, left out of the overlapping-`toca` warning."""
+    merged, left out of the overlapping-`touches` warning."""
     config = configuracao.carregar(repo)
     regras = _regras(config.specs)
     pastas = plano.descobrir_specs(pasta, config) if pastas_specs is None else list(pastas_specs)
@@ -337,13 +336,18 @@ def verificar(
     total = 0
     for arq in arquivos:
         texto = arq.read_text(encoding="utf-8")
-        meta, erro = _front_matter(texto)
+        meta, erro, _ = frontmatter.separar(texto)
         if erro is not None:
             total += 1
             achados.append(_achado("erro", arq, "front matter", erro))
         elif meta is not None:
             total += 1
-            unidades.append(_Unidade(arq, texto, meta))
+            norm = frontmatter.normalizar(meta)
+            achados += [
+                _achado("erro", arq, antigo, f"duplicate field: {novo} and {antigo}")
+                for novo, antigo in norm.duplicados
+            ]
+            unidades.append(_Unidade(arq, texto, norm.meta, norm.escrito))
     for u in unidades:
         achados += _tipos(u)
     por_id, duplicados = _mapear(unidades)

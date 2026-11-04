@@ -65,8 +65,8 @@ def test_conjunto_valido_nao_tem_problema_e_sai_0(repo, fichas):
 def test_campo_obrigatorio_ausente(repo, fichas):
     ficha(fichas, "c", 'id = "t-c"')
     p = unico(specs.verificar(repo, fichas))
-    assert (p.arquivo, p.campo) == ("ut-c.md", "titulo")
-    assert "ut-c.md" in p.mensagem and "titulo" in p.mensagem
+    assert (p.arquivo, p.campo) == ("ut-c.md", "title")
+    assert "ut-c.md" in p.mensagem and "title" in p.mensagem
 
 
 def test_prioridade_que_nao_e_inteiro(repo, fichas):
@@ -250,9 +250,9 @@ def test_json_traz_os_mesmos_dados(repo, fichas):
     assert dados["specs"] == 3 and dados["erros"] == 1 and dados["avisos"] == 0
     (achado,) = dados["problemas"]
     assert {k: achado[k] for k in ("nivel", "arquivo", "campo")} == {
-        "nivel": "erro", "arquivo": "ut-c.md", "campo": "titulo",
+        "nivel": "erro", "arquivo": "ut-c.md", "campo": "title",
     }  # fmt: skip
-    assert "ut-c.md" in achado["mensagem"] and "titulo" in achado["mensagem"]
+    assert "ut-c.md" in achado["mensagem"] and "title" in achado["mensagem"]
 
 
 def test_cli_sai_1_com_erro_e_mostra_o_resumo(repo, fichas, capsys):
@@ -323,3 +323,49 @@ def test_cli_ignora_fases_mescladas_do_banco(repo, fichas, tmp_path, capsys):
     assert cli.main(sem_banco) == 0
     assert "1 warnings" in capsys.readouterr().out
     assert not (tmp_path / "nao-existe.db").exists()
+
+
+# --- English canonical keys, old spellings as aliases ---------------------------------------
+
+
+def test_chaves_em_ingles_valem_como_as_antigas(repo, tmp_path):
+    d = repo / "plano" / "unidades"
+    ficha(d, "a", 'id = "t-a"\ntitle = "A"\nlane = "R"\ntouches = ["src/a.py"]\npriority = 1')
+    ficha(d, "b", 'id = "t-b"\ntitle = "B"\ndepends_on = ["t-a"]\nlane = "R"')
+    rel = specs.verificar(repo, d)
+    assert rel.unidades == 2 and rel.problemas == ()
+
+
+def test_chaves_em_ingles_sao_validadas_como_as_antigas(repo, fichas):
+    ficha(fichas, "c", 'id = "t-c"\ntitle = "C"\ndepends_on = ["t-zero"]')
+    p = unico(specs.verificar(repo, fichas))
+    assert p.campo == "depends_on" and "field depends_on cites 't-zero'" in p.mensagem
+
+
+def test_mensagem_cita_a_grafia_que_o_usuario_escreveu(repo, fichas):
+    ficha(fichas, "c", 'id = "t-c"\ntitulo = "C"\nprioridade = "alta"')
+    p = unico(specs.verificar(repo, fichas))
+    assert p.campo == "prioridade" and "field prioridade must be integer" in p.mensagem
+
+
+def test_campo_nas_duas_grafias_e_erro(repo, fichas):
+    ficha(fichas, "c", 'id = "t-c"\ntitle = "C"\ntitulo = "C"')
+    p = unico(specs.verificar(repo, fichas))
+    assert p.campo == "titulo" and "duplicate field: title and titulo" in p.mensagem
+
+
+def test_ciclo_e_conflito_de_toca_com_chaves_em_ingles(repo):
+    d = repo / "plano" / "unidades"
+    d.mkdir(parents=True)
+    ficha(d, "a", 'id = "t-a"\ntitle = "A"\ndepends_on = ["t-b"]')
+    ficha(d, "b", 'id = "t-b"\ntitle = "B"\ndepends_on = ["t-a"]')
+    ficha(d, "c", 'id = "t-c"\ntitle = "C"\nlane = "R"\ntouches = ["src/a.py"]')
+    ficha(d, "d", 'id = "t-d"\ntitle = "D"\nlane = "R"\ntouches = ["src/a.py"]')
+    rel = specs.verificar(repo, d)
+    assert "forms a cycle" in unico(rel).mensagem
+    assert "conflicts with t-d" in unico(rel, "aviso").mensagem
+
+
+def test_campos_do_padrao_nao_sao_desconhecidos(repo, fichas):
+    ficha(fichas, "c", 'id = "t-c"\ntitle = "C"\nkind = "unit"\nstatus = "draft"\narea = "x"')
+    assert specs.verificar(repo, fichas).problemas == ()
