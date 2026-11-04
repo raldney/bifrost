@@ -550,3 +550,17 @@ def test_caminho_que_nao_existe_e_erro_claro(repo):
 def test_data_com_hora_do_toml_nao_e_data_valida(repo):
     plano(repo, PLANO + "\ncreated_at = 2026-11-04T10:00:00")
     assert um(verificar(repo), "date", "erro").campo == "created_at"
+
+
+def test_terceiro_documento_com_o_mesmo_id_da_dupla_unit_spec_e_erro(repo):
+    unidade(repo, "a", u("pjc-1"))
+    spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
+    spec(repo, "b", u("pjc-1").replace('"unit"', '"spec"'))
+    rel = verificar(repo)
+    assert um(rel, "id", "erro").caminho.endswith("SPEC-b.md")
+    assert len(achados(rel, "unit-and-spec", "aviso")) == 1
+
+
+def test_spec_sem_title_e_erro(repo):
+    spec(repo, "a", 'id = "pjc-1"\nkind = "spec"\nstatus = "draft"')
+    assert um(verificar(repo), "missing-field", "erro").campo == "title"

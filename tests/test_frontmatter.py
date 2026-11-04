@@ -59,7 +59,8 @@ def test_separar_sem_front_matter():
 
 
 def test_separar_sem_fechamento():
-    assert frontmatter.separar('+++\nid = "a"\n')[1] == "no closing '+++' line"
+    texto = '+++\nid = "a"\n'
+    assert frontmatter.separar(texto) == (None, "no closing '+++' line", texto)
 
 
 def test_separar_toml_invalido():
