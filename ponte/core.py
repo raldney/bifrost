@@ -112,6 +112,12 @@ def _identidade_repo(repo: Path) -> str:
     return f"{nome}-{hashlib.sha1(str(comum).encode()).hexdigest()[:8]}"
 
 
+def nome_do_repo(repo: Path) -> str:
+    """Repository folder name, taken from the common git directory (so a worktree gives the name of
+    its repository, not of its own folder)."""
+    return _identidade_repo(repo).rsplit("-", 1)[0]
+
+
 def caminho_estado(repo: Path) -> Path:
     """`~/.local/state/ponte/<name>-<hash>/state.db`: outside the tree, the same for every worktree
     of the repository and never versioned."""

@@ -59,6 +59,7 @@ class Verificacao:
     ok: bool
     detalhe: str
     dica: str = ""
+    aviso: bool = False  # passes (`ok`), but worth a look: printed as `!!`, exit code unaffected
 
 
 def raiz_do_repo(a_partir_de: Path) -> Path | None:

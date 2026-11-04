@@ -46,13 +46,21 @@ _DESCRICOES: dict[str, str] = {
         "(integration checkout), `depois` (hooks after the merge). Absent = plain merge."
     ),
     "specs": "Project rules for `ponte specs check` (proibir_padroes, exigir_caminhos_existentes).",
+    "sync": (
+        "Native backup/sync of the state database: `destino` (`s3://bucket/prefix` or "
+        "`dir:/abs/path`, required), `nome` (stable repository key), `intervalo` (seconds between "
+        "automatic pushes, 0 = manual), `reter` (snapshots kept). Absent = off."
+    ),
 }
 _EXEMPLOS = {
     "integrar": "tools/integrar.sh",
     "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
+    "sync": '{ destino = "dir:/mnt/backup/ponte", intervalo = 60, reter = 30 }',
     "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
 }
-_BRUTOS = frozenset({"review_gate", "merge"})  # TOML tables: the example is already TOML text
+_BRUTOS = frozenset(
+    {"review_gate", "merge", "sync"}
+)  # TOML tables: the example is already TOML text
 
 
 def _valor(v: Any) -> str:

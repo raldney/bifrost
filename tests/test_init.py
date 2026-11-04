@@ -88,12 +88,12 @@ def test_toml_gerado_carrega_com_os_padroes(alvo):
 
 
 def test_toda_chave_da_config_aparece_com_o_padrao_documentado(alvo):
-    """Descomentar todas as chaves (menos `integrar`, `review_gate` e `merge`, sem padrão) tem de dar a Config padrão."""  # noqa: E501
+    """Descomentar todas as chaves (menos `integrar`, `review_gate`, `merge` e `sync`, sem padrão) tem de dar a Config padrão."""  # noqa: E501
     inicio.iniciar(alvo)
     texto = (alvo / ".ponte" / "config.toml").read_text()
     for campo in dataclasses.fields(config.Config):
         assert re.search(rf"^# {campo.name} = ", texto, re.M), campo.name
-    ativo = re.sub(r"^# (?!integrar |review_gate |merge )(\w+ = )", r"\1", texto, flags=re.M)
+    ativo = re.sub(r"^# (?!integrar |review_gate |merge |sync )(\w+ = )", r"\1", texto, flags=re.M)
     (alvo / ".ponte" / "config.toml").write_text(ativo)
     assert config.carregar(alvo) == config.Config()
 

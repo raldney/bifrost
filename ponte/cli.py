@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, estado, guarda, memoria, mesclar, plano, specs
+from ponte import conectar, core, estado, guarda, memoria, mesclar, plano, specs, sync
 from ponte import config as configuracao
 from ponte import init as inicio
 from ponte.log import registrar
@@ -487,13 +487,59 @@ def _gerenciar(args: argparse.Namespace) -> int:
         finally:
             con.close()
     verificacoes = conectar.diagnosticar(repo, caminho_db=banco)
+    verificacoes += _verificar_sync(repo, banco)
     if args.sondar:
         verificacoes.append(conectar.sondar_servidor(repo, banco=banco))
     for v in verificacoes:
-        print(f"{'ok' if v.ok else 'XX'}  {v.nome:22} {v.detalhe}")  # noqa: T201
+        marca = "!!" if v.ok and v.aviso else "ok" if v.ok else "XX"
+        print(f"{marca}  {v.nome:22} {v.detalhe}")  # noqa: T201
         if not v.ok and v.dica:
             print(f"      -> {v.dica}")  # noqa: T201
     return 0 if all(v.ok for v in verificacoes) else 1
+
+
+def _destino_sync(
+    repo: Path, cfg: configuracao.Config
+) -> tuple[configuracao.SyncCfg, sync.Destino]:
+    if cfg.sync is None:
+        raise core.ErroPonte(
+            "no [sync] table in .ponte/config.toml (add `[sync]` with a `destino`)",
+            codigo="SYNC_NOT_CONFIGURED",
+        )
+    return cfg.sync, sync.abrir_destino(cfg.sync, sync.chave_do_repo(repo, cfg.sync))
+
+
+def _banco_de(args: argparse.Namespace, repo: Path) -> Path:
+    return Path(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
+
+
+def _sincronizar(args: argparse.Namespace) -> Any:
+    """`sync status|push|pull`: no `core.abrir` here, because `pull` replaces the database file."""
+    repo = _repo(args)
+    cfg, destino = _destino_sync(repo, configuracao.carregar(repo))
+    banco = _banco_de(args, repo)
+    match args.acao:
+        case "status":
+            return sync.status(banco, destino)
+        case "push":
+            return sync.push(banco, destino, reter=cfg.reter, forcar=args.forcar)
+        case _:
+            return sync.pull(banco, destino, forcar=args.forcar)
+
+
+def _verificar_sync(repo: Path, banco: Path) -> list[conectar.Verificacao]:
+    """Doctor's `sync` check: only when `[sync]` is configured; never raises."""
+    try:
+        cfg = configuracao.carregar(repo)
+        if cfg.sync is None:
+            return []
+        sincronia, destino = _destino_sync(repo, cfg)
+        if not banco.is_file():
+            return [conectar.Verificacao("sync", True, "no local database yet", "ponte sync pull",
+                                         aviso=True)]  # fmt: skip
+        return [sync.verificar(banco, destino, sincronia)]
+    except core.ErroPonte as e:
+        return [conectar.Verificacao("sync", False, str(e)[:200])]
 
 
 def _iniciar(args: argparse.Namespace) -> int:
@@ -589,6 +635,13 @@ def montar_parser() -> argparse.ArgumentParser:
     )
     stt.add_argument("acao", choices=("export", "import"))
     stt.add_argument("--arquivo")
+    sy = sub.add_parser(
+        "sync", help="backup/sync of the state database (needs [sync] in the config)"
+    )
+    sy.add_argument("acao", choices=("status", "push", "pull"))
+    sy.add_argument(
+        "--forcar", action="store_true", help="ignore the divergence guard (single-writer rule)"
+    )
     rm = sub.add_parser("remember", help="stores a durable project fact")
     rm.add_argument("texto")
     rm.add_argument("--tag", help="groups the fact in `prime` (e.g. decisao, preferencia)")
@@ -671,6 +724,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _iniciar(args)
         if args.comando == "specs":
             return _specs(args)
+        if args.comando == "sync":
+            _imprimir(_sincronizar(args))
+            return 0
         if args.comando in ("connect", "disconnect", "doctor"):
             return _gerenciar(args)
         resultado = _executar(args)
