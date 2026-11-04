@@ -545,3 +545,8 @@ def test_spec_que_substitui_a_ficha_tem_as_referencias_conferidas(repo):
 def test_caminho_que_nao_existe_e_erro_claro(repo):
     with pytest.raises(ErroPonte, match="does not exist"):
         verificar(repo, caminhos=[repo / "nao-existe.md"])
+
+
+def test_data_com_hora_do_toml_nao_e_data_valida(repo):
+    plano(repo, PLANO + "\ncreated_at = 2026-11-04T10:00:00")
+    assert um(verificar(repo), "date", "erro").campo == "created_at"
