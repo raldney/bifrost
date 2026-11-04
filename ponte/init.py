@@ -46,6 +46,11 @@ _DESCRICOES: dict[str, str] = {
         "(integration checkout), `depois` (hooks after the merge). Absent = plain merge."
     ),
     "specs": "Project rules for `ponte specs check` (proibir_padroes, exigir_caminhos_existentes).",
+    "docs": (
+        "Where `ponte docs check` finds each kind of document (globs from the repo root, a "
+        "string or a list): `plans_glob`, `units_glob`, `specs_glob`, `decisions_glob`, "
+        "`runbooks_glob`, and `path_roots` (roots whose cited paths must exist)."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destino` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `nome` (stable repository key), `intervalo` (seconds between "
@@ -56,10 +61,16 @@ _EXEMPLOS = {
     "integrar": "tools/integrar.sh",
     "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
     "sync": '{ destino = "dir:/mnt/backup/ponte", intervalo = 60, reter = 30 }',
+    "docs": (
+        '{ plans_glob = ["docs/plans/*.md"], units_glob = ["docs/plans/unidades/ut-*.md"], '
+        'specs_glob = ["docs/specs/*/SPEC-*.md"], decisions_glob = ["docs/decisions/*.md"], '
+        'runbooks_glob = ["docs/runbooks/*.md"], '
+        'path_roots = ["backend", "frontend", "docs", "infra"] }'
+    ),
     "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
 }
 _BRUTOS = frozenset(
-    {"review_gate", "merge", "sync"}
+    {"review_gate", "merge", "sync", "docs"}
 )  # TOML tables: the example is already TOML text
 
 
