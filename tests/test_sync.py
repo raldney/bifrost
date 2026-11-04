@@ -260,8 +260,10 @@ def test_pull_com_checksum_corrompido_nao_substitui_nada(banco, dest, tmp_path):
     assert sorted(p.name for p in banco.parent.iterdir() if p.name.startswith(".")) == []
 
 
-def test_pull_remove_wal_e_shm_antigos_so_depois_de_trocar(banco, dest, tmp_path):
+def test_pull_remove_wal_e_shm_antigos_so_depois_de_trocar(dest, tmp_path):
     _snapshot_de(tmp_path, dest, 5)
+    banco = tmp_path / "nova" / "state.db"  # sem banco: nada abre/limpa o WAL velho antes
+    banco.parent.mkdir()
     wal, shm = banco.with_name("state.db-wal"), banco.with_name("state.db-shm")
     wal.write_bytes(b"velho")
     shm.write_bytes(b"velho")

@@ -25,6 +25,8 @@ compiler refactor (integration branch, lanes, per-phase scope, agent limit).
 10. [Known limitations](#10-known-limitations)
 11. [Development](#11-development)
 
+Also: [Sync: the state database across machines](#sync-the-state-database-across-machines).
+
 ---
 
 ## Quick start: `init`, `guard` and `install-hook`
@@ -333,6 +335,7 @@ unknown key or an invalid value is an error naming the key and the file; ponte n
 | `touches_vazio` | `"recusar"` | What to do when the phase declares no `touches` (`toca` in the ficha) and the review has changed files. `"recusar"` (default, safe): `request_review` is refused, because without a scope any change would pass. `"livre"`: the old behavior, no scope check. Any other value is an error. **Behavior change (default):** before, an empty `touches` allowed everything. |
 | `review_gate` | absent | Quality gate of `request_review` (table, see below). Absent = ponte runs nothing. |
 | `merge` | `{}` | Native `ponte merge` (table, see §6.3). |
+| `sync` | absent | Native backup/sync of the state database (table, see [Sync](#sync-the-state-database-across-machines)). Absent = off. |
 | `specs` | `{}` | Table with the project rules of `ponte specs check`: `proibir_padroes` (list of `padrao` + `motivo`) and `exigir_caminhos_existentes` (regex with one group). See section 3.0. |
 
 ```toml
@@ -676,7 +679,7 @@ Everything below only adds: tool names and return fields are the same as ever.
 
 `uv run python -m ponte [--repo R] [--db D] <command>` (or `PONTE_REPO` / `PONTE_DB`):
 `connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
-`specs check [DIR] [--specs DIR ...] [--json]`,
+`specs check [DIR] [--specs DIR ...] [--json]`, `sync status|push|pull [--forcar]`,
 `status`, `pending`, `agents`, `abandon <fase> --reason TEXTO`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out file]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
@@ -701,6 +704,7 @@ Protected branches: `main`, `master`, `staging` and any registered `base_branch`
 ponte/core.py     rules and state (no MCP SDK): phases, edges, reviews, guards, seed, export
 ponte/server.py   MCP server (stdio), a thin shell over the core
 ponte/cli.py      CLI
+ponte/sync.py     snapshot, `dir:`/`s3://` destinations and the single-writer guards of `[sync]`
 bin/ponte-server  launcher used by the MCP clients
 examples/         example seed (2 fictitious phases)
 tests/            real git, the CLI and the server over stdio with an MCP client
@@ -794,6 +798,69 @@ Quirks of SDK 2.x:
 
 Possible next steps: branch stacking, `ESCALAR` after 3 rounds of `changes_requested`, a short `wait_event`, a
 command to give up/reassign a phase, a merge queue (rebase + `make check` before each merge).
+
+## Sync: the state database across machines
+
+The state lives in a local SQLite file (`~/.local/state/ponte/<repo>-<hash>/state.db`), outside git and
+per machine. The same repository on another machine, or in another folder, sees an empty database. `[sync]`
+backs that file up to a destination and restores it elsewhere, with no external tool.
+
+| `[sync]` key | Default | Effect |
+|---|---|---|
+| `destino` | required | `s3://bucket/prefix` (uses the `aws` CLI) or `dir:/absolute/path` (any folder: a mount, or one another tool syncs). Any other scheme is a config error. |
+| `nome` | derived | Stable repository key under the destination: the slug of the `origin` URL's last path segment, else the folder name. Set it to pin the key. It is **not** the state path's hash, which differs per machine. |
+| `intervalo` | `60` | Seconds between automatic pushes, when the state changed. `0` = manual only (no thread, no push on exit). |
+| `reter` | `30` | Snapshots kept at the destination (integer >= 1); older ones are deleted on push. |
+
+```toml
+# s3:// (needs the `aws` CLI and credentials in the environment)
+[sync]
+destino = "s3://my-bucket/ponte"
+intervalo = 60
+reter = 30
+```
+
+```toml
+# dir: a folder (here, one that another tool syncs)
+[sync]
+destino = "dir:/home/me/Sync/ponte"
+nome = "my-repo"
+```
+
+The destination holds `<destino>/<nome>/state-YYYYMMDDTHHMMSSZ.db.gz` (a `sqlite3` online backup, so it is
+consistent with WAL and with ponte running) and `<destino>/<nome>/LATEST.json`
+(`{versao, quando, maquina, escritor, seq, sha256, arquivo}`; `seq` is the highest id of the `events` table;
+`sha256` is of the `.gz`). The snapshot is written first and `LATEST.json` last.
+
+**Commands** (JSON output, like the others): `ponte sync status` (local x remote: `seq`, time, machine,
+`divergencia`), `ponte sync push`, `ponte sync pull`. `--forcar` skips the divergence guard.
+
+**Automatic push.** With `[sync]` and `intervalo > 0`, the MCP server runs a daemon thread that, every
+`intervalo` seconds, pushes if the `events` position changed, and pushes once more when the server stops. The
+thread never raises: a failure is logged and recorded, and `ponte doctor` reports it. Without `[sync]` there
+is no thread. A sync error never fails a phase operation.
+
+**Single writer.** One machine writes at a time; the guards enforce it, they do not merge:
+
+- `push` refuses if the remote `seq` is greater than the local one, or if the remote was written by another
+  machine after this one's last `pull`/`push` (the last-seen remote is kept in `sync.json` next to the
+  database). The message says to `pull` first.
+- `pull` refuses if the local `seq` is greater than the snapshot's (it would discard local work). Before any
+  `pull` that replaces the database, the current one is copied to `state.db.antes-pull-<timestamp>`.
+- The downloaded snapshot's `sha256` is checked against `LATEST.json`, and the restored file must pass
+  SQLite's integrity check; otherwise nothing is replaced. The restore goes to a temporary file in the same
+  folder and `os.replace`s the database; the old `-wal`/`-shm` are removed only after that.
+- Equal `seq` passes in both directions; `--forcar` overrides the divergence guards (not the checksum).
+
+**Restoring on a new machine:** install ponte, put the same `[sync]` in `.ponte/config.toml` (commit it), then
+`ponte sync pull`. Stop any running ponte server of that repository before a `pull` that replaces the
+database. `ponte doctor` has a `sync` check (only with `[sync]`): it warns when the local database has 0
+phases and a snapshot exists (`ponte sync pull`), when the remote is newer, when the last automatic push
+failed, or when changes stayed unsent for more than 3 intervals.
+
+**What it does not cover.** It is a backup/hand-off, not a shared database: two writers at the same time are
+not supported (the guards catch most mistakes, not a race between two pushes). It does not merge states, and
+`events` is the only change detector (a change that writes no event is sent with the next one).
 
 ## Durable memory (`remember` / `prime`)
 
