@@ -25,7 +25,8 @@ compiler refactor (integration branch, lanes, per-phase scope, agent limit).
 10. [Known limitations](#10-known-limitations)
 11. [Development](#11-development)
 
-Also: [Sync: the state database across machines](#sync-the-state-database-across-machines).
+Also: [Sync: the state database across machines](#sync-the-state-database-across-machines) and
+[Docs check](#docs-check-ponte-docs-check).
 
 ---
 
@@ -117,11 +118,11 @@ Each plan unit is a `ut-*.md` **ficha** with the metadata in TOML front matter. 
 ```markdown
 +++
 id = "pjc-1.4"
-titulo = "Optional days off of the template"
-raia = "C"
-prioridade = 1
-depende_de = ["pjc-0.6"]
-toca = ["backend/calculation/infrastructure/pjc/builder/build_geral.py"]
+title = "Optional days off of the template"
+lane = "C"
+priority = 1
+depends_on = ["pjc-0.6"]
+touches = ["backend/calculation/infrastructure/pjc/builder/build_geral.py"]
 +++
 
 # Ficha of UT 1.4
@@ -142,11 +143,15 @@ ponte plan show docs/plans/unidades        # only prints the state table
   🔁 being fixed, ⏳ queued or 🔒 waits for <dependencies> (columns: State, UT, Title, Lane, Depends on, Ficha).
   A pending unit with its dependencies ready is already in the agent's queue.
 
-Front matter fields: `id` and `titulo` (required), `raia`, `prioridade` (1 first), `depende_de`, `toca` (file
-patterns the phase may change), `branch`, `critica`, `plano`, `absorve`.
+Front matter fields: `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches` (file
+patterns the phase may change), `branch`, `critica`, `plano` (path of the plan file), `absorbs`, plus the
+document fields of the [Docs check](#docs-check-ponte-docs-check) (`kind`, `status`, `owner`, `area`,
+`created_at`, `updated_at`, `plan`). The keys are canonical in English; the old spellings (`titulo`,
+`depende_de`, `absorve`, `toca`, `raia`, `prioridade`, `dono`) are still read as aliases, with the same
+behavior. Writing a field in both spellings is an error.
 
 **Specs (`--specs DIR`, or discovered automatically in `docs/specs/<area>/` next to `docs/plans`):** `SPEC-*.md`
-with the same front matter. A spec overrides the ficha with the same `id` and, with `absorve = ["pjc-1.6"]`,
+with the same front matter. A spec overrides the ficha with the same `id` and, with `absorbs = ["pjc-1.6"]`,
 covers other units: the absorbed ones leave the queue and the table (the owner shows up as `1.5 (+1.6)`), and
 whoever depended on them now depends on the owner. Two specs that absorb each other are an error.
 
@@ -167,9 +172,9 @@ ponte. It is generated: do not edit it by hand.
 **Checking the fichas and specs:** `ponte specs check [DIR] [--specs DIR ...] [--json]` validates the units
 before they reach the queue (`DIR` defaults to the current directory; without `--specs` it uses the specs folders
 next to the plan, as `plan sync` does). Generic rules, always on: front matter fields and types (`id` and
-`titulo` required, an unknown field is an error), a repeated `id`, `depende_de` or `absorve` naming an id that does
+`title` required, an unknown field is an error), a repeated `id`, `depends_on` or `absorbs` naming an id that does
 not exist, a dependency cycle, a unit that absorbs itself or two that absorb each other. It only **warns** when two
-units of the same lane, with no dependency between them (direct or transitive), have overlapping `toca`; units
+units of the same lane, with no dependency between them (direct or transitive), have overlapping `touches`; units
 already merged in ponte's state are left out of that warning. A spec with the same `id` as a ficha replaces it (as
 in `plan sync`); repeating an `id` within the same kind is an error. Exit code 1 if there is an error, 0 if there
 are only warnings or nothing; `--json` prints the same data.
@@ -186,7 +191,8 @@ motivo = "close before merging"
 exigir_caminhos_existentes = '`(src/[\w./-]+)`'   # regex with one group: the cited path
 ```
 
-A cited path must exist in the repo root or match a glob of the unit's own `toca`.
+A cited path must exist in the repo root or match a glob of the unit's own `touches`. Messages quote the key
+spelling the author wrote.
 
 ### 3.1 Old alternative: JSON seed
 
@@ -336,6 +342,7 @@ unknown key or an invalid value is an error naming the key and the file; ponte n
 | `review_gate` | absent | Quality gate of `request_review` (table, see below). Absent = ponte runs nothing. |
 | `merge` | `{}` | Native `ponte merge` (table, see §6.3). |
 | `sync` | absent | Native backup/sync of the state database (table, see [Sync](#sync-the-state-database-across-machines)). Absent = off. |
+| `docs` | `{}` | Table with the globs of `ponte docs check` (all optional): `plans_glob`, `units_glob`, `specs_glob`, `decisions_glob`, `runbooks_glob` (a string or a list, from the repo root) and `path_roots`. See [Docs check](#docs-check-ponte-docs-check). |
 | `specs` | `{}` | Table with the project rules of `ponte specs check`: `proibir_padroes` (list of `padrao` + `motivo`) and `exigir_caminhos_existentes` (regex with one group). See section 3.0. |
 
 ```toml
@@ -679,7 +686,7 @@ Everything below only adds: tool names and return fields are the same as ever.
 
 `uv run python -m ponte [--repo R] [--db D] <command>` (or `PONTE_REPO` / `PONTE_DB`):
 `connect [--client C] [--agent ID] [--dry-run] [--force]`, `disconnect`, `doctor [--sondar]`,
-`specs check [DIR] [--specs DIR ...] [--json]`, `sync status|push|pull [--forcar]`,
+`specs check [DIR] [--specs DIR ...] [--json]`, `docs check [PATH ...] [--strict] [--json]`, `sync status|push|pull [--forcar]`,
 `status`, `pending`, `agents`, `abandon <fase> --reason TEXTO`, `watch [--notify] [--desde N] [--intervalo S]`, `wait [--reviews] [--inbox A] [--ready A] [--timeout S]`, `seed <json> [--sem-fetch]`, `export [--out file]`, `claim <review> --agent A`,
 `submit <review> --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]`.
 
@@ -798,6 +805,68 @@ Quirks of SDK 2.x:
 
 Possible next steps: branch stacking, `ESCALAR` after 3 rounds of `changes_requested`, a short `wait_event`, a
 command to give up/reassign a phase, a merge queue (rebase + `make check` before each merge).
+
+## Docs check (`ponte docs check`)
+
+`ponte docs check [PATH ...] [--strict] [--json]` validates the documents of a plan tree by their `kind`:
+plans, units (fichas), specs, decisions and runbooks. It is **read-only** (it never writes a file, never creates
+the state database) and, like `specs check`, knows no project: where each kind lives comes from `[docs]`.
+
+```toml
+# .ponte/config.toml (every key is optional; the values shown are the defaults)
+[docs]
+plans_glob = "docs/plans/*.md"                       # a string or a list, from the repo root
+units_glob = "docs/plans/unidades/ut-*.md"
+specs_glob = "docs/specs/*/SPEC-*.md"
+decisions_glob = "docs/decisions/*.md"
+runbooks_glob = "docs/runbooks/*.md"
+path_roots = ["backend", "frontend", "docs", "infra"]   # cited paths under these roots must exist
+```
+
+An unknown key under `[docs]` is an error that names the key and the file. Without `PATH`s the command reads
+every document the globs find; with them (files or folders) it reports only those, but the rest still count as
+known ids for references. It prints how many documents of each `kind` it saw.
+
+**Front matter** (TOML between `+++` lines). Canonical keys, all in English:
+
+| Key | Type | Notes |
+|---|---|---|
+| `id` | text | Required, unique (a unit and a spec may share one, see below). |
+| `title` | text | Required for `unit` and `spec`. |
+| `kind` | `plan`, `unit`, `spec`, `decision`, `runbook`, `session` | Missing = inferred from the path (`ut-*.md` is a unit, `SPEC-*.md` a spec, the rest from the globs). |
+| `status` | enum per kind | `plan`/`unit`/`spec`: `draft`, `active`, `done`, `abandoned`, `archived`. `decision`: `proposed`, `accepted`, `superseded`, `rejected`. `runbook` and `session` have none. |
+| `owner`, `area` | text | `area` is lowercase words joined by `-`. |
+| `created_at`, `updated_at` | date | ISO 8601 `YYYY-MM-DD` (a TOML date or a string). |
+| `depends_on`, `absorbs`, `touches` | list of text | Ids of other documents; file globs for `touches`. |
+| `lane`, `priority`, `plan` | text, integer, text | `plan` is the id of the parent plan of a unit. |
+
+Old spellings are accepted as aliases (warning, never an error): `titulo` -> `title`, `depende_de` ->
+`depends_on`, `absorve` -> `absorbs`, `toca` -> `touches`, `raia` -> `lane`, `prioridade` -> `priority`,
+`dono` -> `owner`. A field written in both spellings is an error. Existing fichas and specs keep working
+unedited.
+
+**Errors** (exit code 1, always): unreadable front matter; `id` missing or repeated; `kind` or `status` outside
+its enum (a `runbook`/`session` with a `status`); a field in both spellings; `depends_on`, `absorbs` or `plan`
+naming an id that does not exist (`plan` must name a plan); a dependency cycle; a wrong field type; a date
+outside `YYYY-MM-DD`; a unit or spec without `title`; an unknown field in a unit or spec.
+
+**Warnings** (exit code 0; with `--strict`, 1): no front matter at all; `status` missing in a plan, unit or
+spec; `owner` or `updated_at` missing in a plan; `kind` missing (only with `--strict`); a document whose
+`status` is `draft` or `active` while ponte's state says the phase with the same `id` is already merged
+(an id ponte does not know never warns); a unit and a spec with the same `id` (a ficha or a spec, never
+both); a path cited in backticks under a `path_roots` root that does not exist (unless the unit lists it in
+`touches`, as a new file); anchors that age, a commit SHA in backticks and a line number such as
+`file.py:123` (cite the symbol instead); a relative markdown link whose target does not exist (external links,
+`#anchors` and fenced code blocks are skipped); an old key spelling in use.
+
+**Status is declared, progress is derived.** `status` is the lifecycle the owner declares. How many units are
+merged is never typed in a document: it comes from ponte's state and git (`ponte status`, the queue table of
+`ponte plan sync`). The only cross-check is the warning above: a document still `draft`/`active` for a phase
+that is already merged.
+
+Output: one line per finding, `path: ERRO|AVISO: field: message`, then a summary with the documents seen per
+kind. `--json` prints `documentos` (count per kind), `erros`, `avisos`, `por_regra` and `achados` (each with
+`nivel`, `caminho`, `campo`, `regra`, `mensagem`). `ponte specs check` is unchanged.
 
 ## Sync: the state database across machines
 
