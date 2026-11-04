@@ -314,7 +314,10 @@ def _ids(docs: list[_Doc], achados: _Achados) -> dict[str, _Doc]:
 
 
 def _referencias(docs: list[_Doc], por_id: dict[str, _Doc], achados: _Achados) -> None:
+    """A document shadowed by a spec with the same id is dead (as in `plan sync`): skipped."""
     for d in docs:
+        if d.id is not None and por_id[d.id] is not d:
+            continue
         for campo in ("depends_on", "absorbs"):
             for alvo in _lista(d, campo):
                 if alvo not in por_id:

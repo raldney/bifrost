@@ -525,3 +525,17 @@ def test_nao_escreve_nada(repo):
     antes = {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()}
     verificar(repo, estrito=True)
     assert {p: p.read_bytes() for p in repo.rglob("*") if p.is_file()} == antes
+
+
+def test_ficha_substituida_por_spec_nao_tem_as_referencias_conferidas(repo):
+    # as in `plan sync`: the spec replaces the ficha with the same id, so only the spec counts
+    unidade(repo, "a", u("pjc-1", 'depends_on = ["fantasma"]'))
+    spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
+    rel = verificar(repo)
+    assert achados(rel, "reference") == [] and achados(rel, "unit-and-spec", "aviso")
+
+
+def test_spec_que_substitui_a_ficha_tem_as_referencias_conferidas(repo):
+    unidade(repo, "a", u("pjc-1"))
+    spec(repo, "a", u("pjc-1", 'depends_on = ["fantasma"]').replace('"unit"', '"spec"'))
+    assert um(verificar(repo), "reference", "erro").caminho.endswith("SPEC-a.md")
