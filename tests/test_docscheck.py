@@ -123,7 +123,8 @@ def test_id_repetido_no_mesmo_kind_e_erro(repo):
 def test_id_repetido_entre_kinds_diferentes_e_erro(repo):
     plano(repo)
     escrever(repo, "docs/decisions/d.md", 'id = "pjc"\nkind = "decision"')
-    assert um(verificar(repo), "id", "erro").caminho == "docs/decisions/d.md"
+    a = um(verificar(repo), "id", "erro")  # the later path in sorted order is the repeat
+    assert a.caminho == "docs/plans/pjc.md" and "docs/decisions/d.md" in a.mensagem
 
 
 def test_id_diferentes_nao_sao_duplicados(repo):
@@ -258,8 +259,10 @@ def test_datas_invalidas_sao_erro(repo, valor):
      "owner = 3", "critica = 1", "area = 2", 'lane = ["a"]'],
 )  # fmt: skip
 def test_tipo_errado_e_erro(repo, linha):
-    unidade(repo, "a", u("pjc-1") + "\n" + linha)
-    assert um(verificar(repo), "type", "erro").campo == linha.split(" ")[0]
+    chave = linha.split(" ")[0]
+    base = [ln for ln in u("pjc-1").splitlines() if not ln.startswith(f"{chave} ")]
+    unidade(repo, "a", "\n".join([*base, linha]))
+    assert um(verificar(repo), "type", "erro").campo == chave
 
 
 def test_campo_desconhecido_e_erro_em_unit_e_aviso_nos_outros(repo):
@@ -326,7 +329,7 @@ def test_plan_deve_apontar_para_um_plano_existente(repo):
     unidade(repo, "b", u("pjc-2", 'plan = "nao-existe"'))
     unidade(repo, "c", u("pjc-3", 'plan = "pjc-1"'))  # exists, but is a unit
     erros = achados(verificar(repo), "reference", "erro")
-    assert sorted(a.caminho[-8:] for a in erros) == ["ut-b.md", "ut-c.md"]
+    assert sorted(Path(a.caminho).name for a in erros) == ["ut-b.md", "ut-c.md"]
 
 
 def test_ciclo_de_dependencia_e_erro(repo):

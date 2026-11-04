@@ -119,7 +119,7 @@ def _achado(nivel: str, arquivo: Path, campo: str, msg: str) -> Problema:
     return Problema(nivel, arquivo.name, campo, f"{arquivo.name}: {msg}")
 
 
-def _lista_de_textos(valor: object) -> TypeGuard[list[str]]:
+def lista_de_textos(valor: object) -> TypeGuard[list[str]]:
     return isinstance(valor, list) and all(isinstance(x, str) for x in cast("list[object]", valor))
 
 
@@ -129,13 +129,13 @@ def _tipo_ok(campo: str, valor: object) -> bool:
     if campo == "critica":
         return isinstance(valor, bool)
     if campo in _LISTAS:
-        return _lista_de_textos(valor)
+        return lista_de_textos(valor)
     return isinstance(valor, str)
 
 
 def _lista(meta: dict[str, Any], campo: str) -> tuple[str, ...]:
     valor = meta.get(campo, [])
-    return tuple(valor) if _lista_de_textos(valor) else ()
+    return tuple(valor) if lista_de_textos(valor) else ()
 
 
 def _tipos(u: _Unidade) -> list[Problema]:
@@ -214,7 +214,7 @@ def _absorcoes_mutuas(por_id: dict[str, _Unidade]) -> list[Problema]:
     return achados
 
 
-def _ciclos(grafo: dict[str, list[str]]) -> list[list[str]]:
+def ciclos(grafo: dict[str, list[str]]) -> list[list[str]]:
     achados: list[list[str]] = []
     estado: dict[str, int] = {}  # 1: on the current path; 2: already visited
     caminho: list[str] = []
@@ -266,7 +266,7 @@ def _conflitos(por_id: dict[str, _Unidade], mescladas: Collection[str] = ()) -> 
         for i, u in fila.items()
     }  # fmt: skip
     achados: list[Problema] = []
-    for ciclo in _ciclos(grafo):
+    for ciclo in ciclos(grafo):
         arquivo = fila[ciclo[0]].arquivo
         nome = fila[ciclo[0]].nome("depends_on")
         achados.append(_achado(
