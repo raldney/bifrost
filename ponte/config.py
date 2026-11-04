@@ -55,6 +55,18 @@ class SyncCfg:
 
 
 @dataclass(frozen=True)
+class DocsCfg:
+    """`[docs]`: where `ponte docs check` finds each kind of document (globs from the repo root)."""
+
+    plans_glob: tuple[str, ...] = ("docs/plans/*.md",)
+    units_glob: tuple[str, ...] = ("docs/plans/unidades/ut-*.md",)
+    specs_glob: tuple[str, ...] = ("docs/specs/*/SPEC-*.md",)
+    decisions_glob: tuple[str, ...] = ("docs/decisions/*.md",)
+    runbooks_glob: tuple[str, ...] = ("docs/runbooks/*.md",)
+    path_roots: tuple[str, ...] = ("backend", "frontend", "docs", "infra")  # cited paths checked
+
+
+@dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
     criticos: tuple[str, ...] = ()
@@ -73,6 +85,7 @@ class Config:
         default_factory=dict[str, Any]
     )  # `[specs]` table, read by specs.py
     sync: SyncCfg | None = None  # absent = the feature is off
+    docs: DocsCfg = DocsCfg()
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: an item ending in "/" matches everything under the directory; the others,
@@ -234,6 +247,23 @@ def _sync(chave: str, valor: Any) -> SyncCfg:
     )
 
 
+_CHAVES_DOCS = ("plans_glob", "units_glob", "specs_glob", "decisions_glob", "runbooks_glob")
+
+
+def _globs(chave: str, valor: Any) -> tuple[str, ...]:
+    if isinstance(valor, str):
+        return (_texto(chave, valor),)
+    return _tupla_de_itens(chave, valor)
+
+
+def _docs(chave: str, valor: Any) -> DocsCfg:
+    t = _tabela(chave, valor)
+    desconhecidas = sorted(set(t) - {*_CHAVES_DOCS, "path_roots"})
+    if desconhecidas:
+        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
+    return DocsCfg(**{k: _globs(f"{chave}.{k}", v) for k, v in t.items()})
+
+
 _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "criticos": _tupla_de_itens,
     "branches_protegidas": _conjunto_de_itens,
@@ -249,6 +279,7 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "review_gate": _review_gate,
     "merge": _merge,
     "sync": _sync,
+    "docs": _docs,
 }
 
 
