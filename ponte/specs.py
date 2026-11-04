@@ -282,7 +282,10 @@ def _conflitos(por_id: dict[str, _Unidade], mescladas: Collection[str] = ()) -> 
         if y in _alcance(grafo, x) or x in _alcance(grafo, y):
             continue
         pares = sorted({
-            (p, q) for p in _lista(ux.meta, "touches") for q in _lista(uy.meta, "touches") if _casa(p, q)
+            (p, q)
+            for p in _lista(ux.meta, "touches")
+            for q in _lista(uy.meta, "touches")
+            if _casa(p, q)
         })  # fmt: skip
         if pares:
             comuns = ", ".join(p if p == q else f"{p} ~ {q}" for p, q in pares)
