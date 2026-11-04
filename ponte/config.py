@@ -45,6 +45,16 @@ class MergeCfg:
 
 
 @dataclass(frozen=True)
+class SyncCfg:
+    """`[sync]`: native backup/sync of the state database (see README, "Sync")."""
+
+    destino: str  # "s3://bucket/prefix" or "dir:/absolute/path"
+    nome: str | None = None  # stable repository key at the destination; None = derived
+    intervalo: int = 60  # seconds between automatic pushes when the state changed; 0 = manual only
+    reter: int = 30  # snapshots kept at the destination
+
+
+@dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
     criticos: tuple[str, ...] = ()
@@ -62,6 +72,7 @@ class Config:
     specs: dict[str, Any] = field(
         default_factory=dict[str, Any]
     )  # `[specs]` table, read by specs.py
+    sync: SyncCfg | None = None  # absent = the feature is off
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: an item ending in "/" matches everything under the directory; the others,
@@ -177,6 +188,52 @@ def _merge(chave: str, valor: Any) -> MergeCfg:
     )
 
 
+_NOME_SYNC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _destino_sync(chave: str, valor: Any) -> str:
+    destino = _texto(chave, valor)
+    if destino.startswith("dir:"):
+        if not Path(destino[4:]).is_absolute():
+            raise ValueError(f"'{chave}' needs an absolute path after 'dir:', got {valor!r}")
+        return destino
+    if destino.startswith("s3://"):
+        if not destino[5:].split("/", 1)[0]:
+            raise ValueError(f"'{chave}' needs a bucket after 's3://', got {valor!r}")
+        return destino
+    raise ValueError(f"'{chave}' must start with 's3://' or 'dir:', got {valor!r}")
+
+
+def _nome_sync(chave: str, valor: Any) -> str:
+    nome = _texto(chave, valor)
+    if not _NOME_SYNC.fullmatch(nome):
+        raise ValueError(
+            f"'{chave}' may only have letters, digits, '.', '_' and '-', got {valor!r}"
+        )
+    return nome
+
+
+def _intervalo_sync(chave: str, valor: Any) -> int:
+    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 0:
+        raise ValueError(f"'{chave}' must be an integer >= 0 (0 = manual only), got {valor!r}")
+    return valor
+
+
+def _sync(chave: str, valor: Any) -> SyncCfg:
+    t = _tabela(chave, valor)
+    desconhecidas = sorted(set(t) - {"destino", "nome", "intervalo", "reter"})
+    if desconhecidas:
+        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
+    if "destino" not in t:
+        raise ValueError(f"'{chave}.destino' is required")
+    return SyncCfg(
+        destino=_destino_sync(f"{chave}.destino", t["destino"]),
+        nome=_nome_sync(f"{chave}.nome", t["nome"]) if "nome" in t else None,
+        intervalo=_intervalo_sync(f"{chave}.intervalo", t["intervalo"]) if "intervalo" in t else 60,
+        reter=_inteiro(f"{chave}.reter", t["reter"]) if "reter" in t else 30,
+    )
+
+
 _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "criticos": _tupla_de_itens,
     "branches_protegidas": _conjunto_de_itens,
@@ -191,6 +248,7 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
     "specs": _tabela,
     "review_gate": _review_gate,
     "merge": _merge,
+    "sync": _sync,
 }
 
 
