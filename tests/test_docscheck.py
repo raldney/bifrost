@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from ponte import docscheck
+from ponte.erros import ErroPonte
 
 PLANO = (
     'id = "pjc"\ntitle = "Plano"\nkind = "plan"\nstatus = "active"\nowner = "dono"\n'
@@ -539,3 +540,8 @@ def test_spec_que_substitui_a_ficha_tem_as_referencias_conferidas(repo):
     unidade(repo, "a", u("pjc-1"))
     spec(repo, "a", u("pjc-1", 'depends_on = ["fantasma"]').replace('"unit"', '"spec"'))
     assert um(verificar(repo), "reference", "erro").caminho.endswith("SPEC-a.md")
+
+
+def test_caminho_que_nao_existe_e_erro_claro(repo):
+    with pytest.raises(ErroPonte, match="does not exist"):
+        verificar(repo, caminhos=[repo / "nao-existe.md"])

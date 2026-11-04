@@ -18,6 +18,7 @@ from urllib.parse import unquote
 
 from ponte import config as configuracao
 from ponte import frontmatter, plano
+from ponte.erros import ErroPonte
 from ponte.specs import ciclos, lista_de_textos
 
 KINDS = ("plan", "unit", "spec", "decision", "runbook", "session")
@@ -142,6 +143,8 @@ def _descobrir(repo: Path, cfg: configuracao.Config) -> dict[Path, str]:
 def _expandir(caminhos: Sequence[Path]) -> list[Path]:
     saida: list[Path] = []
     for c in caminhos:
+        if not c.exists():
+            raise ErroPonte(f"path {c} does not exist")
         saida += sorted(c.rglob("*.md")) if c.is_dir() else [c]
     return [p.resolve() for p in saida]
 
