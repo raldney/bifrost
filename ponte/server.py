@@ -34,7 +34,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from ponte import config, core, memoria
+from ponte import config, core, memoria, sync
 from ponte.log import registrar
 
 INSTRUCOES = """Phase coordination between agents.
@@ -97,6 +97,24 @@ async def _batimentos(caminho_db: str | Path, sessao: str, intervalo_s: float) -
         con.close()
 
 
+def _iniciar_sync(repo: Path, caminho_db: str | Path) -> sync.EnvioAutomatico | None:
+    """Starts the automatic sender when `[sync]` asks for one (`intervalo` > 0). Best effort: a
+    broken config or destination is logged, never raised."""
+    try:
+        cfg = config.carregar(repo)
+        if cfg.sync is None or cfg.sync.intervalo == 0:
+            return None
+        destino = sync.abrir_destino(cfg.sync, sync.chave_do_repo(repo, cfg.sync))
+        envio = sync.EnvioAutomatico(
+            Path(caminho_db), destino, reter=cfg.sync.reter, intervalo=cfg.sync.intervalo
+        )
+        envio.iniciar()
+        return envio
+    except core.ErroPonte as e:
+        registrar(f"sync: automatic push disabled: {e}")
+        return None
+
+
 @asynccontextmanager
 async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
     """Presence: registers the session on startup and closes it on exit. Without
@@ -115,6 +133,7 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
         agent, sessao = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
         os.environ["PONTE_AGENT"] = agent  # whoami, heartbeats and all tools use this name
     intervalo = float(os.environ.get("PONTE_BATIMENTO_S", "20"))
+    envio = _iniciar_sync(Path(repo).resolve(), caminho_db)
     try:
         async with anyio.create_task_group() as tg:
             tg.start_soon(_batimentos, caminho_db, sessao, intervalo)
@@ -125,6 +144,9 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
     finally:
         core.agent_disconnect(con, sessao)
         con.close()
+        if envio is not None:  # one last push with the disconnect event, if anything is pending
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(envio.parar)
 
 
 _INICIO = time.time()
