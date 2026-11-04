@@ -9,35 +9,37 @@ Front matter format (TOML between `+++` lines; the field names are a stable cont
 
     +++
     id = "pjc-1.4"
-    titulo = "Optional days off of the template"
-    raia = "C"
-    prioridade = 1
-    depende_de = ["pjc-0.6"]
-    toca = ["src/pacote/modulo.py"]
+    title = "Optional days off of the template"
+    lane = "C"
+    priority = 1
+    depends_on = ["pjc-0.6"]
+    touches = ["src/pacote/modulo.py"]
     +++
+
+The keys are canonical in English; `titulo`, `depende_de`, `absorve`, `toca`, `raia`, `prioridade`
+and `dono` are still read as aliases (see `ponte.frontmatter`).
 """
 
 import json
 import re
 import sqlite3
 import time
-import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ponte import core
+from ponte import core, frontmatter
 from ponte.config import Config
 from ponte.log import registrar
 
 MARCA_INICIO = "<!-- ponte:fila:inicio -->"
 MARCA_FIM = "<!-- ponte:fila:fim -->"
 CAMPOS = {
-    "id", "titulo", "raia", "prioridade", "depende_de", "toca", "branch", "critica", "plano",
-    "absorve",
+    "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critica", "plano",
+    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
 }  # fmt: skip
-OBRIGATORIOS = {"id", "titulo"}
+OBRIGATORIOS = {"id", "title"}
 
 _SELO = {
     "MERGED": "✅ merged",
@@ -75,18 +77,24 @@ class Ficha:
         return _curto(self.id)
 
 
+def _mensagem_front_matter(erro: str) -> str:
+    if erro.startswith("invalid TOML ("):
+        return f"invalid front matter ({erro.removeprefix('invalid TOML (')}"
+    return "front matter without the closing '+++' line"
+
+
 def ler_ficha(arquivo: Path) -> Ficha | None:
     """The ficha of a file, or None if it has no front matter (it is not a plan unit)."""
-    texto = arquivo.read_text(encoding="utf-8")
-    if not texto.startswith("+++\n"):
+    meta, erro, _ = frontmatter.separar(arquivo.read_text(encoding="utf-8"))
+    if erro is not None:
+        raise core.ErroPonte(f"{arquivo.name}: {_mensagem_front_matter(erro)}")
+    if meta is None:
         return None
-    fim = texto.find("\n+++\n", 4)
-    if fim < 0:
-        raise core.ErroPonte(f"{arquivo.name}: front matter without the closing '+++' line")
-    try:
-        meta: dict[str, Any] = tomllib.loads(texto[4:fim])
-    except tomllib.TOMLDecodeError as e:
-        raise core.ErroPonte(f"{arquivo.name}: invalid front matter ({e})") from e
+    norm = frontmatter.normalizar(meta)
+    if norm.duplicados:
+        novo, antigo = norm.duplicados[0]
+        raise core.ErroPonte(f"{arquivo.name}: duplicate field: {novo} and {antigo}")
+    meta = norm.meta
     desconhecidos = set(meta) - CAMPOS
     if desconhecidos:
         raise core.ErroPonte(f"{arquivo.name}: unknown field: {', '.join(sorted(desconhecidos))}")
@@ -94,11 +102,11 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
     if faltam:
         raise core.ErroPonte(f"{arquivo.name}: missing {', '.join(sorted(faltam))}")
     return Ficha(
-        arquivo=arquivo, id=str(meta["id"]), titulo=str(meta["titulo"]), raia=meta.get("raia"),
-        prioridade=int(meta.get("prioridade", 2)), depende_de=tuple(meta.get("depende_de", ())),
-        toca=tuple(meta.get("toca", ())), branch=meta.get("branch"),
+        arquivo=arquivo, id=str(meta["id"]), titulo=str(meta["title"]), raia=meta.get("lane"),
+        prioridade=int(meta.get("priority", 2)), depende_de=tuple(meta.get("depends_on", ())),
+        toca=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critica=bool(meta.get("critica", False)), plano=meta.get("plano"),
-        absorve=tuple(meta.get("absorve", ())),
+        absorve=tuple(meta.get("absorbs", ())),
     )  # fmt: skip
 
 

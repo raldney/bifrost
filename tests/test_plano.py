@@ -1,5 +1,6 @@
 """O plano como fonte da fila: fichas com front matter -> fases; estado -> tabela do plano."""
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -49,7 +50,7 @@ def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
         ('+++\nid = "a"\ntitulo = "b"\n', "without the closing"),
         ('+++\nid = "a\n+++\n', "invalid front matter"),
         ('+++\nid = "a"\ntitulo = "b"\nfoo = 1\n+++\n', "unknown field: foo"),
-        ('+++\nid = "a"\n+++\n', "missing titulo"),
+        ('+++\nid = "a"\n+++\n', "missing title"),
     ],
 )
 def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, conteudo, msg):
@@ -307,3 +308,60 @@ def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
     assert "approved" in plano.tabela(con, fichas, T0)
+
+
+# --- English canonical keys, old spellings as aliases ---------------------------------------
+
+ANTIGAS = {
+    "a": 'id = "p-a"\ntitulo = "A"\nraia = "R"\nprioridade = 1\ntoca = ["x.py"]',
+    "b": 'id = "p-b"\ntitulo = "B"\nraia = "R"\ndepende_de = ["p-a"]\ntoca = ["y.py"]',
+    "c": 'id = "p-c"\ntitulo = "C"\ndepende_de = ["p-a"]',
+}
+NOVAS = {
+    "a": 'id = "p-a"\ntitle = "A"\nlane = "R"\npriority = 1\ntouches = ["x.py"]',
+    "b": 'id = "p-b"\ntitle = "B"\nlane = "R"\ndepends_on = ["p-a"]\ntouches = ["y.py"]',
+    "c": 'id = "p-c"\ntitle = "C"\ndepends_on = ["p-a"]',
+}
+SPEC_ANTIGA = 'id = "p-s"\ntitulo = "S"\nabsorve = ["p-c"]\ndepende_de = ["p-a"]'
+SPEC_NOVA = 'id = "p-s"\ntitle = "S"\nabsorbs = ["p-c"]\ndepends_on = ["p-a"]'
+
+
+def _plano_em(base: Path, fichas: dict[str, str], spec: str) -> tuple[Path, Path]:
+    unidades, specs = base / "docs" / "plans" / "unidades", base / "docs" / "specs" / "x"
+    unidades.mkdir(parents=True)
+    specs.mkdir(parents=True)
+    for nome, meta in fichas.items():
+        (unidades / f"ut-{nome}.md").write_text(f"+++\n{meta}\n+++\n\ntexto\n")
+    (specs / "SPEC-s.md").write_text(f"+++\n{spec}\n+++\n\ntexto\n")
+    return unidades, specs
+
+
+def test_fila_identica_nas_duas_grafias(con, repo, tmp_path):
+    ant, spec_ant = _plano_em(tmp_path / "antigo", ANTIGAS, SPEC_ANTIGA)
+    nov, spec_nov = _plano_em(tmp_path / "novo", NOVAS, SPEC_NOVA)
+    f_ant = plano.ler_fichas(ant, spec_ant)
+    f_nov = plano.ler_fichas(nov, spec_nov)
+    assert [f.id for f in f_ant] == ["p-a", "p-b", "p-s"]
+    assert [replace(f, arquivo=Path()) for f in f_ant] == [
+        replace(f, arquivo=Path()) for f in f_nov
+    ]
+    plano.sincronizar(con, repo, f_ant, base_branch="integ", plano="p.md")
+    r = plano.sincronizar(con, repo, f_nov, base_branch="integ", plano="p.md")
+    assert r["novas"] == [] and r["atualizadas"] == []
+
+
+def test_campo_nas_duas_grafias_e_erro(tmp_path):
+    arq = tmp_path / "ut-x.md"
+    arq.write_text('+++\nid = "a"\ntitle = "t"\ntitulo = "t"\n+++\n')
+    with pytest.raises(ErroPonte, match=r"duplicate field: title and titulo"):
+        plano.ler_ficha(arq)
+
+
+def test_ficha_aceita_os_campos_novos_do_padrao(tmp_path):
+    arq = tmp_path / "ut-x.md"
+    arq.write_text(
+        '+++\nid = "a"\ntitle = "t"\nkind = "unit"\nstatus = "active"\nowner = "o"\n'
+        'area = "pjc"\ncreated_at = 2026-11-04\nupdated_at = "2026-11-04"\nplan = "pjc"\n+++\n'
+    )
+    f = plano.ler_ficha(arq)
+    assert f is not None and f.id == "a" and f.titulo == "t"
