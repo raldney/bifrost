@@ -86,6 +86,126 @@ OPEN → IN_PROGRESS → IN_REVIEW → CHANGES_REQUESTED | BLOCKED | MERGED
 OPEN | ABANDONED | CHANGES_REQUESTED | BLOCKED → DROPPED (`ponte abandon`: out of the plan for good)
 ```
 
+### 1.1 The whole flow, in diagrams
+
+**Phase status and the review loop.** The status is derived from the database, never stored. After `max_rodadas`
+returns (default 3) `request_review` is refused until the owner runs `ponte liberar-rodada <phase>`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN: plan sync registers the phase
+    OPEN --> IN_PROGRESS: start_phase
+    IN_PROGRESS --> ABANDONED: claim expired, no sign of life
+    IN_PROGRESS --> IN_REVIEW: request_review
+    IN_REVIEW --> CHANGES_REQUESTED: submit_review changes_requested
+    CHANGES_REQUESTED --> IN_REVIEW: request_review, next round
+    IN_REVIEW --> BLOCKED: submit_review blocked
+    IN_REVIEW --> MERGED: owner merges after approved
+    OPEN --> DROPPED: ponte abandon
+    ABANDONED --> DROPPED: ponte abandon
+    CHANGES_REQUESTED --> DROPPED: ponte abandon
+    BLOCKED --> DROPPED: ponte abandon
+    MERGED --> [*]
+    DROPPED --> [*]
+```
+
+**One full cycle, with every actor.** The reviewer never merges: only the owner does, in an interactive terminal.
+
+```mermaid
+sequenceDiagram
+    participant I as Implementer agent
+    participant P as ponte (database and git)
+    participant R as Reviewer agent
+    participant O as Owner
+
+    I->>P: ready_work
+    P-->>I: phases whose dependencies are merged
+    I->>P: start_phase
+    P-->>I: claim, worktree, branch, touches
+    Note over I: works inside touches and commits
+    I->>P: request_review (summary, tests)
+    Note over P: checks clean tree, commits, scope, review_gate
+    P-->>R: list_pending shows the review
+    R->>P: claim_review (refused for the phase author)
+    R->>P: submit_review (approved, changes_requested, blocked)
+    P-->>I: inbox holds the verdict
+    I->>P: ack
+    alt changes_requested
+        I->>P: fixes, then request_review again
+        Note over P: after max_rodadas returns the owner must run liberar-rodada
+    else approved
+        O->>P: ponte merge (interactive terminal, y/N, --user-ok if critical)
+        P->>P: runs the integrar script and the [merge].depois hook
+        P-->>I: phase MERGED, plan table updated
+    end
+```
+
+Whoever waits for something does not need to poll: `ponte wait --inbox <agent>` or `ponte wait --reviews` blocks until
+it happens, and `ponte watch --notify` prints (and notifies) every event.
+
+**Where the state lives.**
+
+```mermaid
+flowchart LR
+    subgraph docs[Documents in the repository]
+        F[plans, fichas and specs with front matter]
+    end
+    subgraph local[Your machine]
+        DB[(state.db in ~/.local/state/ponte)]
+        EJ[.ponte/estado.jsonl]
+        MJ[.ponte/memoria.jsonl]
+    end
+    S3[(S3 snapshots)]
+
+    F -- ponte plan sync --> DB
+    DB -- ponte state export --> EJ
+    EJ -- ponte state import, additive --> DB
+    DB -- remember and prime --> MJ
+    DB -- ponte sync push, also automatic from the MCP server --> S3
+    S3 -- ponte sync pull, server stopped --> DB
+    F -- ponte docs check --> W[errors and warnings]
+    DB -- merged phases --> W
+```
+
+`ponte docs check` reads the documents and the merged phases from the database. It never writes.
+
+#### Side channels around ponte (a convention of one workspace, not a ponte feature)
+
+ponte only knows the database and git. A real workspace often adds two things around it, and they behave differently:
+
+- **File notes (`.handoff/`).** Plain files outside git, written and read by small scripts. The sender writes a file and the
+  receiver **pulls** it by running a script that reads the note and moves it to `arquivo/`. Nothing is pushed to a running
+  session, so a note stays unread until the receiver runs the script.
+- **Sub-agents.** A sub-agent that reviews or implements has no ponte tools, so the main session does `claim_review` and
+  `submit_review` for it, after checking the sub-agent's findings against the files.
+
+```mermaid
+flowchart LR
+    subgraph ponteBox[ponte, authoritative]
+        RV[reviews and verdicts]
+        MEM[durable memory]
+    end
+    subgraph notes[.handoff, outside git, pull based]
+        PC[para-claude]
+        PG[para-gemini]
+        Q[perguntas]
+        ANS[respostas]
+        ARQ[arquivo]
+    end
+    IMP[Implementer agent] -- request_review --> RV
+    RV -- submit_review --> IMP
+    IMP -- handoff script --> PC
+    IMP -- ask script --> Q
+    REV[Reviewer session] -- writes --> ANS
+    ANS -- answers script reads --> IMP
+    ANS -. consumed .-> ARQ
+    SUB[Sub-agent] -- findings --> REV
+    REV -- claim_review and submit_review --> RV
+```
+
+Use the database (`request_review`, `submit_review`, `remember`) for anything that must be authoritative and visible to
+every agent. Use file notes only as a side channel, and assume the receiver has not read them until they are archived.
+
 ---
 
 ## 2. Installation
