@@ -6,7 +6,10 @@ import pytest
 
 from ponte import docscheck
 
-PLANO = 'id = "pjc"\ntitle = "Plano"\nkind = "plan"\nstatus = "active"\nowner = "dono"\nupdated_at = 2026-11-04'
+PLANO = (
+    'id = "pjc"\ntitle = "Plano"\nkind = "plan"\nstatus = "active"\nowner = "dono"\n'
+    "updated_at = 2026-11-04"
+)
 
 
 def escrever(repo: Path, rel: str, meta: str | None, corpo: str = "Texto.\n") -> Path:
@@ -430,7 +433,8 @@ def test_raizes_vem_da_configuracao(repo):
 
 
 @pytest.mark.parametrize(("texto", "avisa"), [
-    ("`abcdef1`", True), ("`abcdef`", False), ("`" + "a" * 40 + "`", True), ("`" + "a" * 41 + "`", False),
+    ("`abcdef1`", True), ("`abcdef`", False), ("`" + "a" * 40 + "`", True),
+    ("`" + "a" * 41 + "`", False),
     ("abcdef1 sem crase", False), ("`ABCDEF1`", False),
 ])  # fmt: skip
 def test_sha_em_crase(repo, texto, avisa):
@@ -468,7 +472,10 @@ def test_link_relativo_que_existe_nao_avisa(repo):
 def test_links_externos_ancoras_e_blocos_de_codigo_sao_ignorados(repo):
     plano(
         repo,
-        corpo="[a](https://x.y/z) [b](#secao) [c](mailto:a@b.c) [d](/abs/x.md)\n\n```\n[e](nao.md)\n```\n",
+        corpo=(
+            "[a](https://x.y/z) [b](#secao) [c](mailto:a@b.c) [d](/abs/x.md)\n\n"
+            "```\n[e](nao.md)\n```\n"
+        ),
     )
     assert achados(verificar(repo), "link") == []
 
