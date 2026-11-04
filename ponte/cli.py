@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from ponte import conectar, core, estado, guarda, memoria, mesclar, plano, specs, sync
+from ponte import conectar, core, docscheck, estado, guarda, memoria, mesclar, plano, specs, sync
 from ponte import config as configuracao
 from ponte import init as inicio
 from ponte.log import registrar
@@ -393,6 +393,20 @@ def _specs(args: argparse.Namespace) -> int:
     return rel.codigo()
 
 
+def _docs(args: argparse.Namespace) -> int:
+    """`docs check`: validates the plan documents by kind; read-only. Exit 1 on an error (or on a
+    warning with --strict)."""
+    repo = _repo(args)
+    caminhos = [Path(c) for c in args.caminhos]
+    rel = docscheck.verificar(repo, caminhos, estrito=args.strict, mescladas=_mescladas(args, repo))
+    if args.json:
+        _imprimir(docscheck.para_json(rel))
+    else:
+        for linha in docscheck.linhas(rel):
+            print(linha)  # noqa: T201
+    return rel.codigo(estrito=args.strict)
+
+
 def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
     repo = _repo(args)
     con = core.abrir(args.db or os.environ.get("PONTE_DB") or core.caminho_estado(repo))
@@ -610,6 +624,14 @@ def montar_parser() -> argparse.ArgumentParser:
     ck.add_argument("dir", nargs="?", default=".", help="directory of the fichas (ut-*.md)")
     ck.add_argument("--specs", action="append", help="specs folder (SPEC-*.md), repeatable")
     ck.add_argument("--json", action="store_true", help="prints the result as JSON")
+    dc = sub.add_parser(
+        "docs", help="checks plans, units, specs, decisions and runbooks (front matter, links)"
+    )
+    dc_sub = dc.add_subparsers(dest="acao_docs", required=True)
+    dk = dc_sub.add_parser("check", help="lists the findings; exit 1 on an error (read-only)")
+    dk.add_argument("caminhos", nargs="*", help="files or folders; default: the [docs] globs")
+    dk.add_argument("--strict", action="store_true", help="warnings also fail (exit 1)")
+    dk.add_argument("--json", action="store_true", help="prints the result as JSON")
     lr = sub.add_parser("liberar-rodada", help="allows more returns on a phase that hit the limit")
     lr.add_argument("fase")
     lr.add_argument("--n", type=int, default=1)
@@ -724,6 +746,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _iniciar(args)
         if args.comando == "specs":
             return _specs(args)
+        if args.comando == "docs":
+            return _docs(args)
         if args.comando == "sync":
             _imprimir(_sincronizar(args))
             return 0

@@ -414,7 +414,11 @@ def verificar(
     _ciclos(por_id, achados)
     _mescladas(docs, mescladas, achados)
     rels = {_relativo(repo, a) for a in escolhidos}
-    visiveis = tuple(a for a in sorted(achados.itens, key=lambda a: a.caminho) if a.caminho in rels)
+    visiveis = tuple(
+        a
+        for a in sorted(achados.itens, key=lambda a: (a.caminho, a.nivel != "erro"))
+        if a.caminho in rels
+    )
     contagem = Counter(d.kind or "unknown" for d in docs if d.rel in rels)
     return Relatorio({k: contagem[k] for k in (*KINDS, "unknown") if contagem[k]}, visiveis)
 
