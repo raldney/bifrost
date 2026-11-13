@@ -1,7 +1,7 @@
-# ponte quickstart
+# bifrost quickstart
 
-`ponte` coordinates several coding agents (Claude, Gemini, Codex, ...) over one git repository. Each agent
-takes a **phase** on its own branch and worktree, hands it in for **review**, and ponte enforces the rules
+`bifrost` coordinates several coding agents (Claude, Gemini, Codex, ...) over one git repository. Each agent
+takes a **phase** on its own branch and worktree, hands it in for **review**, and bifrost enforces the rules
 (scope, dirty tree, one lane at a time, merge actually present in git). It calls no LLM itself.
 
 Requirements: `git`, [`uv`](https://docs.astral.sh/uv/), Python 3.14 (uv downloads it if missing). The target
@@ -9,27 +9,28 @@ repository should have an `origin` and an integration branch (the branch phases 
 
 ## Three commands
 
-ponte is not published as a package yet (`pyproject.toml` has `package = false`), so there is no `uvx` or
+bifrost is not published as a package yet (`pyproject.toml` has `package = false`), so there is no `uvx` or
 `pipx` install. What works today is running it from a checkout:
 
 ```bash
 # 1. install (once)
-git clone <ponte-repo-url> ~/tools/ponte && cd ~/tools/ponte && uv sync --extra server
-ln -s ~/tools/ponte/bin/ponte ~/.local/bin/ponte      # puts `ponte` on PATH (bin/ponte wraps uv run)
+git clone git@github.com:raldney/bifrost.git ~/tools/bifrost && cd ~/tools/bifrost && uv sync --extra server
+ln -s ~/tools/bifrost/bin/bifrost ~/.local/bin/bifrost      # puts `bifrost` on PATH (bin/bifrost wraps uv run)
 
 # 2. prepare your repository (run inside it)
-cd ~/my-repo && ponte init
+cd ~/my-repo && bifrost init && bifrost install-hook
 
-# 3. register ponte in the MCP clients installed on this machine
-ponte connect --dry-run     # preview; drop --dry-run to register
+# 3. register bifrost in the MCP clients installed on this machine
+bifrost connect --dry-run     # preview; drop --dry-run to register
 ```
 
-Without the symlink, use `~/tools/ponte/bin/ponte ...` or, from the checkout, `PYTHONPATH=. uv run --extra server
-python -m ponte --repo ~/my-repo ...` (plain `python -m ponte` fails outside the checkout directory).
+Without the symlink, use `~/tools/bifrost/bin/bifrost ...` or, from the checkout, `PYTHONPATH=. uv run --extra server
+python -m bifrost --repo ~/my-repo ...` (plain `python -m bifrost` fails outside the checkout directory).
 
-`ponte init` creates `.ponte/config.toml` (every key commented, with its default), adds `.claude/worktrees/` to
+`bifrost init` creates `.bifrost/config.toml` (every key commented, with its default), adds `.claude/worktrees/` to
 `.gitignore`, and warns (without failing) if the repo has no `origin`. It never touches client configs; that is
-`ponte connect`. It is idempotent; `--force` rewrites the config file.
+`bifrost connect`. It is idempotent; `--force` rewrites the config file. `bifrost install-hook` adds a
+`pre-commit` that refuses a commit touching files outside the current phase's scope.
 
 ## Describe the work: a phase card
 
@@ -38,10 +39,10 @@ A card is a Markdown file `ut-*.md` with TOML front matter. Put cards in one dir
 ```markdown
 +++
 id = "demo-1.1"
-titulo = "Add greeting helper"
-prioridade = 1
-depende_de = []
-toca = ["src/greeting.py", "tests/test_greeting.py"]
+title = "Add greeting helper"
+priority = 1
+depends_on = []
+touches = ["src/greeting.py", "tests/test_greeting.py"]
 +++
 
 # Unit 1.1
@@ -49,12 +50,12 @@ toca = ["src/greeting.py", "tests/test_greeting.py"]
 Create `src/greeting.py` with `hello(name)`. Prove it with `tests/test_greeting.py`.
 ```
 
-`toca` is the scope: a review touching any other file is refused. Load the cards into the queue:
+`touches` is the scope: a commit or a review touching any other file is refused. Load the cards into the queue:
 
 ```bash
-ponte plan sync docs/plans/units --base-branch main     # use your integration branch
-ponte status                                            # demo-1.1 shows up as OPEN
-ponte doctor                                            # checks the install and the registrations
+bifrost plan sync docs/plans/units --base-branch main     # use your integration branch
+bifrost status                                            # demo-1.1 shows up as OPEN
+bifrost doctor                                            # checks the install and the registrations
 ```
 
 ## The cycle
@@ -70,5 +71,6 @@ Agents drive it through MCP tools (the CLI has `claim` and `submit` for the revi
    `merged`.
 4. **Implementer:** `inbox` for the verdict, then `ack(review_id)`. On `changes_requested`, fix, commit, and call
    `request_review` again.
-5. **You (the owner):** merge the phase branch into the integration branch; ponte verifies it in git and marks the
-   phase `MERGED`, which unblocks its dependents. `ponte merge` can run your integration script (see README).
+5. **You (the owner):** `bifrost merge demo-1.1` in your own terminal (it asks `y/N`). bifrost checks the approved
+   head, merges with `--no-ff`, pushes, verifies the merge in git and marks the phase `MERGED`, which unblocks its
+   dependents. See the README for `[merge]` checks and hooks.

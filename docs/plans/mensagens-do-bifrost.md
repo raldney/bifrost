@@ -1,6 +1,6 @@
 +++
-id = "ponte-mensagens"
-title = "Trocar o bilhete em arquivo por mensagens nativas do ponte"
+id = "bifrost-mensagens"
+title = "Trocar o bilhete em arquivo por mensagens nativas do bifrost"
 kind = "plan"
 status = "draft"
 owner = "raldney"
@@ -10,16 +10,16 @@ updated_at = 2026-11-04
 depends_on = []
 +++
 
-# Trocar o bilhete em arquivo por mensagens nativas do ponte
+# Trocar o bilhete em arquivo por mensagens nativas do bifrost
 
 ## Objetivo
 Agentes e dono trocam mensagens (pergunta, resposta, nota, aviso de pronto, correção e autorização) dentro do `state.db` do
-ponte, com identidade vinda da sessão, estado de leitura confirmado por `ack` e aviso de não lidas em toda resposta de
+bifrost, com identidade vinda da sessão, estado de leitura confirmado por `ack` e aviso de não lidas em toda resposta de
 ferramenta. O protocolo de arquivos `.handoff/` do workspace extrator-calculos deixa de ser necessário. O painel passa a
 mostrar as mensagens pendentes por projeto.
 
 ## Estado atual
-- O bilhete é um protocolo de arquivos fora do ponte e fora do git: pasta `.handoff/` (`para-claude`, `para-gemini`,
+- O bilhete é um protocolo de arquivos fora do bifrost e fora do git: pasta `.handoff/` (`para-claude`, `para-gemini`,
   `perguntas`, `respostas`, `arquivo`), scripts em `.agent/scripts/` (`handoff.sh`, `perguntar.sh`, `respostas.sh`,
   `aguardar_review.sh`) e regras em `.agent/rules/HANDOFF.md`.
 - É pull. `aguardar_review.sh` e `respostas.sh` imprimem o arquivo e o movem para `.handoff/arquivo/` na hora, sem ack. O
@@ -30,18 +30,18 @@ mostrar as mensagens pendentes por projeto.
   assuncao, branch, head, criado_em`) vem do enunciado; o script `perguntar.sh` não foi lido.
 - Há respostas em `.handoff/respostas/*.md`, escritas por agente. O `GEMINI.md` do workspace exige "autorização registrada
   em `.handoff/respostas/`" para `git push`, merge, `UPDATE_GOLDEN`, `--regerar`, banco, S3, STG e PRD.
-- No ponte, o veredito vive no banco: `submit_review`, `inbox` (retorna `{"mensagens": [...]}` de vereditos) e `ack`. Ler
+- No bifrost, o veredito vive no banco: `submit_review`, `inbox` (retorna `{"mensagens": [...]}` de vereditos) e `ack`. Ler
   não apaga, só `ack` marca. Não existe onde anexar nota ou correção a um review fechado.
-- O esquema está em `ESQUEMA` (`ponte/core.py`) com `CREATE TABLE IF NOT EXISTS` para `phases, edges, reviews, agents,
+- O esquema está em `ESQUEMA` (`bifrost/core.py`) com `CREATE TABLE IF NOT EXISTS` para `phases, edges, reviews, agents,
   events`. Colunas novas entram por `_migrar` (sonda `PRAGMA table_info` e `ALTER TABLE`). `memories` é criada à parte em
-  `ponte/memoria.py`.
-- `ponte/estado.py` exporta `phases`, `edges` e `reviews` para `.ponte/estado.jsonl` e importa com `INSERT OR IGNORE`
-  (aditivo). `ponte/memoria.py` espelha a memória em `.ponte/memoria.jsonl`, com id por conteúdo e tombstone.
-- O sync (`ponte/sync.py`) envia um snapshot do banco inteiro, então tabela nova viaja sem mudança.
-- O servidor MCP (`ponte/server.py`) lê `PONTE_REPO` e `PONTE_AGENT` do ambiente. Toda ferramenta passa por um wrapper
+  `bifrost/memoria.py`.
+- `bifrost/estado.py` exporta `phases`, `edges` e `reviews` para `.bifrost/estado.jsonl` e importa com `INSERT OR IGNORE`
+  (aditivo). `bifrost/memoria.py` espelha a memória em `.bifrost/memoria.jsonl`, com id por conteúdo e tombstone.
+- O sync (`bifrost/sync.py`) envia um snapshot do banco inteiro, então tabela nova viaja sem mudança.
+- O servidor MCP (`bifrost/server.py`) lê `BIFROST_REPO` e `BIFROST_AGENT` do ambiente. Toda ferramenta passa por um wrapper
   (`_com_log`) que, se o código mudou, aplica `_avisar`: dict ganha a chave `aviso`, texto ganha uma nota.
-- A CLI tem `ponte wait --reviews|--inbox AGENTE|--ready AGENTE` (polling, exit 0 achou, 2 estourou o tempo),
-  `ponte watch --notify` (eventos da tabela `events`), `ponte liberar-rodada` e `ponte merge`. `_confirmar_ok_humano`
+- A CLI tem `bifrost wait --reviews|--inbox AGENTE|--ready AGENTE` (polling, exit 0 achou, 2 estourou o tempo),
+  `bifrost watch --notify` (eventos da tabela `events`), `bifrost liberar-rodada` e `bifrost merge`. `_confirmar_ok_humano`
   exige stdin e stdout em TTY e `y` no prompt; o texto diz que não é fronteira de segurança contra quem tem o mesmo
   usuário do sistema.
 
@@ -50,7 +50,7 @@ mostrar as mensagens pendentes por projeto.
 ### D1. Tabela `messages` no `state.db`
 Campos:
 - `id` TEXT primário, gerado (tempo + aleatório).
-- `sender` TEXT: sempre `PONTE_AGENT`, ou `owner` só pelo terminal interativo.
+- `sender` TEXT: sempre `BIFROST_AGENT`, ou `owner` só pelo terminal interativo.
 - `recipient` TEXT: id de agente (`claude-1`), papel (`reviewer`, `implementer`) ou `owner`.
 - `kind` com CHECK: `question`, `answer`, `note`, `ready`, `correction`, `authorization`.
 - `subject` (até 200 caracteres) e `body` (até 8 KiB).
@@ -66,17 +66,17 @@ Campos:
 Índices: `(recipient, status)` parcial em `status <> 'acked'`, e `(review_id)`.
 
 Evolução do esquema: tabela nova entra no `ESQUEMA` com `CREATE TABLE IF NOT EXISTS`, o que não altera banco existente.
-Colunas futuras seguem o padrão do `_migrar`. Um ponte antigo que abre um banco novo ignora a tabela.
+Colunas futuras seguem o padrão do `_migrar`. Um bifrost antigo que abre um banco novo ignora a tabela.
 - Descartado: `PRAGMA user_version` com migrações numeradas (rompe o padrão atual por uma tabela).
 - Descartado: reaproveitar `events` como caixa de mensagens (é trilha de auditoria sem estado de leitura).
 
-### D2. Sem `.ponte/mensagens.jsonl` na primeira versão
+### D2. Sem `.bifrost/mensagens.jsonl` na primeira versão
 - O sync de S3 já leva as mensagens, porque envia o banco inteiro.
-- `ponte state export/import` não ganha mensagens na v1. Quem retoma de `estado.jsonl` perde só o histórico de conversa.
+- `bifrost state export/import` não ganha mensagens na v1. Quem retoma de `estado.jsonl` perde só o histórico de conversa.
 - Descartado: JSONL versionado. Mensagem é conversa efêmera, não tem id por conteúdo; versionar em git expõe corpo
   (possível segredo), gera conflito de merge por `unread`/`acked` e abre caminho para forjar `authorization` editando o
   arquivo.
-- Em aberto: `ponte messages export` somente leitura, fora do git e sem `authorization`.
+- Em aberto: `bifrost messages export` somente leitura, fora do git e sem `authorization`.
 
 ### D3. Entrega e visibilidade
 Ferramentas MCP novas, sem alterar `inbox`:
@@ -90,24 +90,24 @@ com `ack` diferentes é custo aceito; unificar fica em aberto.
 
 Aviso de não lidas:
 - Um segundo passo no wrapper de `_com_log`, ao lado de `_avisar`, acrescenta `mensagens_nao_lidas` (contagem, id e idade da
-  mais antiga) a todo retorno dict e uma linha de nota a todo retorno texto, para o `PONTE_AGENT` da sessão.
+  mais antiga) a todo retorno dict e uma linha de nota a todo retorno texto, para o `BIFROST_AGENT` da sessão.
 - O aviso leva só contagem, ids, remetente, `kind` e idade. Nunca assunto nem corpo (texto de terceiros).
 - Retornos que não são dict nem texto não carregam o aviso (quais são: por confirmar).
 - A leitura do aviso usa conexão de leitura e consulta indexada, sem renovar claim.
 - `prime` ganha a seção "Mensagens pendentes", com id, `kind`, remetente e idade; o assunto sai entre marcas de "texto
   não confiável".
 - `core.status` ganha, de forma aditiva, a contagem de não lidas por agente e a idade da mais antiga.
-- `ponte wait` ganha `--messages AGENTE`, no molde de `--inbox`. `ponte watch --notify` passa a notificar eventos `message`.
+- `bifrost wait` ganha `--messages AGENTE`, no molde de `--inbox`. `bifrost watch --notify` passa a notificar eventos `message`.
 
 Limite honesto:
 - MCP é requisição e resposta. Nenhum mecanismo MCP acorda um agente ocioso.
-- O que dá: o agente vê a mensagem na próxima chamada de qualquer ferramenta do ponte, no `prime` ao abrir a sessão, e por
-  um `ponte wait --messages` em segundo plano (vale para o Claude Code; não confirmado para o Antigravity).
+- O que dá: o agente vê a mensagem na próxima chamada de qualquer ferramenta do bifrost, no `prime` ao abrir a sessão, e por
+  um `bifrost wait --messages` em segundo plano (vale para o Claude Code; não confirmado para o Antigravity).
 - O que não dá: entregar a agente que não chama ferramenta nem tem `wait` pendente. A mensagem fica `unread`, o painel
   mostra a idade, e o `watch --notify` avisa o dono.
 
 ### D4. Autorização do dono
-- `ponte authorize` só funciona com TTY interativo (reaproveita `_terminal_interativo`), mostra o texto e pede `y/N`.
+- `bifrost authorize` só funciona com TTY interativo (reaproveita `_terminal_interativo`), mostra o texto e pede `y/N`.
 - Grava `kind = authorization`, `sender = owner`, `origin = terminal`, com `scope` e `expires_at`.
 - `scope` é `{acao, fase?, alvo?, usos}`; `acao` de lista fechada: `regerar`, `push`, `merge`, `golden`, `banco`, `s3`,
   `stg`, `prd`, `liberar-rodada`, `outro`.
@@ -122,24 +122,24 @@ Limite honesto:
 ### D5. Anexar a review fechado e liberar rodada
 - `correction`, `question` e `note` carregam `review_id`. A linha de `reviews` é imutável.
 - `correction` só do revisor daquele review (`claimed_by`) ou do dono; `question` e `note`, de qualquer agente.
-- `liberar-rodada`: o agente manda `question` com `phase_id`; o dono responde com `ponte answer <id> --liberar N`, que
+- `liberar-rodada`: o agente manda `question` com `phase_id`; o dono responde com `bifrost answer <id> --liberar N`, que
   numa transação chama `core.liberar_rodada` e grava `answer` e `authorization` (`acao = liberar-rodada`). O comando
-  `ponte liberar-rodada` continua e também grava a mensagem.
-- Se hoje `ponte liberar-rodada` exige TTY: não confirmado. A proposta é exigir.
+  `bifrost liberar-rodada` continua e também grava a mensagem.
+- Se hoje `bifrost liberar-rodada` exige TTY: não confirmado. A proposta é exigir.
 
 ### D6. Migração do bilhete
-- `ponte messages import-handoff <pasta .handoff>`: somente leitura na origem, `--apply` para gravar (padrão é simulação).
+- `bifrost messages import-handoff <pasta .handoff>`: somente leitura na origem, `--apply` para gravar (padrão é simulação).
   Idempotente por `origin_ref` (nome do arquivo).
 - Mapas: `perguntas/*.json` → `question`; `para-claude/*.json` → `ready` (resto em `payload`); `respostas/*.md` → `answer`.
   Nada importado vira `authorization`. Formatos de `perguntar.sh` e de `respostas/*.md` por confirmar na M6.
-- Remetente `gemini`/`claude` do JSON versus `PONTE_AGENT` (`gemini-1`/`claude-1`): mapa configurável.
+- Remetente `gemini`/`claude` do JSON versus `BIFROST_AGENT` (`gemini-1`/`claude-1`): mapa configurável.
 - Convivência de 2 a 3 dias úteis; depois os scripts viram invólucros da CLI e a `.handoff/` fica congelada; remoção na
   semana seguinte.
 - Edições no workspace: `GEMINI.md` e `.agent/rules/HANDOFF.md` passam a mandar usar `send_message`, `read_messages`,
   `ack_message` e `authorizations`; `docs/agentes-por-etapa.md` ganha uma linha.
 
 ### D7. Segurança e abuso
-- Remetente vem de `PONTE_AGENT`; nenhum parâmetro escolhe `sender`. `owner` é reservado.
+- Remetente vem de `BIFROST_AGENT`; nenhum parâmetro escolhe `sender`. `owner` é reservado.
 - `body` até 8 KiB, `subject` até 200; caracteres de controle removidos; `kind` e `recipient` validados. Teto: 50 não
   lidas por remetente→destinatário e 200 no total.
 - Nada do corpo é executado nem usado como caminho ou comando. Mensagem é dado, nunca instrução: toda leitura devolve
@@ -150,8 +150,8 @@ Limite honesto:
 - O `panorama` (U4 do painel) traz, por projeto, `mensagens: {nao_lidas, mais_antiga_s, por_destinatario,
   autorizacoes_ativas}`.
 - Selo de pendentes, idade da mais antiga e vínculo com review ou fase; corpo só em detalhe, escapado.
-- Somente leitura: para responder, mostra o comando `ponte answer` com botão de copiar.
-- Banco aberto em modo somente leitura; projeto sem `.ponte/` mostra "sem mensagens", sem criar banco.
+- Somente leitura: para responder, mostra o comando `bifrost answer` com botão de copiar.
+- Banco aberto em modo somente leitura; projeto sem `.bifrost/` mostra "sem mensagens", sem criar banco.
 
 ## Fora de escopo
 - Chat em tempo real, streaming, "digitando".
@@ -166,39 +166,39 @@ Limite honesto:
 
 | Unidade | O que entrega | Arquivos | Depende de | Estimativa |
 |---|---|---|---|---|
-| M1 | Tabela `messages`, núcleo (`enviar`, `ler`, `ack`, validações, tetos) | `ponte/core.py`, novo `ponte/mensagens.py`, `tests/test_mensagens.py` | nenhuma | 0,5 a 1 dia |
-| M2 | `send_message`, `read_messages`, `ack_message` e aviso em toda resposta | `ponte/server.py`, `tests/test_server.py`, `tests/test_contrato_mcp.py` | M1 | 1 dia |
-| M3 | `prime` com pendentes, `status` com contagem, `wait --messages`, evento e `watch --notify` | `ponte/memoria.py`, `ponte/core.py`, `ponte/cli.py` | M1 | 0,5 dia |
-| M4 | `ponte authorize` (TTY), `authorizations`, uso por `ack_message` | `ponte/cli.py`, `ponte/mensagens.py`, `ponte/server.py` | M1, M2 | 1 dia |
-| M5 | Vínculo a review fechado e `liberar-rodada` como mensagem | `ponte/core.py`, `ponte/cli.py`, `ponte/mensagens.py` | M1, M4 | 1 dia |
-| M6 | Importador `import-handoff` | `ponte/mensagens.py`, `ponte/cli.py` | M1 | 0,5 a 1 dia |
+| M1 | Tabela `messages`, núcleo (`enviar`, `ler`, `ack`, validações, tetos) | `bifrost/core.py`, novo `bifrost/mensagens.py`, `tests/test_mensagens.py` | nenhuma | 0,5 a 1 dia |
+| M2 | `send_message`, `read_messages`, `ack_message` e aviso em toda resposta | `bifrost/server.py`, `tests/test_server.py`, `tests/test_contrato_mcp.py` | M1 | 1 dia |
+| M3 | `prime` com pendentes, `status` com contagem, `wait --messages`, evento e `watch --notify` | `bifrost/memoria.py`, `bifrost/core.py`, `bifrost/cli.py` | M1 | 0,5 dia |
+| M4 | `bifrost authorize` (TTY), `authorizations`, uso por `ack_message` | `bifrost/cli.py`, `bifrost/mensagens.py`, `bifrost/server.py` | M1, M2 | 1 dia |
+| M5 | Vínculo a review fechado e `liberar-rodada` como mensagem | `bifrost/core.py`, `bifrost/cli.py`, `bifrost/mensagens.py` | M1, M4 | 1 dia |
+| M6 | Importador `import-handoff` | `bifrost/mensagens.py`, `bifrost/cli.py` | M1 | 0,5 a 1 dia |
 | M7 | Migração do workspace: invólucros, `GEMINI.md`, `HANDOFF.md`, `docs/agentes-por-etapa.md` | workspace extrator-calculos | M2, M4, M5, M6 | 0,5 dia |
-| M8 | Painel mostra mensagens | `ponte/panel/`, `panorama` | M1, M3, U1 e U4 do painel | 0,5 a 1 dia |
-| M9 | README do ponte (seção de mensagens) | `README.md` | M2 a M5 | 0,25 dia |
+| M8 | Painel mostra mensagens | `bifrost/panel/`, `panorama` | M1, M3, U1 e U4 do painel | 0,5 a 1 dia |
+| M9 | README do bifrost (seção de mensagens) | `README.md` | M2 a M5 | 0,25 dia |
 
 Total: cerca de 5,5 a 7,5 dias de agente (estimativa sem medição).
 
 Ordem entre as trilhas:
 - M1 e U1 do painel andam em paralelo (arquivos diferentes).
-- `ponte/cli.py` e `ponte/server.py` são tocados por M2 a M6 e por U1, U4 e U5 do painel: serializar por arquivo.
+- `bifrost/cli.py` e `bifrost/server.py` são tocados por M2 a M6 e por U1, U4 e U5 do painel: serializar por arquivo.
 - M8 espera `panorama` (U4 do painel) e M1. U2, U3 e U6 do painel não dependem de mensagens.
 
 Critérios de aceite por unidade:
 - M1: `abrir` num banco existente cria `messages` sem tocar nas outras tabelas; corpo maior que 8 KiB e `kind` inválido
   são recusados; o 51º recado não lido do mesmo remetente ao mesmo destinatário é recusado; ler muda `unread` para
   `read` sem apagar; só `ack` marca `acked`.
-- M2: o remetente é sempre o `PONTE_AGENT`; `kind = authorization` e remetente `owner` falham; toda resposta dict e texto
+- M2: o remetente é sempre o `BIFROST_AGENT`; `kind = authorization` e remetente `owner` falham; toda resposta dict e texto
   ganha o aviso quando há não lida e não ganha quando não há; o aviso não contém assunto nem corpo; `read_messages`
   devolve `untrusted: true`; `pyright` estrito e `ruff` limpos.
 - M3: `prime` lista pendentes sem corpo; `status` traz a contagem aditiva; `wait --messages A` sai com 0 ao chegar
   mensagem e com 2 no tempo esgotado, sem alterar `read`; `watch --notify` notifica evento `message`.
-- M4: sem TTY, `ponte authorize` falha com a mesma mensagem do `merge`; `authorizations` não devolve vencida nem gasta;
+- M4: sem TTY, `bifrost authorize` falha com a mesma mensagem do `merge`; `authorizations` não devolve vencida nem gasta;
   nenhuma ferramenta MCP cria `authorization`; resposta importada nunca aparece em `authorizations`.
-- M5: `correction` de quem não é o revisor é recusada; a linha de `reviews` não muda; `ponte answer --liberar 1` aumenta o
+- M5: `correction` de quem não é o revisor é recusada; a linha de `reviews` não muda; `bifrost answer --liberar 1` aumenta o
   teto e grava `answer` e `authorization` na mesma transação, e uma falha desfaz as duas.
 - M6: rodar duas vezes importa uma vez só; a simulação não grava; a origem não muda (hash da pasta igual).
 - M7: `GEMINI.md` e `HANDOFF.md` não citam mais `.handoff/` como canal; cada invólucro chama a CLI e avisa a depreciação.
-- M8: o `panorama` mostra mensagens por projeto; corpo com `<script>` aparece escapado; projeto sem `.ponte/` não cria banco.
+- M8: o `panorama` mostra mensagens por projeto; corpo com `<script>` aparece escapado; projeto sem `.bifrost/` não cria banco.
 
 Menor primeiro passo útil: M1 mais M2. Um agente já manda e lê mensagem e vê o aviso em toda resposta, sem mexer na CLI.
 
@@ -218,7 +218,7 @@ Menor primeiro passo útil: M1 mais M2. Um agente já manda e lê mensagem e vê
 | Agente ocioso não vê nada | alto | Documentar o limite; `wait --messages` em segundo plano; `watch --notify` para o dono. Confirmar no Antigravity |
 | Aviso em toda resposta vira ruído | médio | Só contagem, id e idade; sem corpo |
 | Mesmo usuário do sistema forja `authorization` no SQLite | médio | Mesmo limite do `--user-ok`; auditar por `origin` e `sender` |
-| `ponte liberar-rodada` exige TTY hoje? | médio | Não confirmado; dono decide se passa a exigir |
+| `bifrost liberar-rodada` exige TTY hoje? | médio | Não confirmado; dono decide se passa a exigir |
 | Duas caixas (`inbox` de vereditos e `read_messages`) | baixo | Aceito na v1; unificar com contrato estável |
 | Mensagens fora de `estado.jsonl` | médio | Perde histórico ao retomar por arquivo; dono decide `messages export` |
 | Remetente `gemini` do bilhete versus `gemini-1` | baixo | Mapa configurável no importador |
@@ -229,12 +229,12 @@ Menor primeiro passo útil: M1 mais M2. Um agente já manda e lê mensagem e vê
 - `tests/test_contrato_mcp.py`, `tests/test_contrato_json.py` e `tests/test_server.py` não foram lidos (chaves de `status`,
   chave extra nos retornos).
 - Quais ferramentas MCP não retornam dict nem texto.
-- Se `ponte liberar-rodada` exige TTY hoje.
+- Se `bifrost liberar-rodada` exige TTY hoje.
 - Conteúdo de `perguntar.sh`, `respostas.sh` e formato de `respostas/*.md`.
 - Se o Antigravity acorda a sessão quando um comando em segundo plano termina.
 
 ## Como retomar
-1. Criar a worktree: `git worktree add ../ponte-mensagens -b feat/mensagens main`.
+1. Criar a worktree: `git worktree add ../bifrost-mensagens -b feat/mensagens main`.
 2. Começar por M1 com teste vermelho em `tests/test_mensagens.py`.
-3. Rodar `uv run pytest -q`, `uv run pyright` e `uv run ruff check ponte tests`.
+3. Rodar `uv run pytest -q`, `uv run pyright` e `uv run ruff check bifrost tests`.
 4. Antes de M2, ler `tests/test_contrato_mcp.py` para ver o que fixa o formato dos retornos.
