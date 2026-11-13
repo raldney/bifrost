@@ -1,4 +1,4 @@
-"""Per-repository configuration: `<repo>/.ponte/config.toml`, read with `tomllib`.
+"""Per-repository configuration: `<repo>/.bifrost/config.toml`, read with `tomllib`.
 
 Missing file = generic defaults. An unknown key or an invalid value is an error that names the key
 and the file; it is never ignored silently.
@@ -11,14 +11,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from ponte.erros import ErroPonte
+from bifrost.erros import ErroBifrost
 
-ARQUIVO = Path(".ponte") / "config.toml"
-# Always critical; the config cannot remove them: editing them changes ponte's own guards.
+ARQUIVO = Path(".bifrost") / "config.toml"
+# Always critical; the config cannot remove them: editing them changes bifrost's own guards.
 EMBUTIDOS_CRITICOS = (
     ARQUIVO.as_posix(),
-    (Path(".ponte") / "estado.jsonl").as_posix(),
-    (Path(".ponte") / "memoria.jsonl").as_posix(),
+    (Path(".bifrost") / "estado.jsonl").as_posix(),
+    (Path(".bifrost") / "memoria.jsonl").as_posix(),
 )
 BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
 
@@ -35,13 +35,13 @@ class ReviewGate:
 
 @dataclass(frozen=True)
 class MergeCfg:
-    """`[merge]`: what the native `ponte merge` does besides `git merge --no-ff` + push."""
+    """`[merge]`: what the native `bifrost merge` does besides `git merge --no-ff` + push."""
 
     checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
     worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
-    depois: tuple[str, ...] = ()  # hooks after the merge (PONTE_* in the environment)
+    depois: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
 
 
 @dataclass(frozen=True)
@@ -56,7 +56,7 @@ class SyncCfg:
 
 @dataclass(frozen=True)
 class DocsCfg:
-    """`[docs]`: where `ponte docs check` finds each kind of document (globs from the repo root)."""
+    """`[docs]`: where `bifrost docs check` finds each kind of document (repo-root globs)."""
 
     plans_glob: tuple[str, ...] = ("docs/plans/*.md",)
     units_glob: tuple[str, ...] = ("docs/plans/unidades/ut-*.md",)
@@ -80,7 +80,7 @@ class Config:
     max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
     touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
     merge: MergeCfg = MergeCfg()
-    review_gate: ReviewGate | None = None  # absent = ponte runs nothing (it is generic)
+    review_gate: ReviewGate | None = None  # absent = bifrost runs nothing (it is generic)
     specs: dict[str, Any] = field(
         default_factory=dict[str, Any]
     )  # `[specs]` table, read by specs.py
@@ -89,7 +89,7 @@ class Config:
 
     def e_critico(self, arquivo: str) -> bool:
         """`criticos`: an item ending in "/" matches everything under the directory; the others,
-        only the file. The built-ins (`.ponte/*` and the `integrar` script) are added, and the
+        only the file. The built-ins (`.bifrost/*` and the `integrar` script) are added, and the
         config cannot turn them off."""
         embutidos = EMBUTIDOS_CRITICOS + ((self.integrar.as_posix(),) if self.integrar else ())
         return arquivo in embutidos or any(
@@ -284,22 +284,22 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
 
 
 def carregar(repo: Path) -> Config:
-    """Reads `<repo>/.ponte/config.toml`; without the file, returns the defaults."""
+    """Reads `<repo>/.bifrost/config.toml`; without the file, returns the defaults."""
     arquivo = repo / ARQUIVO
     if not arquivo.is_file():
         return Config()
     try:
         bruto = tomllib.loads(arquivo.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as e:
-        raise ErroPonte(f"{arquivo}: invalid TOML ({e})", codigo="CONFIG_INVALID") from e
+        raise ErroBifrost(f"{arquivo}: invalid TOML ({e})", codigo="CONFIG_INVALID") from e
     desconhecidas = sorted(set(bruto) - set(_LEITORES))
     if desconhecidas:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"{arquivo}: unknown key '{desconhecidas[0]}' (valid keys: {', '.join(_LEITORES)})",
             codigo="CONFIG_INVALID",
         )
     try:
         valores = {k: _LEITORES[k](k, v) for k, v in bruto.items()}
     except ValueError as e:
-        raise ErroPonte(f"{arquivo}: {e}", codigo="CONFIG_INVALID") from e
+        raise ErroBifrost(f"{arquivo}: {e}", codigo="CONFIG_INVALID") from e
     return Config(**valores)

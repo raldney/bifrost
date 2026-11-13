@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, core, sync
-from ponte.config import SyncCfg
-from ponte.core import ErroPonte
+from bifrost import cli, core, sync
+from bifrost.config import SyncCfg
+from bifrost.core import ErroBifrost
 from tests.conftest import fase, git
 from tests.test_config import escrever
 
@@ -97,7 +97,7 @@ def test_snapshot_tem_nome_com_data_e_metadados(banco, tmp_path):
 
 
 def test_snapshot_de_banco_inexistente_e_erro_claro(tmp_path):
-    with pytest.raises(ErroPonte, match="no local state"):
+    with pytest.raises(ErroBifrost, match="no local state"):
         sync.criar_snapshot(tmp_path / "nao.db", tmp_path / "t", agora=T0)
 
 
@@ -147,7 +147,7 @@ def _remoto_com_seq(
 
 def test_push_recusa_quando_o_remoto_tem_seq_maior(banco, dest, tmp_path):
     _remoto_com_seq(banco, dest, tmp_path, 4)  # local = 3
-    with pytest.raises(ErroPonte, match="sync pull") as e:
+    with pytest.raises(ErroBifrost, match="sync pull") as e:
         sync.push(banco, dest, reter=5, agora=T0 + timedelta(minutes=1))
     assert e.value.codigo == "SYNC_DIVERGED"
 
@@ -167,7 +167,7 @@ def test_push_recusa_remoto_escrito_por_outra_maquina_apos_o_ultimo_sync(banco, 
     sync.push(banco, dest, reter=5, agora=T0)
     meta = latest(dest) | {"maquina": "outra-maquina", "sha256": "0" * 64}
     (dest.pasta / "LATEST.json").write_text(json.dumps(meta))
-    with pytest.raises(ErroPonte, match="another machine") as e:
+    with pytest.raises(ErroBifrost, match="another machine") as e:
         sync.push(banco, dest, reter=5, agora=T0 + timedelta(minutes=1))
     assert e.value.codigo == "SYNC_DIVERGED"
 
@@ -183,7 +183,7 @@ def test_push_recusa_remoto_de_outra_maquina_sem_marcador_nenhum(banco, dest, tm
     _remoto_com_seq(banco, dest, tmp_path, 3)
     meta = latest(dest) | {"maquina": "outra-maquina"}
     (dest.pasta / "LATEST.json").write_text(json.dumps(meta))
-    with pytest.raises(ErroPonte, match="another machine"):
+    with pytest.raises(ErroBifrost, match="another machine"):
         sync.push(banco, dest, reter=5, agora=T0 + timedelta(minutes=1))
 
 
@@ -220,7 +220,7 @@ def test_pull_restaura_o_banco_e_guarda_o_antigo(banco, dest, tmp_path):
 
 def test_pull_recusa_quando_o_local_tem_seq_maior(banco, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 2)  # local = 3
-    with pytest.raises(ErroPonte, match="has work") as e:
+    with pytest.raises(ErroBifrost, match="has work") as e:
         sync.pull(banco, dest, agora=T0)
     assert e.value.codigo == "SYNC_DIVERGED"
     assert seq_de(banco) == 3
@@ -252,7 +252,7 @@ def test_pull_com_checksum_corrompido_nao_substitui_nada(banco, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 5)
     arq = dest.pasta / latest(dest)["arquivo"]
     arq.write_bytes(arq.read_bytes() + b"lixo")
-    with pytest.raises(ErroPonte, match="sha256") as e:
+    with pytest.raises(ErroBifrost, match="sha256") as e:
         sync.pull(banco, dest, agora=T0)
     assert e.value.codigo == "SYNC_CHECKSUM"
     assert seq_de(banco) == 3
@@ -273,14 +273,14 @@ def test_pull_remove_wal_e_shm_antigos_so_depois_de_trocar(dest, tmp_path):
 
 
 def test_pull_sem_snapshot_remoto_diz_o_que_fazer(banco, dest):
-    with pytest.raises(ErroPonte, match="nothing to pull"):
+    with pytest.raises(ErroBifrost, match="nothing to pull"):
         sync.pull(banco, dest, agora=T0)
 
 
 def test_pull_recusa_nome_de_arquivo_fora_do_padrao(banco, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 5)
     (dest.pasta / "LATEST.json").write_text(json.dumps(latest(dest) | {"arquivo": "../x.db.gz"}))
-    with pytest.raises(ErroPonte, match="unexpected"):
+    with pytest.raises(ErroBifrost, match="unexpected"):
         sync.pull(banco, dest, agora=T0)
 
 
@@ -399,14 +399,14 @@ def test_s3_sem_snapshot_no_prefixo_vazio_e_nada_a_baixar(banco, aws):
 
 def test_aws_ausente_vira_mensagem_clara(banco, monkeypatch, tmp_path):
     monkeypatch.setenv("PATH", str(tmp_path / "sem-nada"))
-    with pytest.raises(ErroPonte, match="aws") as e:
+    with pytest.raises(ErroBifrost, match="aws") as e:
         sync.push(banco, sync.DestinoS3("s3://bkt/repo"), reter=5, agora=T0)
     assert e.value.codigo == "SYNC_FAILED"
 
 
 def test_erro_de_rede_do_aws_vira_mensagem_com_o_texto_do_aws(banco, aws, monkeypatch):
     monkeypatch.setenv("FAKE_AWS_FALHAR", "1")
-    with pytest.raises(ErroPonte, match="ConnectTimeout") as e:
+    with pytest.raises(ErroBifrost, match="ConnectTimeout") as e:
         sync.push(banco, sync.DestinoS3("s3://bkt/repo"), reter=5, agora=T0)
     assert e.value.codigo == "SYNC_FAILED"
 
@@ -466,7 +466,7 @@ def test_doctor_avisa_banco_vazio_com_snapshot_remoto(tmp_path, dest):
     vazio = tmp_path / "v" / "state.db"
     core.abrir(vazio).close()
     v = sync.verificar(vazio, dest, _cfg(), agora=T0)
-    assert v.aviso and "ponte sync pull" in v.dica
+    assert v.aviso and "bifrost sync pull" in v.dica
 
 
 def test_doctor_avisa_remoto_mais_novo(banco, dest, tmp_path):
@@ -605,7 +605,7 @@ def test_cli_sync_sem_tabela_no_config_diz_como_ligar(repo, banco, capsys):
     assert rc == 1 and "[sync]" in err
 
 
-def test_erro_de_sync_nao_quebra_ponte_status(repo, banco, capsys, monkeypatch, tmp_path):
+def test_erro_de_sync_nao_quebra_bifrost_status(repo, banco, capsys, monkeypatch, tmp_path):
     escrever(repo, '[sync]\ndestino = "s3://bkt/repo"\n')
     so_git = tmp_path / "so-git"
     so_git.mkdir()

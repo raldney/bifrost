@@ -1,44 +1,44 @@
 # Security
 
-## What ponte is (and is not)
+## What bifrost is (and is not)
 
-ponte is a **coordination gate** for AI coding agents working on the same repository: it hands out
+bifrost is a **coordination gate** for AI coding agents working on the same repository: it hands out
 phases, scopes what each agent may touch, routes reviews and verifies merges in git. It is **not a
 sandbox** and not an access-control system. It reduces accidents and drift between cooperating
 agents; it does not stop a hostile process that runs as your user.
 
 ## Threat model
 
-In scope (ponte tries to prevent or surface these):
+In scope (bifrost tries to prevent or surface these):
 
 - An AI agent writing to the repository outside the scope (`touches`) of its phase.
 - An agent approving or merging its own work, or touching critical files without a human.
-- Prompt injection through text ponte hands to agents (`instructions`, durable memory, plan files):
+- Prompt injection through text bifrost hands to agents (`instructions`, durable memory, plan files):
   treat that text as untrusted input to the agent, not as a security control.
 
-Out of scope (ponte cannot defend against these):
+Out of scope (bifrost cannot defend against these):
 
 - **An agent with a shell as the same OS user bypasses everything.** It can write the SQLite
-  database directly, edit `.ponte/` files, run the CLI, or simulate a terminal.
-- **Identity is self-declared.** The agent name comes from `PONTE_AGENT` or `--agent`; there is no
+  database directly, edit `.bifrost/` files, run the CLI, or simulate a terminal.
+- **Identity is self-declared.** The agent name comes from `BIFROST_AGENT` or `--agent`; there is no
   authentication, so any process can claim any name, including the owner's CLI flags.
 - **The SQLite state database is local and unauthenticated** (file permissions only).
 - Compromised git remotes, the host machine, or the MCP client itself.
 
-## What ponte guarantees (against cooperating agents)
+## What bifrost guarantees (against cooperating agents)
 
 - **Scope by segment glob:** `touches` is matched with path-segment semantics. `*` and `?` never
   cross `/`; `**` crosses directories (`dir/**` matches everything under `dir/`). No other magic.
-- **Criticality:** files matching `criticos` in `.ponte/config.toml` make a review critical. These
-  are always critical and cannot be removed by the config: `.ponte/config.toml`,
-  `.ponte/estado.jsonl`, `.ponte/memoria.jsonl` and the script named by `integrar`.
+- **Criticality:** files matching `criticos` in `.bifrost/config.toml` make a review critical. These
+  are always critical and cannot be removed by the config: `.bifrost/config.toml`,
+  `.bifrost/estado.jsonl`, `.bifrost/memoria.jsonl` and the script named by `integrar`.
 - **Reviewer is not the author.**
 - **Merges are verified in git**, not taken from the agent's word.
 - **Human OK on critical phases:** approving or merging a critical phase requires an interactive
-  terminal and the phase id typed by the person. This stops agents that call the CLI without a
+  terminal and a `y` answered by the person at the prompt. This stops agents that call the CLI without a
   terminal; it does not stop a same-user process that fakes one.
-- **Owner-only `ponte merge`:** any phase needs an interactive terminal and the typed phase id
-  (`MERGE_NEEDS_OWNER` otherwise), and the script gets `PONTE_MERGE_CONFIRMADO`. This blocks naive
+- **Owner-only `bifrost merge`:** any phase needs an interactive terminal and a `y` at the prompt
+  (`MERGE_NEEDS_OWNER` otherwise), and a legacy integration script gets `BIFROST_MERGE_CONFIRMADO`. This blocks naive
   automation, not a same-user process that sets the variable or runs `git merge` itself.
 
 ## Known limit: self-declared identity

@@ -1,4 +1,4 @@
-"""`.ponte/config.toml`: valores por repositório no lugar das constantes presas a um projeto."""
+"""`.bifrost/config.toml`: valores por repositório no lugar das constantes presas a um projeto."""
 
 import re
 import stat
@@ -6,16 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, config, core, plano
-from ponte.core import ErroPonte
+from bifrost import cli, config, core, plano
+from bifrost.core import ErroBifrost
 from tests.conftest import commitar, fase, mesclar
 
 T0 = 1_000_000.0
 
 
 def escrever(repo: Path, texto: str) -> None:
-    (repo / ".ponte").mkdir(exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(texto)
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(texto)
 
 
 # ── carregar: padrões, arquivo, erros ───────────────────────────────────────────────────────
@@ -89,7 +89,7 @@ def test_config_e_imutavel():
 )
 def test_valor_invalido_cita_a_chave_e_o_arquivo(tmp_path, texto, trecho):
     escrever(tmp_path, texto)
-    with pytest.raises(ErroPonte, match=re.escape(trecho)) as e:
+    with pytest.raises(ErroBifrost, match=re.escape(trecho)) as e:
         config.carregar(tmp_path)
     assert "config.toml" in str(e.value)
 
@@ -152,7 +152,7 @@ def test_branch_protegido_configurado_bloqueia_o_pedido_de_review(con, repo):
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, "a.txt")
     cfg = config.Config(branches_protegidas=frozenset({"feat/t-a"}))
-    with pytest.raises(ErroPonte, match="protected"):
+    with pytest.raises(ErroBifrost, match="protected"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
 
 
@@ -182,7 +182,7 @@ def test_limite_agentes_barra_start_phase_alem_do_teto(con, repo):
     fase(con, "b", touches=["b/**"])
     cfg = config.Config(limite_agentes=1)
     core.start_phase(con, repo, "g1", "a", agora=T0, config=cfg)
-    with pytest.raises(ErroPonte, match="limit of 1 agents"):
+    with pytest.raises(ErroBifrost, match="limit of 1 agents"):
         core.start_phase(con, repo, "g2", "b", agora=T0, config=cfg)
 
 
@@ -205,7 +205,7 @@ def _devolver(con, repo, cfg, rodadas):
 def test_max_rodadas_configurado_barra_no_teto(con, repo):
     cfg = config.Config(max_rodadas=1)
     wt = _devolver(con, repo, cfg, 1)
-    with pytest.raises(ErroPonte, match="limit of 1 returns"):
+    with pytest.raises(ErroBifrost, match="limit of 1 returns"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
 
 
@@ -271,7 +271,7 @@ def test_comum_configurado_vira_o_arquivo_de_regras_da_instrucao(con, repo, tmp_
 
 
 def test_cli_plan_sync_usa_o_comum_da_config(repo, tmp_path, monkeypatch):
-    monkeypatch.setenv("PONTE_DB", str(tmp_path / "p.db"))
+    monkeypatch.setenv("BIFROST_DB", str(tmp_path / "p.db"))
     pasta = repo / "unidades"
     pasta.mkdir()
     _ficha(pasta, "ut-1.md", "p-1")
@@ -286,7 +286,7 @@ def test_cli_plan_sync_usa_o_comum_da_config(repo, tmp_path, monkeypatch):
 
 def test_erro_de_plano_vazio_cita_o_glob_configurado(con, repo):
     cfg = config.Config(fichas_glob="fic-*.md")
-    with pytest.raises(ErroPonte, match=re.escape("fic-*.md")):
+    with pytest.raises(ErroBifrost, match=re.escape("fic-*.md")):
         plano.sincronizar(con, repo, [], base_branch="integ", plano="p", config=cfg)
 
 
@@ -298,14 +298,14 @@ def test_indice_usa_o_specs_glob(con, tmp_path):
     assert "[S-1]" in plano.indice(con, tmp_path, T0, config=config.Config(specs_glob="S-*.md"))
 
 
-# ── integrar e branch_padrao no `ponte merge` ───────────────────────────────────────────────
+# ── integrar e branch_padrao no `bifrost merge` ───────────────────────────────────────────────
 
 
 def _aprovada(repo, tmp_path, monkeypatch, fid="a"):
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)  # the owner at the terminal
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     db = tmp_path / "m.db"
-    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("BIFROST_DB", str(db))
     con = core.abrir(db)
     fase(con, fid)
     dados = core.start_phase(con, repo, "g1", fid, agora=T0)
@@ -370,7 +370,7 @@ def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     db = tmp_path / "d.db"
-    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("BIFROST_DB", str(db))
     con = core.abrir(db)
     core.upsert_phase(con, "a", plan="t2", phase="a", slug="a", title="A", instructions="x",
                       base_branch="integ", touches=["**"])  # fmt: skip
@@ -388,10 +388,10 @@ def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch)
     assert (repo / "saida.txt").read_text().startswith("a|")
 
 
-def test_erro_ponte_mora_em_modulo_neutro_e_core_reexporta():
-    from ponte import core, erros
+def test_erro_bifrost_mora_em_modulo_neutro_e_core_reexporta():
+    from bifrost import core, erros
 
-    assert core.ErroPonte is erros.ErroPonte
+    assert core.ErroBifrost is erros.ErroBifrost
 
 
 def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, monkeypatch, capsys):
@@ -411,9 +411,9 @@ def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, m
 
 
 @pytest.mark.parametrize(
-    "arquivo", [".ponte/config.toml", ".ponte/estado.jsonl", ".ponte/memoria.jsonl"]
+    "arquivo", [".bifrost/config.toml", ".bifrost/estado.jsonl", ".bifrost/memoria.jsonl"]
 )
-def test_arquivos_do_ponte_sao_criticos_mesmo_sem_criticos_no_config(con, repo, arquivo):
+def test_arquivos_do_bifrost_sao_criticos_mesmo_sem_criticos_no_config(con, repo, arquivo):
     assert _criticidade(con, repo, arquivo, config.Config(criticos=())) == "critica"
 
 
@@ -439,7 +439,7 @@ def test_arquivo_comum_continua_normal(con, repo):
 
 def test_embutidos_somam_aos_criticos_configurados(con, repo):
     cfg = config.Config(criticos=("Dockerfile",))
-    assert _criticidade(con, repo, ".ponte/config.toml", cfg) == "critica"
+    assert _criticidade(con, repo, ".bifrost/config.toml", cfg) == "critica"
 
 
 def test_criticos_configurados_continuam_valendo_com_embutidos(con, repo):
@@ -448,4 +448,4 @@ def test_criticos_configurados_continuam_valendo_com_embutidos(con, repo):
 
 
 def test_arquivo_parecido_com_embutido_nao_e_critico(con, repo):
-    assert _criticidade(con, repo, ".ponte/config.toml.bak", config.Config()) == "normal"
+    assert _criticidade(con, repo, ".bifrost/config.toml.bak", config.Config()) == "normal"

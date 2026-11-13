@@ -1,16 +1,16 @@
-"""`[docs]` of config.toml: globs of `ponte docs check`, all optional."""
+"""`[docs]` of config.toml: globs of `bifrost docs check`, all optional."""
 
 from pathlib import Path
 
 import pytest
 
-from ponte import config
-from ponte.erros import ErroPonte
+from bifrost import config
+from bifrost.erros import ErroBifrost
 
 
 def escrever(repo: Path, texto: str) -> None:
-    (repo / ".ponte").mkdir(exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(texto)
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(texto)
 
 
 def test_sem_tabela_docs_valem_os_padroes(tmp_path):
@@ -48,12 +48,12 @@ def test_path_roots_configuravel(tmp_path):
 )
 def test_erro_cita_a_chave_e_o_arquivo(tmp_path, corpo, chave):
     escrever(tmp_path, f"[docs]\n{corpo}\n")
-    with pytest.raises(ErroPonte, match=chave) as e:
+    with pytest.raises(ErroBifrost, match=chave) as e:
         config.carregar(tmp_path)
     assert "config.toml" in str(e.value)
 
 
 def test_docs_que_nao_e_tabela_e_erro(tmp_path):
     escrever(tmp_path, 'docs = "x"\n')
-    with pytest.raises(ErroPonte, match="docs"):
+    with pytest.raises(ErroBifrost, match="docs"):
         config.carregar(tmp_path)

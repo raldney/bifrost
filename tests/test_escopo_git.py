@@ -2,9 +2,9 @@
 
 import pytest
 
-from ponte import core
-from ponte.config import Config
-from ponte.erros import ErroPonte
+from bifrost import core
+from bifrost.config import Config
+from bifrost.erros import ErroBifrost
 from tests.conftest import commitar, fase
 
 T0 = 1_000_000.0
@@ -29,7 +29,7 @@ def test_nome_fora_do_escopo_e_recusado_com_nome_inteiro(con, repo, nome):
     wt = _wt(con, repo, ["src/**"])
     commitar(wt, "src/ok.md")
     commitar(wt, nome)
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     assert nome in str(e.value)
 
@@ -54,7 +54,7 @@ def test_arquivo_critico_exato_com_espaco_torna_review_critico(con, repo):
 def test_asterisco_do_touches_nao_cruza_diretorio(con, repo):
     wt = _wt(con, repo, ["src/*.md"])
     commitar(wt, "src/sub/fundo.md")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     assert "src/sub/fundo.md" in str(e.value)
 

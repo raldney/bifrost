@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# bifrost CLI: `bifrost connect`, `bifrost status`, `bifrost watch`... from any directory.
+# To get the command on your PATH:  ln -s ~/Projects/bifrost/bin/bifrost ~/.local/bin/bifrost
+set -euo pipefail
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec uv run --quiet --project "$DIR" --extra server python -m bifrost "$@"

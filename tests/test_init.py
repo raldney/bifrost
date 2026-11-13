@@ -1,4 +1,4 @@
-"""`ponte init`: prepara um repositório git para usar o ponte (config comentada, .gitignore)."""
+"""`bifrost init`: prepara um repositório git para usar o bifrost (config comentada, .gitignore)."""
 
 import dataclasses
 import re
@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, config
-from ponte import init as inicio
-from ponte.erros import ErroPonte
+from bifrost import cli, config
+from bifrost import init as inicio
+from bifrost.erros import ErroBifrost
 from tests.conftest import git
 
 
@@ -24,11 +24,11 @@ def alvo(tmp_path: Path) -> Path:
 
 def test_cria_config_comentada(alvo):
     inicio.iniciar(alvo)
-    assert (alvo / ".ponte" / "config.toml").is_file()
+    assert (alvo / ".bifrost" / "config.toml").is_file()
 
 
 def test_segunda_execucao_nao_sobrescreve(alvo):
-    arquivo = alvo / ".ponte" / "config.toml"
+    arquivo = alvo / ".bifrost" / "config.toml"
     inicio.iniciar(alvo)
     arquivo.write_text("limite_agentes = 7\n")
     r = inicio.iniciar(alvo)
@@ -37,7 +37,7 @@ def test_segunda_execucao_nao_sobrescreve(alvo):
 
 
 def test_force_sobrescreve(alvo):
-    arquivo = alvo / ".ponte" / "config.toml"
+    arquivo = alvo / ".bifrost" / "config.toml"
     inicio.iniciar(alvo)
     arquivo.write_text("limite_agentes = 7\n")
     inicio.iniciar(alvo, forcar=True)
@@ -69,7 +69,7 @@ def test_sem_origin_so_avisa(alvo):
     git(alvo, "remote", "remove", "origin")
     r = inicio.iniciar(alvo)
     assert any("origin" in a for a in r.avisos)
-    assert (alvo / ".ponte" / "config.toml").is_file()
+    assert (alvo / ".bifrost" / "config.toml").is_file()
 
 
 def test_com_origin_nao_avisa(alvo):
@@ -77,9 +77,9 @@ def test_com_origin_nao_avisa(alvo):
 
 
 def test_nao_git_falha_com_mensagem_clara(tmp_path):
-    with pytest.raises(ErroPonte, match=r"is not a git repository"):
+    with pytest.raises(ErroBifrost, match=r"is not a git repository"):
         inicio.iniciar(tmp_path)
-    assert not (tmp_path / ".ponte").exists()
+    assert not (tmp_path / ".bifrost").exists()
 
 
 def test_toml_gerado_carrega_com_os_padroes(alvo):
@@ -90,20 +90,20 @@ def test_toml_gerado_carrega_com_os_padroes(alvo):
 def test_toda_chave_da_config_aparece_com_o_padrao_documentado(alvo):
     """Descomentar todas as chaves (menos `integrar`, `review_gate`, `merge` e `sync`, sem padrão) tem de dar a Config padrão."""  # noqa: E501
     inicio.iniciar(alvo)
-    texto = (alvo / ".ponte" / "config.toml").read_text()
+    texto = (alvo / ".bifrost" / "config.toml").read_text()
     for campo in dataclasses.fields(config.Config):
         assert re.search(rf"^# {campo.name} = ", texto, re.M), campo.name
     ativo = re.sub(r"^# (?!integrar |review_gate |merge |sync )(\w+ = )", r"\1", texto, flags=re.M)
-    (alvo / ".ponte" / "config.toml").write_text(ativo)
+    (alvo / ".bifrost" / "config.toml").write_text(ativo)
     assert config.carregar(alvo) == config.Config()
 
 
 def test_cli_imprime_os_tres_proximos_passos(alvo, capsys):
     assert cli.main(["--repo", str(alvo), "init"]) == 0
     saida = capsys.readouterr().out
-    assert "ponte connect" in saida
-    assert "ponte plan sync" in saida
-    assert "ponte doctor" in saida
+    assert "bifrost connect" in saida
+    assert "bifrost plan sync" in saida
+    assert "bifrost doctor" in saida
 
 
 def test_cli_fora_de_git_sai_com_1(tmp_path, capsys):

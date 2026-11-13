@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ponte import server
+from bifrost import server
 from tests.test_config import escrever
 
 
@@ -17,10 +17,10 @@ def nomes_de_threads() -> list[str]:
 
 @pytest.fixture
 def ambiente(repo, tmp_path, monkeypatch):
-    monkeypatch.setenv("PONTE_REPO", str(repo))
-    monkeypatch.setenv("PONTE_AGENT", "gemini-9")
-    monkeypatch.setenv("PONTE_DB", str(tmp_path / "estado" / "state.db"))
-    monkeypatch.setenv("PONTE_BATIMENTO_S", "3600")
+    monkeypatch.setenv("BIFROST_REPO", str(repo))
+    monkeypatch.setenv("BIFROST_AGENT", "gemini-9")
+    monkeypatch.setenv("BIFROST_DB", str(tmp_path / "estado" / "state.db"))
+    monkeypatch.setenv("BIFROST_BATIMENTO_S", "3600")
     return tmp_path / "remoto" / "r" / "LATEST.json"
 
 
@@ -35,15 +35,15 @@ def ciclo(durante=lambda: None) -> None:
 def test_com_sync_o_encerramento_envia_o_estado_e_a_thread_some(repo, tmp_path, ambiente):
     escrever(repo, f'[sync]\ndestino = "dir:{tmp_path / "remoto"}"\nnome = "r"\n')
     vistos: list[bool] = []
-    ciclo(lambda: vistos.append("ponte-sync" in nomes_de_threads()))
+    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
     assert vistos == [True]
     assert json.loads(ambiente.read_text())["seq"] >= 2  # conectou e desconectou
-    assert "ponte-sync" not in nomes_de_threads()
+    assert "bifrost-sync" not in nomes_de_threads()
 
 
 def test_sem_sync_nao_existe_thread_nem_envio(repo, tmp_path, ambiente):
     vistos: list[bool] = []
-    ciclo(lambda: vistos.append("ponte-sync" in nomes_de_threads()))
+    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
     assert vistos == [False]
     assert not (tmp_path / "remoto").exists()
 
@@ -51,7 +51,7 @@ def test_sem_sync_nao_existe_thread_nem_envio(repo, tmp_path, ambiente):
 def test_intervalo_zero_e_so_manual_sem_thread_nem_envio_ao_sair(repo, tmp_path, ambiente):
     escrever(repo, f'[sync]\ndestino = "dir:{tmp_path / "remoto"}"\nnome = "r"\nintervalo = 0\n')
     vistos: list[bool] = []
-    ciclo(lambda: vistos.append("ponte-sync" in nomes_de_threads()))
+    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
     assert vistos == [False] and not (tmp_path / "remoto").exists()
 
 

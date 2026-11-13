@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Starts the bifrost MCP server (stdio). The configuration comes from the MCP client's environment:
+# BIFROST_REPO, BIFROST_AGENT and, if needed, BIFROST_DB and BIFROST_ADMIN. Works from any directory and
+# PRESERVES the client's working directory (`--project`, not `--directory`): the server uses that
+# directory as the default `cwd` of `request_review`.
+set -euo pipefail
+DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+# the project is not installable (package = false): without its cwd, the `bifrost` package needs PYTHONPATH
+export PYTHONPATH="$DIR${PYTHONPATH:+:$PYTHONPATH}"
+exec uv run --quiet --project "$DIR" --extra server python -m bifrost.server

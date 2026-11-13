@@ -1,7 +1,7 @@
-"""`ponte init`: prepares a git repository to use ponte.
+"""`bifrost init`: prepares a git repository to use bifrost.
 
-Only writes inside the target repository (`.ponte/config.toml` and `.gitignore`); never registers
-MCP clients nor touches user configuration (that is `ponte connect`'s job).
+Only writes inside the target repository (`.bifrost/config.toml` and `.gitignore`); never registers
+MCP clients nor touches user configuration (that is `bifrost connect`'s job).
 """
 
 import dataclasses
@@ -11,8 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from ponte import config
-from ponte.erros import ErroPonte
+from bifrost import config
+from bifrost.erros import ErroBifrost
 
 LINHA_IGNORADA = ".claude/worktrees/"
 
@@ -24,11 +24,12 @@ _DESCRICOES: dict[str, str] = {
     ),
     "branches_protegidas": "Branches request_review refuses to ask a review from.",
     "integrar": (
-        "Integration script used by `ponte merge` (relative to the repo, without ..). No default; "
+        "Integration script used by `bifrost merge` (relative to the repo, without ..). "
+        "No default; "
         "example:"
     ),
-    "fichas_glob": "Pattern of the ficha files read by `ponte plan`.",
-    "specs_glob": "Pattern of the spec files read by `ponte plan`.",
+    "fichas_glob": "Pattern of the ficha files read by `bifrost plan`.",
+    "specs_glob": "Pattern of the spec files read by `bifrost plan`.",
     "comum": "Common execution rules, relative to the fichas directory.",
     "branch_padrao": "Regex of the phase branch; the named group (?P<fase>...) is required.",
     "limite_agentes": "Phases in progress at the same time (integer >= 1).",
@@ -42,12 +43,14 @@ _DESCRICOES: dict[str, str] = {
         "(each with {arquivos}), `cwd`, `extensoes`, `timeout_s`. Absent = runs nothing."
     ),
     "merge": (
-        "Native `ponte merge`: `checks` (commands run in the phase's worktree), `cwd`, `worktree` "
-        "(integration checkout), `depois` (hooks after the merge). Absent = plain merge."
+        "Native `bifrost merge`: `checks` (commands run in the phase's worktree), `cwd`, "
+        "`worktree` (integration checkout), `depois` (hooks after the merge). Absent = plain merge."
     ),
-    "specs": "Project rules for `ponte specs check` (proibir_padroes, exigir_caminhos_existentes).",
+    "specs": (
+        "Project rules for `bifrost specs check` (proibir_padroes, exigir_caminhos_existentes)."
+    ),
     "docs": (
-        "Where `ponte docs check` finds each kind of document (globs from the repo root, a "
+        "Where `bifrost docs check` finds each kind of document (globs from the repo root, a "
         "string or a list): `plans_glob`, `units_glob`, `specs_glob`, `decisions_glob`, "
         "`runbooks_glob`, and `path_roots` (roots whose cited paths must exist)."
     ),
@@ -60,7 +63,7 @@ _DESCRICOES: dict[str, str] = {
 _EXEMPLOS = {
     "integrar": "tools/integrar.sh",
     "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
-    "sync": '{ destino = "dir:/mnt/backup/ponte", intervalo = 60, reter = 30 }',
+    "sync": '{ destino = "dir:/mnt/backup/bifrost", intervalo = 60, reter = 30 }',
     "docs": (
         '{ plans_glob = ["docs/plans/*.md"], units_glob = ["docs/plans/unidades/ut-*.md"], '
         'specs_glob = ["docs/specs/*/SPEC-*.md"], decisions_glob = ["docs/decisions/*.md"], '
@@ -86,9 +89,9 @@ def modelo_config() -> str:
     """config.toml text: every key, commented out, with the default (or an example)."""
     padroes = config.Config()
     linhas = [
-        "# ponte configuration for this repository.",
+        "# bifrost configuration for this repository.",
         "# Everything below is commented out and shows the defaults; uncomment what to change.",
-        "# An unknown key or an invalid value is an error (ponte does not ignore it silently).",
+        "# An unknown key or an invalid value is an error (bifrost does not ignore it silently).",
         "",
     ]
     for campo in dataclasses.fields(config.Config):
@@ -130,13 +133,13 @@ def _acrescentar_gitignore(repo: Path) -> bool:
 def iniciar(repo: Path, *, forcar: bool = False) -> Resultado:
     """Prepares `repo`. Idempotent: does not overwrite the existing config without `forcar`."""
     if not repo.is_dir() or _git(repo, "rev-parse", "--git-dir").returncode != 0:
-        raise ErroPonte(f"{repo} is not a git repository (run `git init` first)")
+        raise ErroBifrost(f"{repo} is not a git repository (run `git init` first)")
     topo = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
     raiz = Path(topo) if topo else repo
     r = Resultado(repo=raiz)
     if _git(raiz, "remote", "get-url", "origin").returncode != 0:
         r.avisos.append(
-            "the repository has no `origin`: ponte needs a published integration branch "
+            "the repository has no `origin`: bifrost needs a published integration branch "
             "(base_branch); set it up with `git remote add origin <url>`"
         )
     arquivo = raiz / config.ARQUIVO

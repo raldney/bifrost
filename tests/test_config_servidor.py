@@ -5,15 +5,15 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, core
+from bifrost import cli, core
 from tests.conftest import commitar, fase
 from tests.test_server import conversar, dados
 from tests.test_server import fase as fase_dict
 
 
 def _config(repo: Path, texto: str) -> None:
-    (repo / ".ponte").mkdir(exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(texto)
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(texto)
 
 
 def _semear(repo, tmp_path, *fases):
@@ -104,7 +104,7 @@ def test_mcp_config_invalida_vira_erro_claro_nas_ferramentas_que_a_usam(repo, tm
 def repo_invalido(repo, tmp_path, monkeypatch):
     _config(repo, "limite_agentes = 0\n")
     db = tmp_path / "c.db"
-    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("BIFROST_DB", str(db))
     con = core.abrir(db)
     fase(con, "a")
     con.close()

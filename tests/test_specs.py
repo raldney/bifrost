@@ -1,12 +1,12 @@
-"""`ponte specs check`: generic rules and the ones in `[specs]` of `.ponte/config.toml`."""
+"""`bifrost specs check`: generic rules and the ones in `[specs]` of `.bifrost/config.toml`."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from ponte import cli, core, specs
-from ponte.erros import ErroPonte
+from bifrost import cli, core, specs
+from bifrost.erros import ErroBifrost
 
 
 def escrever(dir_: Path, nome: str, meta: str, corpo: str = "Texto da unidade.\n") -> Path:
@@ -25,8 +25,8 @@ def spec(dir_: Path, nome: str, meta: str, corpo: str = "Texto da spec.\n") -> P
 
 
 def config(repo: Path, texto: str) -> None:
-    (repo / ".ponte").mkdir(parents=True, exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(texto)
+    (repo / ".bifrost").mkdir(parents=True, exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(texto)
 
 
 @pytest.fixture
@@ -228,19 +228,19 @@ def test_exigir_caminhos_aceita_o_que_existe_ou_esta_no_toca(repo, fichas):
 
 def test_config_com_regex_invalida_e_erro_de_configuracao(repo, fichas):
     config(repo, '[[specs.proibir_padroes]]\npadrao = "("\nmotivo = "x"\n')
-    with pytest.raises(ErroPonte, match="proibir_padroes"):
+    with pytest.raises(ErroBifrost, match="proibir_padroes"):
         specs.verificar(repo, fichas)
 
 
 def test_config_com_caminhos_sem_grupo_de_captura(repo, fichas):
     config(repo, '[specs]\nexigir_caminhos_existentes = "src/\\\\w+"\n')
-    with pytest.raises(ErroPonte, match="exactly one capture group"):
+    with pytest.raises(ErroBifrost, match="exactly one capture group"):
         specs.verificar(repo, fichas)
 
 
 def test_config_toml_invalido(repo, fichas):
     config(repo, "[specs\n")
-    with pytest.raises(ErroPonte, match=r"config\.toml"):
+    with pytest.raises(ErroBifrost, match=r"config\.toml"):
         specs.verificar(repo, fichas)
 
 
@@ -285,7 +285,7 @@ def test_cli_specs_repetivel_e_erro_de_config_sai_1(repo, fichas, tmp_path, caps
     assert "3 specs" in capsys.readouterr().out
     config(repo, "[specs\n")
     assert cli.main(["--repo", str(repo), "specs", "check", str(fichas)]) == 1
-    assert "ponte: " in capsys.readouterr().err
+    assert "bifrost: " in capsys.readouterr().err
 
 
 def test_subcomando_specs_aparece_no_help(capsys):

@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from ponte import conectar, config, core
-from ponte.config import Config, ReviewGate
-from ponte.erros import ErroPonte
+from bifrost import conectar, config, core
+from bifrost.config import Config, ReviewGate
+from bifrost.erros import ErroBifrost
 from tests.conftest import commitar, fase
 from tests.test_core import T0, entregar
 
@@ -71,7 +71,7 @@ def test_pedido_novo_com_review_em_curso_e_recusado(con, repo):
     wt, r1 = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r1["review"], T0)
     commitar(wt, "b.txt")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     assert e.value.codigo == "REVIEW_IN_PROGRESS"
     assert abertos(con, "a") == [r1["review"]]
@@ -166,7 +166,7 @@ def test_gate_recusa_com_comando_e_saida_decisiva(con, repo, tmp_path):
     dados = core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, "ruim.py", "RUIM\n")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=_gate(tmp_path))
     assert e.value.codigo == "REVIEW_GATE_FAILED"
     msg = str(e.value)
@@ -202,7 +202,7 @@ def test_gate_roda_no_cwd_configurado_com_caminhos_relativos_a_ele(con, repo, tm
     wt = repo / dados["worktree"].split("/projeto/")[-1]
     commitar(wt, "backend/pkg/m.py")
     commitar(wt, "fora/n.py")  # fora do cwd configurado: não entra
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
     assert "backend ['pkg/m.py']" in str(e.value)
 
@@ -210,7 +210,7 @@ def test_gate_roda_no_cwd_configurado_com_caminhos_relativos_a_ele(con, repo, tm
 def test_gate_comando_inexistente_e_recusa_clara(con, repo):
     fase(con, "a")
     cfg = Config(review_gate=ReviewGate(comandos=("comando-que-nao-existe-xyz {arquivos}",)))
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         entregar(con, repo, "g1", "a", "x.py", config=cfg)
     assert e.value.codigo == "REVIEW_GATE_FAILED" and "comando-que-nao-existe-xyz" in str(e.value)
 
@@ -220,14 +220,14 @@ def test_gate_roda_todos_os_comandos_e_lista_cada_falha(con, repo, tmp_path):
     falha = _script(tmp_path, "f.py", "print('SAIDA-%s')\nraise SystemExit(1)\n")
     ok = _script(tmp_path, "o.py", "")
     cfg = Config(review_gate=ReviewGate(comandos=(ok + " {arquivos}", falha + " {arquivos}")))
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         entregar(con, repo, "g1", "a", "x.py", config=cfg)
     assert "f.py" in str(e.value) and "SAIDA-%s" in str(e.value) and "o.py" not in str(e.value)
 
 
 def test_config_review_gate_le_a_tabela(tmp_path):
-    (tmp_path / ".ponte").mkdir()
-    (tmp_path / ".ponte" / "config.toml").write_text(
+    (tmp_path / ".bifrost").mkdir()
+    (tmp_path / ".bifrost" / "config.toml").write_text(
         '[review_gate]\ncomandos = ["ruff check {arquivos}", "ruff format --check {arquivos}"]\n'
         'cwd = "backend"\nextensoes = [".py"]\ntimeout_s = 60\n'
     )
@@ -251,7 +251,7 @@ def test_config_review_gate_le_a_tabela(tmp_path):
     ],
 )
 def test_config_review_gate_invalida(tmp_path, texto):
-    (tmp_path / ".ponte").mkdir()
-    (tmp_path / ".ponte" / "config.toml").write_text(texto)
-    with pytest.raises(ErroPonte, match="review_gate"):
+    (tmp_path / ".bifrost").mkdir()
+    (tmp_path / ".bifrost" / "config.toml").write_text(texto)
+    with pytest.raises(ErroBifrost, match="review_gate"):
         config.carregar(tmp_path)

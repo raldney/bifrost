@@ -2,8 +2,8 @@
 
 import pytest
 
-from ponte import config
-from ponte.core import ErroPonte
+from bifrost import config
+from bifrost.core import ErroBifrost
 from tests.test_config import escrever
 
 
@@ -44,7 +44,7 @@ def test_aceita_s3_e_dir_e_os_campos_opcionais(tmp_path):
 )
 def test_config_invalida_nomeia_a_chave_e_o_arquivo(tmp_path, corpo, chave):
     escrever(tmp_path, f"[sync]\n{corpo}\n")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         config.carregar(tmp_path)
     assert chave in str(e.value) and "config.toml" in str(e.value)
     assert e.value.codigo == "CONFIG_INVALID"

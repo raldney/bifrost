@@ -9,7 +9,7 @@ import pytest
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from ponte import core
+from bifrost import core
 from tests.conftest import commitar
 
 RAIZ = Path(__file__).resolve().parent.parent
@@ -22,7 +22,7 @@ def fase(fid, **kw):
 
 async def _sessao(env: dict[str, str], roteiro) -> Any:
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
     async with stdio_client(params) as (leitura, escrita), ClientSession(leitura, escrita) as s:
         await s.initialize()
@@ -30,9 +30,9 @@ async def _sessao(env: dict[str, str], roteiro) -> Any:
 
 
 def conversar(repo, db, agent, roteiro, admin=False):
-    env = {"PONTE_REPO": str(repo), "PONTE_DB": str(db), "PONTE_AGENT": agent}
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": agent}
     if admin:
-        env["PONTE_ADMIN"] = "1"
+        env["BIFROST_ADMIN"] = "1"
     return asyncio.run(_sessao(env, roteiro))
 
 
@@ -51,7 +51,7 @@ def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_p
         "whoami", "wait_for",
     }  # fmt: skip
     assert "user_ok" not in tools["submit_review"].input_schema["properties"]
-    assert "upsert_phase" not in tools  # administrativo: só com PONTE_ADMIN=1
+    assert "upsert_phase" not in tools  # administrativo: só com BIFROST_ADMIN=1
 
 
 def test_upsert_phase_so_existe_para_o_admin(repo, tmp_path):
@@ -123,7 +123,7 @@ def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
         return await s.call_tool("status", {})
 
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env={"PONTE_DB": "x"}, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env={"BIFROST_DB": "x"}, cwd=RAIZ
     )
 
     async def rodar():
@@ -132,18 +132,18 @@ def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
             return await roteiro(s)
 
     res = asyncio.run(rodar())
-    assert res.is_error is True and "PONTE_REPO and PONTE_AGENT" in res.content[0].text
+    assert res.is_error is True and "BIFROST_REPO and BIFROST_AGENT" in res.content[0].text
 
 
-@pytest.mark.parametrize("campo", ["PONTE_REPO", "PONTE_AGENT"])
+@pytest.mark.parametrize("campo", ["BIFROST_REPO", "BIFROST_AGENT"])
 def test_precisa_dos_dois(campo, repo, tmp_path):
     async def roteiro(s):
         return await s.call_tool("status", {})
 
-    env = {"PONTE_REPO": str(repo), "PONTE_AGENT": "g1", "PONTE_DB": str(tmp_path / "s.db")}
+    env = {"BIFROST_REPO": str(repo), "BIFROST_AGENT": "g1", "BIFROST_DB": str(tmp_path / "s.db")}
     del env[campo]
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
 
     async def rodar():

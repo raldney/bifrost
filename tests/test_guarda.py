@@ -1,4 +1,4 @@
-"""`ponte guard` e `ponte install-hook`: o escopo (`touches`) checado já no commit."""
+"""`bifrost guard` e `bifrost install-hook`: o escopo (`touches`) checado já no commit."""
 
 import os
 import stat
@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, core, guarda
-from ponte.config import Config
-from ponte.erros import ErroPonte
+from bifrost import cli, core, guarda
+from bifrost.config import Config
+from bifrost.erros import ErroBifrost
 from tests.conftest import fase, git
 
 T0 = 1_000_000.0
@@ -37,7 +37,7 @@ def test_arquivo_dentro_do_escopo_passa(con, wt):
 def test_arquivo_fora_do_escopo_falha_listando_arquivo_e_fase(con, wt):
     _stage(wt, "src/ok.py")
     _stage(wt, "docs/fora.md")
-    with pytest.raises(ErroPonte, match=r"'a'.*docs/fora\.md") as e:
+    with pytest.raises(ErroBifrost, match=r"'a'.*docs/fora\.md") as e:
         guarda.verificar(con, wt, Config())
     assert "src/ok.py" not in str(e.value)
 
@@ -56,7 +56,7 @@ def test_touches_vazio_recusa_por_padrao_e_livre_libera(con, repo):
     core.start_phase(con, repo, "g1", "b", agora=T0)
     wt_b = repo / ".claude/worktrees/feat-t-b"
     _stage(wt_b, "qualquer.txt")
-    with pytest.raises(ErroPonte, match="touches"):
+    with pytest.raises(ErroBifrost, match="touches"):
         guarda.verificar(con, wt_b, Config())
     guarda.verificar(con, wt_b, Config(touches_vazio="livre"))
 
@@ -65,20 +65,20 @@ def test_nome_com_espaco_e_acento(con, wt):
     _stage(wt, "src/relatório final é.txt")
     guarda.verificar(con, wt, Config())
     _stage(wt, "ação café.txt")
-    with pytest.raises(ErroPonte, match=r"ação café\.txt"):
+    with pytest.raises(ErroBifrost, match=r"ação café\.txt"):
         guarda.verificar(con, wt, Config())
 
 
 def test_arquivo_removido_fora_do_escopo_tambem_conta(con, wt):
     git(wt, "rm", "-q", "README.md")
-    with pytest.raises(ErroPonte, match=r"README\.md"):
+    with pytest.raises(ErroBifrost, match=r"README\.md"):
         guarda.verificar(con, wt, Config())
 
 
 def test_renomear_de_fora_para_dentro_do_escopo_conta_a_origem(con, wt):
     (wt / "src").mkdir()
     git(wt, "mv", "README.md", "src/readme.md")
-    with pytest.raises(ErroPonte, match=r"README\.md"):
+    with pytest.raises(ErroBifrost, match=r"README\.md"):
         guarda.verificar(con, wt, Config())
 
 
@@ -133,7 +133,7 @@ def test_install_hook_num_worktree_grava_no_hooks_do_git_comum(con, repo, wt):
 
 def test_hook_instalado_bloqueia_commit_fora_do_escopo(con, repo, wt, tmp_path):
     cli.main(["--repo", str(repo), "install-hook"])
-    env = {**os.environ, "PONTE_DB": str(tmp_path / "estado" / "state.db")}
+    env = {**os.environ, "BIFROST_DB": str(tmp_path / "estado" / "state.db")}
     _stage(wt, "fora.txt")
     r = subprocess.run(
         ["git", "-C", str(wt), "commit", "-q", "-m", "x"], capture_output=True, text=True, env=env

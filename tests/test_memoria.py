@@ -2,8 +2,8 @@
 
 import pytest
 
-from ponte import core, memoria
-from ponte.core import ErroPonte
+from bifrost import core, memoria
+from bifrost.core import ErroBifrost
 
 
 @pytest.fixture
@@ -18,7 +18,7 @@ def test_o_mesmo_fato_e_um_so(con):
 
 
 def test_fato_vazio_e_recusado(con):
-    with pytest.raises(ErroPonte, match="empty"):
+    with pytest.raises(ErroBifrost, match="empty"):
         memoria.lembrar(con, "   ")
 
 
@@ -48,7 +48,7 @@ def test_a_edicao_mais_recente_vence_na_juncao(con, tmp_path):
 def test_linha_invalida_diz_onde(con, tmp_path):
     arq = tmp_path / "m.jsonl"
     arq.write_text('{"id": "x"}\n')
-    with pytest.raises(ErroPonte, match=r"m\.jsonl:1"):
+    with pytest.raises(ErroBifrost, match=r"m\.jsonl:1"):
         memoria.importar(con, arq)
 
 

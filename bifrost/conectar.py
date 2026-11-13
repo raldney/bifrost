@@ -1,7 +1,7 @@
-"""Connects ponte to the MCP clients (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
+"""Connects bifrost to the MCP clients (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
 
 Each client has its own `mcp add`, with its own flags and scopes; the five live here (opencode has
-no `mcp add`: the registration is the `mcp.ponte` key of `opencode.json`), along with detection of
+no `mcp add`: the registration is the `mcp.bifrost` key of `opencode.json`), along with detection of
 what is installed and the diagnosis. Command execution is injectable (`Executar`) so it can be
 tested without touching anyone's real configuration."""
 
@@ -16,16 +16,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from ponte import core
-from ponte.log import registrar
+from bifrost import core
+from bifrost.log import registrar
 
-NOME = "ponte"
+NOME = "bifrost"
 CLIENTES = ("claude", "agy", "gemini", "codex", "opencode")
 ID_PADRAO = {"claude": "claude-1", "agy": "gemini-1", "gemini": "gemini-1", "codex": "codex-1",
              "opencode": "opencode-1"}  # fmt: skip
 NOME_DO_CLIENTE = {"claude": "claude-code", "agy": "agy", "gemini": "gemini-cli", "codex": "codex",
                     "opencode": "opencode"}  # fmt: skip
-LANCADOR = Path(__file__).resolve().parent.parent / "bin" / "ponte-server"
+LANCADOR = Path(__file__).resolve().parent.parent / "bin" / "bifrost-server"
 
 Executar = Callable[[Sequence[str], Path | None], tuple[int, str]]
 Procurar = Callable[[str], str | None]
@@ -82,9 +82,9 @@ def detectar(procurar: Procurar | None = None) -> list[str]:
 
 def _ambiente(cliente: str, repo: Path, agente: str) -> list[str]:
     return [
-        f"PONTE_REPO={repo}",
-        f"PONTE_AGENT={agente}",
-        f"PONTE_CLIENT={NOME_DO_CLIENTE[cliente]}",
+        f"BIFROST_REPO={repo}",
+        f"BIFROST_AGENT={agente}",
+        f"BIFROST_CLIENT={NOME_DO_CLIENTE[cliente]}",
     ]
 
 
@@ -93,14 +93,14 @@ def _flags(flag: str, valores: Sequence[str]) -> list[str]:
 
 
 def arquivo_opencode() -> Path:
-    """opencode's GLOBAL configuration (`PONTE_OPENCODE_CONFIG` overrides it, for tests)."""
-    if env := os.environ.get("PONTE_OPENCODE_CONFIG"):
+    """opencode's GLOBAL configuration (`BIFROST_OPENCODE_CONFIG` overrides it, for tests)."""
+    if env := os.environ.get("BIFROST_OPENCODE_CONFIG"):
         return Path(env)
     base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     return base / "opencode" / "opencode.json"
 
 
-def _ler_opencode(arquivo: Path) -> dict[str, Any]:
+def ler_opencode(arquivo: Path) -> dict[str, Any]:
     if not arquivo.exists():
         return {"$schema": "https://opencode.ai/config.json"}
     try:
@@ -123,9 +123,9 @@ def _entrada_opencode(repo: Path, agente: str, lancador: Path) -> dict[str, Any]
 
 
 def _gravar_opencode(arquivo: Path, dado: dict[str, Any]) -> None:
-    """Writes with a `.ponte.bak` copy of the previous file (once), without touching the rest."""
+    """Writes with a `.bifrost.bak` copy of the previous file (once), without touching the rest."""
     arquivo.parent.mkdir(parents=True, exist_ok=True)
-    bak = arquivo.with_name(arquivo.name + ".ponte.bak")
+    bak = arquivo.with_name(arquivo.name + ".bifrost.bak")
     if arquivo.exists() and not bak.exists():
         bak.write_text(arquivo.read_text(encoding="utf-8"), encoding="utf-8")
     arquivo.write_text(json.dumps(dado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -135,7 +135,7 @@ def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) ->
     arquivo = arquivo_opencode()
     registrar(f"reading {arquivo} (opencode has no `mcp add`)", quem="connect")
     try:
-        dado = _ler_opencode(arquivo)
+        dado = ler_opencode(arquivo)
     except ValueError as e:
         return Resultado("opencode", "falhou", str(e))
     novo = _entrada_opencode(repo, agente, lancador)
@@ -143,19 +143,19 @@ def _conectar_opencode(repo: Path, agente: str, lancador: Path, forcar: bool) ->
         return Resultado("opencode", "ja_conectado", f"agent {agente}")
     dado.setdefault("mcp", {})[NOME] = novo
     _gravar_opencode(arquivo, dado)
-    registrar(f"wrote mcp.{NOME} to {arquivo} (copy in {arquivo.name}.ponte.bak)", quem="connect")
+    registrar(f"wrote mcp.{NOME} to {arquivo} (copy in {arquivo.name}.bifrost.bak)", quem="connect")
     return Resultado("opencode", "conectado", f"agent {agente} ({arquivo})")
 
 
-def _desconectar_opencode() -> Resultado:
+def _desconectar_opencode(nome: str = NOME) -> Resultado:
     arquivo = arquivo_opencode()
     try:
-        dado = _ler_opencode(arquivo)
+        dado = ler_opencode(arquivo)
     except ValueError as e:
         return Resultado("opencode", "sem_registro", str(e))
-    if NOME not in dado.get("mcp", {}):
-        return Resultado("opencode", "sem_registro", "ponte is not in mcp")
-    del dado["mcp"][NOME]
+    if nome not in dado.get("mcp", {}):
+        return Resultado("opencode", "sem_registro", f"{nome} is not in mcp")
+    del dado["mcp"][nome]
     _gravar_opencode(arquivo, dado)
     return Resultado("opencode", "removido")
 
@@ -181,19 +181,19 @@ def comando_de_adicao(cliente: str, repo: Path, agente: str, lancador: Path) -> 
             return ["codex", "mcp", "add", *_flags("--env", env), NOME, "--", bin_]
 
 
-def comando_de_remocao(cliente: str) -> list[str]:
+def comando_de_remocao(cliente: str, nome: str = NOME) -> list[str]:
     match cliente:
         case "claude":
-            return ["claude", "mcp", "remove", NOME, "-s", "local"]
+            return ["claude", "mcp", "remove", nome, "-s", "local"]
         case "gemini":
-            return ["gemini", "mcp", "remove", NOME, "-s", "user"]
+            return ["gemini", "mcp", "remove", nome, "-s", "user"]
         case "agy":
-            return ["agy", "mcp", "remove", NOME]
+            return ["agy", "mcp", "remove", nome]
         case _:  # codex
-            return ["codex", "mcp", "remove", NOME]
+            return ["codex", "mcp", "remove", nome]
 
 
-def _cwd(cliente: str, repo: Path) -> Path | None:
+def cwd_do_cliente(cliente: str, repo: Path) -> Path | None:
     # Claude Code's local scope belongs to the project the command runs in
     return repo if cliente == "claude" else None
 
@@ -204,12 +204,12 @@ def _ja_conectado(
     """Only Claude Code and Codex show the saved config; for the others, updating is idempotent."""
     if cliente not in ("claude", "codex"):
         return False
-    rc, saida = executar([cliente, "mcp", "get", NOME], _cwd(cliente, repo))
+    rc, saida = executar([cliente, "mcp", "get", NOME], cwd_do_cliente(cliente, repo))
     return (
         rc == 0
         and str(lancador) in saida
-        and f"PONTE_REPO={repo}" in saida
-        and f"PONTE_AGENT={agente}" in saida
+        and f"BIFROST_REPO={repo}" in saida
+        and f"BIFROST_AGENT={agente}" in saida
     )
 
 
@@ -220,7 +220,7 @@ def _conectar_um(  # noqa: PLR0913
         return _conectar_opencode(repo, agente, lancador, forcar)
     if not forcar and _ja_conectado(cliente, repo, agente, lancador, executar):
         return Resultado(cliente, "ja_conectado", f"agent {agente}")
-    cwd = _cwd(cliente, repo)
+    cwd = cwd_do_cliente(cliente, repo)
     removido = executar(comando_de_remocao(cliente), cwd)[0] == 0
     rc, saida = executar(comando_de_adicao(cliente, repo, agente, lancador), cwd)
     if rc != 0:
@@ -240,7 +240,9 @@ def conectar(  # noqa: PLR0913
     simular: bool = False,
     forcar: bool = False,
 ) -> list[Resultado]:
-    """Registers ponte in each requested (and installed) client. `agente` needs a single client."""
+    """Registers bifrost in each requested (and installed) client.
+
+    `agente` needs a single client."""
     if agente and len(clientes) != 1:
         raise ValueError("--agent only works with a single --client")
     achar = _which(procurar)
@@ -263,7 +265,9 @@ def desconectar(
     *,
     executar: Executar = executar_real,
     procurar: Procurar | None = None,
+    nome: str = NOME,
 ) -> list[Resultado]:
+    """Removes the registration called `nome` (the old name too, for `bifrost migrate`)."""
     achar = _which(procurar)
     saida: list[Resultado] = []
     for c in clientes:
@@ -271,9 +275,9 @@ def desconectar(
             saida.append(Resultado(c, "ausente", "client not installed"))
             continue
         if c == "opencode":
-            saida.append(_desconectar_opencode())
+            saida.append(_desconectar_opencode(nome))
             continue
-        rc, texto = executar(comando_de_remocao(c), _cwd(c, repo))
+        rc, texto = executar(comando_de_remocao(c, nome), cwd_do_cliente(c, repo))
         saida.append(
             Resultado(c, "removido") if rc == 0 else Resultado(c, "sem_registro", texto[:200])
         )
@@ -287,29 +291,29 @@ def _registrado(cliente: str, repo: Path, executar: Executar) -> Verificacao:
     if cliente == "opencode":
         try:
             entrada: dict[str, Any] = (
-                _ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME) or {}
+                ler_opencode(arquivo_opencode()).get("mcp", {}).get(NOME) or {}
             )
         except ValueError as e:
             return Verificacao("opencode: registration", False, str(e)[:120])
         env: dict[str, Any] = entrada.get("environment", {})
-        ok = bool(entrada) and env.get("PONTE_REPO") == str(repo)
-        dica = "" if ok else "ponte connect --client opencode"
+        ok = bool(entrada) and env.get("BIFROST_REPO") == str(repo)
+        dica = "" if ok else "bifrost connect --client opencode"
         if entrada and not ok:
             return Verificacao(
-                "opencode: registration", False, f"points to {env.get('PONTE_REPO')}", dica
+                "opencode: registration", False, f"points to {env.get('BIFROST_REPO')}", dica
             )
         return Verificacao(
             "opencode: registration", ok, "registered" if ok else "not registered", dica
         )
     mostra = cliente in ("claude", "codex")  # the others only list all the servers
     cmd = [cliente, "mcp", "get", NOME] if mostra else [cliente, "mcp", "list"]
-    rc, saida = executar(cmd, _cwd(cliente, repo))
+    rc, saida = executar(cmd, cwd_do_cliente(cliente, repo))
     achou = rc == 0 and (mostra or NOME in saida)
     nome = f"{cliente}: registration"
     if achou and "disabled" in saida.lower():
         dica = "the client disables MCP servers in an untrusted folder; trust the folder in it"
         return Verificacao(nome, False, "registered, but DISABLED", dica)
-    dica = "" if achou else f"ponte connect --client {cliente}"
+    dica = "" if achou else f"bifrost connect --client {cliente}"
     return Verificacao(nome, achou, "registered" if achou else "not registered", dica)
 
 
@@ -321,7 +325,7 @@ def diagnosticar(
     executar: Executar = executar_real,
     procurar: Procurar | None = None,
 ) -> list[Verificacao]:
-    """What must be up for ponte to work, with a fix hint for each failure."""
+    """What must be up for bifrost to work, with a fix hint for each failure."""
     v: list[Verificacao] = []
     v.append(
         Verificacao("launcher", lancador.is_file() and os.access(lancador, os.X_OK), str(lancador),
@@ -344,13 +348,13 @@ def diagnosticar(
 def _banco(caminho_db: Path) -> Verificacao:
     if not caminho_db.exists():
         return Verificacao("phase database", False, f"{caminho_db} does not exist",
-                           "ponte seed <file.json>")  # fmt: skip
+                           "bifrost seed <file.json>")  # fmt: skip
     con = sqlite3.connect(f"file:{caminho_db}?mode=ro", uri=True)
     try:
         n = con.execute("SELECT count(*) FROM phases").fetchone()[0]
     finally:
         con.close()
-    return Verificacao("phase database", n > 0, f"{n} phases", "ponte seed <file.json>")
+    return Verificacao("phase database", n > 0, f"{n} phases", "bifrost seed <file.json>")
 
 
 def _reviews_abertos(caminho_db: Path) -> Verificacao:
@@ -366,7 +370,7 @@ def _reviews_abertos(caminho_db: Path) -> Verificacao:
         return Verificacao(nome, True, "at most 1 per phase", "")
     texto = "; ".join(f"{k}: reviews {v}" for k, v in dup.items())
     return Verificacao(
-        nome, False, texto[:200], "ponte doctor --reparar (marks the older ones SUPERSEDED)"
+        nome, False, texto[:200], "bifrost doctor --reparar (marks the older ones SUPERSEDED)"
     )
 
 
@@ -374,8 +378,8 @@ async def _conversar(repo: Path, agente: str, banco: Path, lancador: Path) -> li
     from mcp import ClientSession  # the core does not depend on the SDK
     from mcp.client.stdio import StdioServerParameters, stdio_client
 
-    env = {"PONTE_REPO": str(repo), "PONTE_AGENT": agente, "PONTE_DB": str(banco),
-           "PONTE_CLIENT": "doctor", "PATH": os.environ.get("PATH", ""),
+    env = {"BIFROST_REPO": str(repo), "BIFROST_AGENT": agente, "BIFROST_DB": str(banco),
+           "BIFROST_CLIENT": "doctor", "PATH": os.environ.get("PATH", ""),
            "HOME": os.environ.get("HOME", "")}  # fmt: skip
     params = StdioServerParameters(command=str(lancador), args=[], env=env)
     async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
@@ -391,6 +395,6 @@ def sondar_servidor(
         nomes = asyncio.run(asyncio.wait_for(_conversar(repo, agente, banco, lancador), 60))
     except Exception as e:  # any failure here is the diagnosis
         return Verificacao("MCP server", False, f"{type(e).__name__}: {e}"[:200],
-                           "run `uv sync --extra server` in the ponte project")  # fmt: skip
+                           "run `uv sync --extra server` in the bifrost project")  # fmt: skip
     detalhe = f"starts and responds ({len(nomes)} tools)"
     return Verificacao("MCP server", len(nomes) >= 9, detalhe, "unexpected server version")
