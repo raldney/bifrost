@@ -46,7 +46,7 @@ The names below are a mnemonic, not new commands. Every command and field in thi
 | **The Norns**, who weave what comes next | `plan sync` and `ready_work`: the plan becomes the queue |
 | **The Thing**, the assembly that judges | the reviewer's verdict: `approved`, `changes_requested`, `blocked`, `merged` |
 | **Gjallarhorn**, the horn that warns | `bifrost watch --notify` and `bifrost wait` |
-| **Runestones**, what outlasts a lifetime | durable memory in `.bifrost/memoria.jsonl` (`remember`, `prime`) |
+| **Runestones**, what outlasts a lifetime | durable memory in `.bifrost/memory.jsonl` (`remember`, `prime`) |
 
 ## Contents
 
@@ -121,8 +121,8 @@ stateDiagram-v2
     DROPPED --> [*]
 ```
 
-After `max_rodadas` returns (default 3), `request_review` is refused until the owner runs
-`bifrost liberar-rodada <phase>`.
+After `max_rounds` returns (default 3), `request_review` is refused until the owner runs
+`bifrost grant-round <phase>`.
 
 ### 1.1 A full cycle, with every actor
 
@@ -147,7 +147,7 @@ sequenceDiagram
     I->>B: ack
     alt changes_requested
         I->>B: fixes, then request_review again
-        Note over B: after max_rodadas the owner must run liberar-rodada
+        Note over B: after max_rounds the owner must run grant-round
     else approved
         O->>B: bifrost merge (interactive terminal, y/N, --user-ok if critical)
         Note over B: head check, [merge].checks, merge --no-ff, push, ancestor check
@@ -163,12 +163,12 @@ happens, and `bifrost watch --notify` prints (and announces) every event.
 ```mermaid
 flowchart LR
     subgraph docs[Documents in the repository]
-        F[plans, fichas and specs with front matter]
+        F[plans, units and specs with front matter]
     end
     subgraph local[Your machine]
         DB[(state.db in ~/.local/state/bifrost)]
-        EJ[.bifrost/estado.jsonl]
-        MJ[.bifrost/memoria.jsonl]
+        EJ[.bifrost/state.jsonl]
+        MJ[.bifrost/memory.jsonl]
     end
     S3[(snapshots: s3:// or dir:)]
 
@@ -244,8 +244,8 @@ bifrost doctor         # checks everything, with the fix for each failure
 
 ### 3.1 The plan is the source: `bifrost plan sync`
 
-Each unit of the plan is a **ficha**: a `ut-*.md` file with TOML front matter. There is no separate seed and
-no separate prompt: the ficha is the unit (what to do, the scope, what to prove).
+Each unit of the plan is a **unit**: a `ut-*.md` file with TOML front matter. There is no separate seed and
+no separate prompt: the unit is the unit (what to do, the scope, what to prove).
 
 ```markdown
 +++
@@ -261,7 +261,7 @@ touches = ["src/builder/days_off.py", "tests/builder/test_days_off.py"]
 ... what to do and how to prove it ...
 ```
 
-The plan file holds a section between `<!-- bifrost:fila:inicio -->` and `<!-- bifrost:fila:fim -->`. One
+The plan file holds a section between `<!-- bifrost:queue:start -->` and `<!-- bifrost:queue:end -->`. One
 command works in both directions:
 
 ```bash
@@ -269,24 +269,24 @@ bifrost plan sync docs/plans/units --plan docs/plans/my-plan.md --base-branch in
 bifrost plan show docs/plans/units        # only prints the state table
 ```
 
-- **ficha → queue:** each ficha becomes (or updates) a phase with its dependencies, scope and the instruction
-  "execute ficha X". Edit the ficha and run `sync` again; the phases' state is never touched.
+- **unit → queue:** each unit becomes (or updates) a phase with its dependencies, scope and the instruction
+  "execute unit X". Edit the unit and run `sync` again; the phases' state is never touched.
 - **state → plan:** the table between the markers shows each unit as ✅ merged, 🔄 in progress, 👀 in review,
   🔁 being fixed, ⏳ queued or 🔒 waits for its dependencies (columns: State, UT, Title, Lane, Depends on,
-  Ficha).
+  Unit).
 
 > [!WARNING]
 > `--base-branch` defaults to `main` and is written to **every** phase on each sync. With an integration
 > branch, always pass `--base-branch` (and `--plan`), or merges start being verified against `origin/main`.
 
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
-(file patterns the phase may change), `branch`, `critica`, `plano` (path of the plan file), `absorbs`, plus
+(file patterns the phase may change), `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
-`updated_at`, `plan`). Keys are canonical in English; the old spellings (`titulo`, `depende_de`, `absorve`,
-`toca`, `raia`, `prioridade`, `dono`) still work as aliases. Writing a field in both spellings is an error.
+`updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
+[migration guide](docs/migrating-from-ponte.md#renamed-in-english)). Writing a field in both spellings is an error.
 
 **Specs** (`--specs DIR`, repeatable, or discovered in `docs/specs/<area>/` next to `docs/plans`):
-`SPEC-*.md` files with the same front matter. A spec overrides the ficha with the same `id`, and with
+`SPEC-*.md` files with the same front matter. A spec overrides the unit with the same `id`, and with
 `absorbs = ["app-1.6"]` it covers other units: the absorbed ones leave the queue and the table (the owner
 shows as `1.5 (+1.6)`), and whoever depended on them now depends on the spec. Two specs that absorb each other
 are an error. The `id` prefix defines the plan (`app-1.4`, `ocr-2.1`); the table shows the id without it.
@@ -299,9 +299,9 @@ bifrost plan sync docs/plans/units --specs docs/specs/app --specs docs/specs/ocr
 - **Cleanup:** `plan sync ... --prune` deletes the phases that left the plan (absorbed, discarded). It never
   deletes a merged phase, one with a review, or a claimed one.
 - **Index:** `bifrost plan index docs/specs --out docs/specs/INDEX.md` lists every spec with its area, title,
-  `| **Estado** |` row and phase state. It is generated: do not edit it by hand.
+  `| **State** |` row and phase state. It is generated: do not edit it by hand.
 
-### 3.2 Checking fichas and specs: `bifrost specs check`
+### 3.2 Checking units and specs: `bifrost specs check`
 
 `bifrost specs check [DIR] [--specs DIR ...] [--json]` validates the units before they reach the queue.
 
@@ -314,19 +314,19 @@ bifrost plan sync docs/plans/units --specs docs/specs/app --specs docs/specs/ocr
 Project rules live in the `specs` table of `.bifrost/config.toml`:
 
 ```toml
-[[specs.proibir_padroes]]
-padrao = "TODO"                 # regex that must not appear in any unit
-motivo = "close before merging"
+[[specs.forbidden_patterns]]
+pattern = "TODO"                 # regex that must not appear in any unit
+reason = "close before merging"
 
 [specs]
-exigir_caminhos_existentes = '`(src/[\w./-]+)`'   # regex with one group: the cited path
+required_existing_paths = '`(src/[\w./-]+)`'   # regex with one group: the cited path
 ```
 
 A cited path must exist from the repo root or match a glob of the unit's own `touches`.
 
 ### 3.3 Legacy: JSON seed
 
-`bifrost seed phases.json` loads `{"fases": [...]}` (example in `examples/seed-exemplo.json`). It is
+`bifrost seed phases.json` loads `{"phases": [...]}` (example in `examples/seed-example.json`). It is
 idempotent and verifies in git every phase that carries `merged_sha`. Prefer `plan sync`; the seed remains
 for scripts.
 
@@ -352,7 +352,7 @@ The default `branch` is `feat/<plan>-<phase>` with dots turned into hyphens (`ap
 cd ~/code/my-app
 bifrost connect --dry-run      # shows what it would run
 bifrost connect                # registers in every installed client
-bifrost doctor --sondar        # also starts the server and lists its tools
+bifrost doctor --probe        # also starts the server and lists its tools
 ```
 
 `connect` detects which clients exist (`claude`, `agy`, `gemini`, `codex`, `opencode`), uses each one's
@@ -412,8 +412,8 @@ the environment.
 | `BIFROST_DB` | Database path. Default `~/.local/state/bifrost/<name>-<hash>/state.db`. |
 | `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases. |
 | `BIFROST_CLIENT` | Client name shown in `agents` (`claude-code`, `gemini-cli`…). |
-| `BIFROST_BATIMENTO_S` | Seconds between presence heartbeats (default 20). |
-| `BIFROST_LOG_ARQUIVO` | Log file; `BIFROST_SILENCIO=1` turns logging off. |
+| `BIFROST_HEARTBEAT_S` | Seconds between presence heartbeats (default 20). |
+| `BIFROST_LOG_FILE` | Log file; `BIFROST_QUIET=1` turns logging off. |
 | `BIFROST_OPENCODE_CONFIG` | Path of opencode's config (used in tests). |
 
 `BIFROST_AGENT=claude-1` names a **family**: each session started with it takes the lowest free number
@@ -429,38 +429,38 @@ bifrost never ignores one silently.
 
 | Key | Default | Effect |
 |---|---|---|
-| `criticos` | `[]` | Paths that make a review critical (the merge needs `--user-ok`). A trailing `/` is a directory prefix; without it, an exact file. |
-| `branches_protegidas` | `["main", "master"]` | Branches `request_review` refuses. Every registered `base_branch` is protected too. |
-| `integrar` | absent | Legacy integration script used by `bifrost merge` (relative to the repo, no `..`). |
-| `fichas_glob` | `"ut-*.md"` | Ficha file pattern for `bifrost plan`. |
+| `critical_paths` | `[]` | Paths that make a review critical (the merge needs `--user-ok`). A trailing `/` is a directory prefix; without it, an exact file. |
+| `protected_branches` | `["main", "master"]` | Branches `request_review` refuses. Every registered `base_branch` is protected too. |
+| `integration_script` | absent | Legacy integration script used by `bifrost merge` (relative to the repo, no `..`). |
+| `units_glob` | `"ut-*.md"` | Unit file pattern for `bifrost plan`. |
 | `specs_glob` | `"SPEC-*.md"` | Spec file pattern. |
-| `comum` | `"_comum.md"` | Common execution rules, relative to the fichas directory; every instruction points to it. |
-| `branch_padrao` | `"feat/[a-z0-9]+-(?P<fase>.+)"` | Phase branch regex; the `fase` group is passed to the legacy script. |
-| `limite_agentes` | `3` | Active phases at the same time (`IN_PROGRESS`, `IN_REVIEW`, `CHANGES_REQUESTED`, `APPROVED`). |
-| `max_rodadas` | `3` | Returns per phase before the owner is called. |
-| `touches_vazio` | `"recusar"` | A phase without `touches` and with changed files: `"recusar"` refuses the review (safe), `"livre"` skips the scope check. |
+| `common_rules` | `"_comum.md"` | Common execution rules, relative to the units directory; every instruction points to it. |
+| `branch_pattern` | `"feat/[a-z0-9]+-(?P<phase>.+)"` | Phase branch regex; the `phase` group is passed to the legacy script. |
+| `max_agents` | `3` | Active phases at the same time (`IN_PROGRESS`, `IN_REVIEW`, `CHANGES_REQUESTED`, `APPROVED`). |
+| `max_rounds` | `3` | Returns per phase before the owner is called. |
+| `empty_touches` | `"refuse"` | A phase without `touches` and with changed files: `"refuse"` refuses the review (safe), `"allow"` skips the scope check. |
 | `review_gate` | absent | Quality gate run by `request_review` (below). |
 | `merge` | `{}` | Native `bifrost merge` (see [6.3](#63-owner-the-merge)). |
 | `sync` | absent | Backup and hand-off of the state database (see [9.1](#91-sync-the-database-across-machines)). |
 | `docs` | `{}` | Globs of `bifrost docs check` (see [10](#10-docs-check)). |
-| `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-fichas-and-specs-bifrost-specs-check)). |
+| `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
 
 ```toml
-criticos = ["db/migrations/", ".github/workflows/", "Dockerfile"]
-branches_protegidas = ["main", "master", "develop"]
-limite_agentes = 2
-max_rodadas = 4
+critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
+protected_branches = ["main", "master", "develop"]
+max_agents = 2
+max_rounds = 4
 
 [review_gate]
-comandos = ["ruff check {arquivos}", "ruff format --check {arquivos}"]
+commands = ["ruff check {files}", "ruff format --check {files}"]
 cwd = "backend"
 ```
 
-Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/estado.jsonl`,
-`.bifrost/memoria.jsonl` or the `integrar` script always makes a review critical.
+Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/state.jsonl`,
+`.bifrost/memory.jsonl` or the `integration_script` script always makes a review critical.
 
-**`[review_gate]`.** `request_review` runs each command in `comandos` over the files the phase changed against
-its base (filtered by `extensoes`, default `[".py"]`, and by `cwd`, default `.`). `{arquivos}` becomes those
+**`[review_gate]`.** `request_review` runs each command in `commands` over the files the phase changed against
+its base (filtered by `extensions`, default `[".py"]`, and by `cwd`, default `.`). `{files}` becomes those
 paths as separate arguments (no shell). A failing, missing or slow command (`timeout_s`, default 300) refuses
 the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no matching file, nothing runs.
 
@@ -474,7 +474,7 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
 2. **Server, no client:** the launcher starts and waits on stdin (Ctrl+C exits):
    `BIFROST_REPO=$PWD BIFROST_AGENT=test ~/code/bifrost/bin/bifrost-server`
 3. **Client:** ask the agent to *"use bifrost's `ready_work` tool"*. It returns the phases it may start (at
-   most one per lane, within `limite_agentes`) and the rest under `aguardando`, each with its reason.
+   most one per lane, within `max_agents`) and the rest under `waiting`, each with its reason.
 4. **Guard:** ask for `request_review` while on the integration branch. The answer must be a readable refusal
    (`BRANCH_PROTECTED`). A bare "Error executing tool" means something is wrong (see
    [Troubleshooting](#11-troubleshooting)).
@@ -494,7 +494,7 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
    project bifrost grew up in).
    - An existing worktree is reused.
    - If git fails (missing base, say), the claim is **returned** and the phase goes back to its previous state.
-   - If only `git fetch` fails, the phase starts from the local ref and the answer carries an `aviso`.
+   - If only `git fetch` fails, the phase starts from the local ref and the answer carries an `warning`.
 3. **Works inside the worktree**, only on `touches`, and **commits** everything.
 4. **`request_review(summary, tests, cwd=<worktree>)`**. `summary` says what changed; `tests` says what ran
    and the result. bifrost refuses when `summary` or `tests` is empty, the tree is dirty, there is no new
@@ -516,9 +516,9 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
 3. Reviews the branch (`git diff <base>...<branch>`, tests, scope). The claim lasts 2 h.
 4. **`submit_review(review_id, verdict, notes, findings)`**:
    - `changes_requested` needs `findings`, each with `file`, `line`, `problem`, `expected` and an optional
-     `severity` (`BLOQUEANTE`, `IMPORTANTE`, `MENOR`; without it, a `"BLOQUEANTE: ..."` prefix in `problem`
+     `severity` (`BLOCKER`, `MAJOR`, `MINOR`; without it, a `"BLOCKER: ..."` prefix in `problem`
      counts);
-   - `approved` is refused while a `BLOQUEANTE` or `IMPORTANTE` finding remains;
+   - `approved` is refused while a `BLOCKER` or `MAJOR` finding remains;
    - `blocked` needs `notes`;
    - `merged` is only accepted if the phase's head is already in the base (checked in git).
 
@@ -526,7 +526,7 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
    live claim, same `head_sha`). Otherwise nothing is stored (`REVIEW_CHANGED`): re-read and claim again.
 
 **`approved` holds its ground.** An approved phase keeps its lane, its files and its slot in
-`limite_agentes`, and does **not** unblock its dependents: only the merge does.
+`max_agents`, and does **not** unblock its dependents: only the merge does.
 
 ### 6.3 Owner: the merge
 
@@ -539,7 +539,7 @@ cd ~/code/my-app
 bifrost merge app-1.4             # add --user-ok for a critical phase
 ```
 
-With neither `integrar` nor `--script`, the merge is **native**:
+With neither `integration_script` nor `--script`, the merge is **native**:
 
 1. The phase branch's HEAD must equal the approved review's `head_sha` (`MERGE_HEAD_DIVERGED`).
 2. Each `[merge].checks` command runs in the phase's worktree (`MERGE_CHECK_FAILED`).
@@ -548,7 +548,7 @@ With neither `integrar` nor `--script`, the merge is **native**:
    and pushes, with up to 3 attempts (`MERGE_PUSH_FAILED`).
 4. git must confirm the sha is an ancestor of `origin/<base>`. The phase becomes `MERGED` and the review's
    verdict becomes `merged`.
-5. Each `[merge].depois` command runs in the integration checkout with `BIFROST_FASE`, `BIFROST_BRANCH`,
+5. Each `[merge].after` command runs in the integration checkout with `BIFROST_PHASE`, `BIFROST_BRANCH`,
    `BIFROST_BASE_BRANCH` and `BIFROST_REVIEW` in the environment (`MERGE_HOOK_FAILED`; the phase is already
    merged).
 
@@ -557,7 +557,7 @@ With neither `integrar` nor `--script`, the merge is **native**:
 worktree = "../integration"          # checkout of the base; relative to the repo
 checks = ["make check"]              # run in the phase's worktree
 cwd = "backend"                      # optional, relative to the worktree
-depois = ["./tools/notify.sh"]       # optional hooks after the merge
+after = ["./tools/notify.sh"]       # optional hooks after the merge
 
 [merge.worktrees]                    # optional: one checkout per base
 staging = "."
@@ -566,16 +566,16 @@ staging = "."
 
 The merge does not rewrite the plan table: run `plan sync` again to refresh it.
 
-**Legacy script.** With `integrar` (or `--script`), the script does the whole merge. It runs from the repo
-root with `$1` the phase suffix (the `fase` group of `branch_padrao`), `$2` the review id and `$3` the
-message, plus `BIFROST_FASE`, `BIFROST_BRANCH`, `BIFROST_BASE_BRANCH` and
-`BIFROST_MERGE_CONFIRMADO=<phase_id>:<review_id>`; it should refuse to run without that last one. The reviewer
+**Legacy script.** With `integration_script` (or `--script`), the script does the whole merge. It runs from the repo
+root with `$1` the phase suffix (the `phase` group of `branch_pattern`), `$2` the review id and `$3` the
+message, plus `BIFROST_PHASE`, `BIFROST_BRANCH`, `BIFROST_BASE_BRANCH` and
+`BIFROST_MERGE_CONFIRMED=<phase_id>:<review_id>`; it should refuse to run without that last one. The reviewer
 then records `merged`.
 
 **By hand.** You can also merge with plain git and push. The reviewer then calls
 `submit_review(..., verdict="merged")`, which fetches and checks that the head is an ancestor of
 `origin/<base>`. A failed fetch **refuses** (it never confirms against a stale ref); only with a trustworthy
-local ref, the CLI accepts `submit ... --sem-fetch`.
+local ref, the CLI accepts `submit ... --no-fetch`.
 
 Every confirmed merge records a `merge_confirmed` event (`bifrost watch` shows
 `<system user> owner confirmed merge of <phase>`). The terminal check stops naive automation; it is **not a
@@ -583,7 +583,7 @@ security boundary** (see [Known limitations](#12-known-limitations) and [SECURIT
 
 ### 6.4 Critical phases
 
-A phase is critical when it touches a path in `criticos` or one of bifrost's own files, or has
+A phase is critical when it touches a path in `critical_paths` or one of bifrost's own files, or has
 `critical: true`. Recording `merged` on it needs the owner's go-ahead, which MCP cannot give: it comes from the
 CLI, at an interactive terminal, with a `y`.
 
@@ -636,12 +636,12 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 
 ### 7.3 When something goes sideways
 
-- **A phase does not show up in `ready_work`:** read `aguardando`, which carries the reason (`waits for
+- **A phase does not show up in `ready_work`:** read `waiting`, which carries the reason (`waits for
   app-1.1`, `same lane B as app-1.1`, `no slot`, `files contested with …`).
 - **An agent vanished mid-phase:** the 30 min claim renews on every tool call and every heartbeat. Once the
   session drops, the phase becomes `ABANDONED` 30 minutes later and shows up for another agent; the worktree
   and branch are reused.
-- **Hit the return limit:** the owner allows another round with `bifrost liberar-rodada <phase> [--n 1]`.
+- **Hit the return limit:** the owner allows another round with `bifrost grant-round <phase> [--n 1]`.
 - **A phase leaves the plan for good:** `bifrost abandon <phase> --reason "<text>"` marks it `DROPPED`.
   Allowed from `OPEN`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused while someone works on it or
   while a live phase depends on it. `plan sync` never brings it back.
@@ -658,7 +658,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 
 | Tool | Who | What it does |
 |---|---|---|
-| `ready_work` | implementer | P1: fix what came back. P2: start an unblocked phase (one per lane, within `limite_agentes`). `aguardando` carries the rest with the reason. |
+| `ready_work` | implementer | P1: fix what came back. P2: start an unblocked phase (one per lane, within `max_agents`). `waiting` carries the rest with the reason. |
 | `start_phase(phase_id)` | implementer | Claims the phase and creates the worktree from its base. |
 | `request_review(summary, tests, cwd?)` | implementer | Opens or replaces the review of the phase of the `cwd` branch. |
 | `inbox` / `ack(review_id)` | implementer | Verdicts not yet acknowledged / acknowledge one. |
@@ -668,12 +668,12 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `status` | everyone | Phases, status and agents. |
 | `agents` | everyone | Connected agents, with client, connection time and last signal. |
 | `whoami` | everyone | Agent, repo, code version, exposed tools, and whether the server is stale. |
-| `wait_for(what, timeout_s)` | everyone | Waits up to 25 s for `inbox`, `fila` or `reviews`; repeat while `achou` is false. |
+| `wait_for(what, timeout_s)` | everyone | Waits up to 25 s for `inbox`, `queue` or `reviews`; repeat while `found` is false. |
 | `remember(fact, tag)` / `prime()` | everyone | Durable memory (see [9.3](#93-durable-memory-remember-and-prime)). |
 | `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
 
 Also: the prompt `prime`, and the read-only resources `bifrost://status`, `bifrost://queue` (the queue
-without renewing or claiming) and `bifrost://phase/{phase_id}`. Every answer carries an `aviso` when bifrost's
+without renewing or claiming) and `bifrost://phase/{phase_id}`. Every answer carries an `warning` when bifrost's
 code changed after the server started ("restart the client session").
 
 <details>
@@ -683,13 +683,13 @@ code changed after the server started ("restart the client session").
   `inbox` and `prime` renew the agent's claim or sync memory (idempotent, non-destructive). `ack` and
   `remember` are idempotent; `claim_review` and `request_review` create state on every call; `start_phase` and
   `submit_review` talk to the git remote (`openWorldHint`); `upsert_phase` overwrites (`destructiveHint`).
-- **Closed values** in the JSON Schema (as `enum`): `verdict`, `what` of `wait_for` (`fila`, `inbox`,
+- **Closed values** in the JSON Schema (as `enum`): `verdict`, `what` of `wait_for` (`queue`, `inbox`,
   `reviews`) and findings' `severity`. An invalid value still reaches the core and gets the usual message.
 - **outputSchema:** `ack`, `claim_review`, `remember`, `inbox`, `agents`, `list_pending`, `wait_for` and
   `status` publish their keys; the others return an open object.
 - **Errors** return `isError` with the text `[CODE] message`. SDK 2.3.0 prepends
   `Error executing tool <name>: ` and cannot attach a structured field, so the code travels in the text. In
-  Python, `ErroBifrost.codigo` (default `BIFROST_ERROR`).
+  Python, `BifrostError.code` (default `BIFROST_ERROR`).
 
 </details>
 
@@ -698,13 +698,13 @@ code changed after the server started ("restart the client session").
 | Code | When |
 |---|---|
 | `PHASE_NOT_FOUND` · `PHASE_STATUS_INVALID` · `PHASE_BLOCKED` | unknown phase · `start_phase` outside OPEN/ABANDONED · open dependency, lane or file conflict |
-| `AGENT_LIMIT` | already `limite_agentes` active phases |
+| `AGENT_LIMIT` | already `max_agents` active phases |
 | `PHASE_RESERVED_BY_OTHER_AGENT` | the phase belongs to another agent |
 | `BRANCH_WITHOUT_PHASE` · `BRANCH_PROTECTED` | the `cwd` branch is no phase's · is protected or an integration branch |
 | `REVIEW_DATA_REQUIRED` | empty `summary` or `tests` |
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
-| `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rodadas` reached · a reviewer holds the review |
+| `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |
 | `VERDICT_INVALID` · `FINDINGS_REQUIRED` · `FINDING_INCOMPLETE` · `SEVERITY_INVALID` | bad verdict · findings missing · field missing · bad severity |
@@ -713,7 +713,7 @@ code changed after the server started ("restart the client session").
 | `MERGE_NEEDS_OWNER` | `bifrost merge` without an interactive terminal |
 | `MERGE_NOT_VERIFIED` | head not in the base, or the fetch failed |
 | `MERGE_HEAD_DIVERGED` · `MERGE_CHECK_FAILED` · `MERGE_WRONG_BASE` · `MERGE_DIRTY` | native merge: head moved · a check failed · wrong base checked out · dirty checkout |
-| `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `depois` hook failed |
+| `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `after` hook failed |
 | `MERGE_NO_BRANCH` · `MERGE_NO_WORKTREE` | native merge: phase branch or worktree missing |
 | `NO_VERDICT_TO_ACK` · `PHASE_CYCLE` | `ack` without a verdict · circular dependency |
 | `DROP_REASON_REQUIRED` · `PHASE_ALREADY_MERGED` · `PHASE_ALREADY_DROPPED` · `PHASE_IN_USE` · `PHASE_HAS_DEPENDENTS` · `PHASE_DROPPED` | `abandon` refusals, and `request_review` on a dropped phase |
@@ -728,17 +728,17 @@ repository of the current directory (also from inside a worktree).
 
 | Group | Commands |
 |---|---|
-| Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--sondar] [--reparar]` · `migrate [--dry-run]` |
-| Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--sem-fetch]` |
-| Follow | `status` · `pending` · `agents` · `stats` · `watch [--notify] [--desde N] [--intervalo S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--sem-fetch]` · `merge PHASE [--user-ok] [--mensagem M] [--script S]` · `liberar-rodada PHASE [--n N]` · `abandon PHASE --reason TEXT` |
-| State | `sync status\|push\|pull [--forcar]` · `state export\|import [--arquivo F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
+| Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
+| Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
+| Follow | `status` · `pending` · `agents` · `stats` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `abandon PHASE --reason TEXT` |
+| State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
 
 ### 8.4 Heimdall's guards
 
 | Guard | Where |
 |---|---|
-| Two phases in the same lane, or with overlapping `touches`, never run together; at most `limite_agentes` active phases | `ready_work`, `start_phase` |
+| Two phases in the same lane, or with overlapping `touches`, never run together; at most `max_agents` active phases | `ready_work`, `start_phase` |
 | Dirty tree, no new commit, protected branch, file outside `touches`, phase of another agent, review already claimed | `request_review` |
 | A staged file outside `touches` | `bifrost guard` (pre-commit) |
 | `merged` only if the head is an ancestor of `origin/<base_branch>`, after a successful fetch (fail closed) | `submit_review`, `bifrost merge`, `seed` |
@@ -755,11 +755,11 @@ repository of the current directory (also from inside a worktree).
 bifrost/core.py      rules and state (no MCP SDK): phases, reviews, guards, seed, export
 bifrost/server.py    MCP server (stdio), a thin shell over the core
 bifrost/cli.py       CLI
-bifrost/mesclar.py   native merge
-bifrost/plano.py     plan sync: fichas and specs into the queue, state into the plan table
-bifrost/guarda.py    pre-commit guard and hook installer
+bifrost/merge.py   native merge
+bifrost/plan.py     plan sync: units and specs into the queue, state into the plan table
+bifrost/guard.py    pre-commit guard and hook installer
 bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guards
-bifrost/migrar.py    migration from the old name (ponte)
+bifrost/migrate.py    migration from the old name (ponte)
 bin/                 bifrost and bifrost-server launchers
 tests/               real git, the CLI, and the server over stdio with an MCP client
 ```
@@ -777,28 +777,28 @@ elsewhere, with no external tool besides the `aws` CLI for S3.
 
 | `[sync]` key | Default | Effect |
 |---|---|---|
-| `destino` | required | `s3://bucket/prefix` (uses the `aws` CLI) or `dir:/absolute/path`. |
-| `nome` | derived | Repository key under the destination: the slug of the `origin` URL, else the folder name. The same on every machine. |
-| `intervalo` | `60` | Seconds between automatic pushes when the state changed; `0` = manual only. |
-| `reter` | `30` | Snapshots kept at the destination. |
+| `destination` | required | `s3://bucket/prefix` (uses the `aws` CLI) or `dir:/absolute/path`. |
+| `name` | derived | Repository key under the destination: the slug of the `origin` URL, else the folder name. The same on every machine. |
+| `interval` | `60` | Seconds between automatic pushes when the state changed; `0` = manual only. |
+| `keep` | `30` | Snapshots kept at the destination. |
 
 ```toml
 [sync]
-destino = "s3://my-bucket/bifrost"
-intervalo = 60
-reter = 30
+destination = "s3://my-bucket/bifrost"
+interval = 60
+keep = 30
 ```
 
-The destination holds `<destino>/<nome>/state-YYYYMMDDTHHMMSSZ.db.gz` (a consistent SQLite online backup)
+The destination holds `<destination>/<name>/state-YYYYMMDDTHHMMSSZ.db.gz` (a consistent SQLite online backup)
 and `LATEST.json` (`versao`, `quando`, `maquina`, `escritor`, `seq`, `sha256`, `arquivo`), written last.
 
-- **Commands:** `bifrost sync status`, `push`, `pull`; `--forcar` skips the divergence guard (never the
+- **Commands:** `bifrost sync status`, `push`, `pull`; `--force` skips the divergence guard (never the
   checksum).
-- **Automatic push:** with `intervalo > 0`, the MCP server pushes when the `events` position changed, and once
+- **Automatic push:** with `interval > 0`, the MCP server pushes when the `events` position changed, and once
   more on exit. A sync error never fails a phase operation; `bifrost doctor` reports it.
 - **Single writer:** `push` refuses when the remote is ahead or was written by another machine since this
   one's last sync; `pull` refuses when the local database is ahead. Every replacing `pull` first copies the
-  database to `state.db.antes-pull-<timestamp>`, and the snapshot must pass its checksum and SQLite's
+  database to `state.db.before-pull-<timestamp>`, and the snapshot must pass its checksum and SQLite's
   integrity check.
 - **New machine:** install bifrost, keep the same `[sync]` (committed), stop any running server, then
   `bifrost sync pull`.
@@ -807,18 +807,18 @@ It is a backup and hand-off, not a shared database: two machines writing at the 
 
 ### 9.2 Versioned mirror: `bifrost state export|import`
 
-`bifrost state export` writes phases, dependencies and reviews to `.bifrost/estado.jsonl` (version it in git).
+`bifrost state export` writes phases, dependencies and reviews to `.bifrost/state.jsonl` (version it in git).
 `bifrost state import` only adds what is missing and brings back missing `merged_sha` values.
 
 ### 9.3 Durable memory: `remember` and `prime`
 
 Short facts that must outlive a session: a decision, a preference, a pitfall. Inspired by beads'
-`bd remember`/`bd prime`. Every write also goes to `.bifrost/memoria.jsonl` (version it), and every read merges
+`bd remember`/`bd prime`. Every write also goes to `.bifrost/memory.jsonl` (version it), and every read merges
 that file back by id (content-based id; newest `updated_at` wins; deletion leaves a tombstone), so memory
 travels with `git pull`.
 
 ```bash
-bifrost remember "Sub-agents: Sonnet or Haiku only" --tag preferencia
+bifrost remember "Sub-agents: Sonnet or Haiku only" --tag preference
 bifrost prime            # facts by tag + queue state: run it when opening a session
 bifrost forget <id>      # the id shows up in prime
 ```
@@ -832,7 +832,7 @@ The file goes into git: never store personal data in it.
 *Read the runes before trusting them.*
 
 `bifrost docs check [PATH ...] [--strict] [--json]` validates the plan's documents by `kind`: plans, units
-(fichas), specs, decisions and runbooks. It is **read-only**: it never writes a file nor creates the state
+(units), specs, decisions and runbooks. It is **read-only**: it never writes a file nor creates the state
 database.
 
 ```toml
@@ -885,9 +885,9 @@ comes from bifrost's state and git.
 | Timeout on the first call | `uv` is syncing. Run `uv sync --extra server` once; in Gemini, `--timeout 30000`. |
 | `base 'X' does not exist (nor origin/X)` | The integration branch is not published: `git push -u origin X`. |
 | `0 commits in origin/X..HEAD` · `there are uncommitted files` | Commit on the phase branch first. |
-| `files outside the phase's scope (touches)` | Revert the file, or widen `touches` in the ficha and `plan sync`. |
+| `files outside the phase's scope (touches)` | Revert the file, or widen `touches` in the unit and `plan sync`. |
 | `… is not an ancestor of origin/X` | Not merged or not pushed yet. Or `plan sync` ran without `--base-branch` and the base fell back to `main`. |
-| `could not update origin/X (…)` | `git fetch` failed. Fix network or credentials; `--sem-fetch` only with a trustworthy local ref. |
+| `could not update origin/X (…)` | `git fetch` failed. Fix network or credentials; `--no-fetch` only with a trustworthy local ref. |
 | `review N changed since it was validated` | The review moved underneath. `list_pending`, claim and decide again. |
 | `review N is being reviewed by X` | Wait for the verdict, or for the 2 h claim to expire. |
 | `the user go-ahead requires an interactive terminal` | Run it yourself: in Claude Code, `! bifrost submit … --user-ok`. |
@@ -896,7 +896,7 @@ comes from bifrost's state and git.
 | A commit fails with `ponte: not found` | A hook from the old name: `bifrost migrate` or `bifrost install-hook`. |
 
 **Logs.** Every command logs to **stderr** (stdout is for JSON and tables). The MCP server logs every tool
-call, with agent, parameters and a summary of the answer, to `~/.local/state/bifrost/<name>-<hash>/servidor.log`:
+call, with agent, parameters and a summary of the answer, to `~/.local/state/bifrost/<name>-<hash>/server.log`:
 `tail -f` it to see what an agent is doing.
 
 ---
@@ -941,7 +941,7 @@ Quirks of SDK 2.x:
 
 - The API is `from mcp.server.mcpserver import MCPServer` (1.x called it `FastMCP`).
 - An ordinary exception in a tool reaches the client only as "Error executing tool …". That is why
-  `server._estado` turns `ErroBifrost` into `ToolError`, which the SDK forwards with its text.
+  `server._state` turns `BifrostError` into `ToolError`, which the SDK forwards with its text.
 
 Possible next steps: release and reassign, a merge queue, batch merge, branch stacking, active delivery of
 verdicts into agent sessions.
