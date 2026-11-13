@@ -1,11 +1,11 @@
 # pyright: reportPrivateUsage=false
-"""Native merge of an APPROVED phase (`bifrost merge FASE`), with no project script.
+"""Native merge of an APPROVED phase (`bifrost merge PHASE`), with no project script.
 
 Order: the phase branch's HEAD must be the approved review's `head_sha`; `[merge].checks` run in
 the phase's worktree; `git merge --no-ff` of that exact sha into the PHASE's `base_branch` (the one
 in the database) in the integration checkout (`[merge].worktree`, or `repo`); push with 3 attempts;
 the phase is marked MERGED only after git proves the sha is an ancestor of the remote base; then
-`[merge].depois` hooks run. The owner's confirmation (TTY + typing the id) is the caller's job.
+`[merge].after` hooks run. The owner's confirmation (TTY + typing the id) is the caller's job.
 """
 
 import os
@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from bifrost import core
+from bifrost import core, env
 from bifrost.config import Config
 from bifrost.errors import BifrostError
 
@@ -24,12 +24,12 @@ TIMEOUT_CMD_S = 1800
 
 
 def _run_command(
-    cmd: str, cwd: Path, env: dict[str, str] | None = None
+    cmd: str, cwd: Path, environment: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
             shlex.split(cmd), cwd=cwd, capture_output=True, text=True, check=False,
-            timeout=TIMEOUT_CMD_S, env=env,
+            timeout=TIMEOUT_CMD_S, env=environment,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as e:
         return subprocess.CompletedProcess(cmd, 127, "", f"{type(e).__name__}: {e}")
@@ -159,12 +159,13 @@ def merge_phase(
             review=r["id"],
             verdict="merged",
         )
-    env = {**os.environ, "BIFROST_FASE": phase_id, "BIFROST_BRANCH": branch,
-           "BIFROST_BASE_BRANCH": base, "BIFROST_REVIEW": str(r["id"])}  # fmt: skip
-    for cmd in cfg.merge.depois:
-        res = _run_command(cmd, integration_checkout, env)
+    # both spellings of the phase variable, so hooks written for the old name keep working
+    hook_env = {**os.environ, **env.both("BIFROST_PHASE", phase_id), "BIFROST_BRANCH": branch,
+                "BIFROST_BASE_BRANCH": base, "BIFROST_REVIEW": str(r["id"])}  # fmt: skip
+    for cmd in cfg.merge.after:
+        res = _run_command(cmd, integration_checkout, hook_env)
         if res.returncode != 0:
             raise _failure(
                 "MERGE_HOOK_FAILED", cmd, res, integration_checkout
             )  # the phase is already MERGED
-    return {"fase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
+    return {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}

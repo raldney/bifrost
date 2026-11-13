@@ -32,10 +32,10 @@ def test_semear_ordena_por_dependencia_e_e_idempotente(con, repo):
     sha = git(repo, "rev-parse", "origin/integ")
     phases = [fase_seed("c", ["b"]), fase_seed("b", ["a"]), fase_seed("a", merged_sha=sha)]
     r = core.seed(con, repo, phases)
-    assert r == {"fases": 3, "mescladas_verificadas": ["a"]}
-    assert [f["id"] for f in core.status(con, T0)["fases"] if f["status"] == "OPEN"] == ["b", "c"]
+    assert r == {"phases": 3, "merged_verified": ["a"]}
+    assert [f["id"] for f in core.status(con, T0)["phases"] if f["status"] == "OPEN"] == ["b", "c"]
     core.seed(con, repo, phases)  # de novo: não duplica nem perde o estado
-    assert core.status(con, T0)["mescladas"] == "1/3"
+    assert core.status(con, T0)["merged"] == "1/3"
 
 
 def test_semear_recusa_campo_desconhecido_dependencia_ausente_e_ciclo(con, repo):
@@ -56,5 +56,5 @@ def test_exportar_lista_fases_arestas_e_reviews(con, repo):
     core.seed(con, repo, [fase_seed("a", lane="A", touches=["x/**"]), fase_seed("b", ["a"])])
     lines = core.export_jsonl(con, T0)
     assert [x["id"] for x in lines] == ["a", "b"]
-    assert lines[1]["bloqueada_por"] == ["a"] and lines[0]["touches"] == ["x/**"]
+    assert lines[1]["blocked_by"] == ["a"] and lines[0]["touches"] == ["x/**"]
     assert lines[0]["status"] == "OPEN" and lines[0]["reviews"] == []

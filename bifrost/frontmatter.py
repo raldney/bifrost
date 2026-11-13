@@ -17,6 +17,8 @@ ALIASES = {
     "raia": "lane",
     "prioridade": "priority",
     "dono": "owner",
+    "critica": "critical",
+    "plano": "plan_file",
 }
 
 

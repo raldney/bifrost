@@ -38,7 +38,7 @@ def db(tmp_path: Path):
 
 @pytest.fixture
 def dest(tmp_path: Path) -> sync.DirDestination:
-    return sync.DirDestination(tmp_path / "remoto" / "repo")
+    return sync.DirDestination(tmp_path / "remote" / "repo")
 
 
 def seq_de(path: Path) -> int:
@@ -90,10 +90,10 @@ def test_snapshot_e_consistente_mesmo_com_escrita_durante_o_backup(tmp_path):
 def test_snapshot_tem_nome_com_data_e_metadados(db, tmp_path):
     file_path, meta = sync.create_snapshot(db, tmp_path / "t", now=T0)
     assert file_path.name == "state-20260101T120000Z.db.gz"
-    assert meta["arquivo"] == file_path.name and meta["versao"] == 1
+    assert meta["file"] == file_path.name and meta["version"] == 1
     assert meta["seq"] == 3 and meta["sha256"] == hashlib.sha256(file_path.read_bytes()).hexdigest()
-    assert meta["maquina"] and meta["escritor"]
-    assert meta["quando"] == "2026-01-01T12:00:00Z"
+    assert meta["machine"] and meta["writer"]
+    assert meta["when"] == "2026-01-01T12:00:00Z"
 
 
 def test_snapshot_de_banco_inexistente_e_erro_claro(tmp_path):
@@ -115,8 +115,8 @@ def test_push_grava_snapshot_e_latest_e_o_latest_por_ultimo(db, dest):
     d = Gravador(dest.folder)
     r = sync.push(db, d, keep=30, now=T0)
     assert order == ["state-20260101T120000Z.db.gz", "LATEST.json"]
-    assert latest(d)["arquivo"] == "state-20260101T120000Z.db.gz" and latest(d)["seq"] == 3
-    assert r["seq"] == 3 and r["arquivo"] == "state-20260101T120000Z.db.gz"
+    assert latest(d)["file"] == "state-20260101T120000Z.db.gz" and latest(d)["seq"] == 3
+    assert r["seq"] == 3 and r["file"] == "state-20260101T120000Z.db.gz"
 
 
 def test_push_retem_so_os_n_mais_novos(db, dest):
@@ -165,7 +165,7 @@ def test_push_aceita_seq_igual_e_seq_menor(db, dest, tmp_path):
 
 def test_push_recusa_remoto_escrito_por_outra_maquina_apos_o_ultimo_sync(db, dest):
     sync.push(db, dest, keep=5, now=T0)
-    meta = latest(dest) | {"maquina": "outra-maquina", "sha256": "0" * 64}
+    meta = latest(dest) | {"machine": "outra-maquina", "sha256": "0" * 64}
     (dest.folder / "LATEST.json").write_text(json.dumps(meta))
     with pytest.raises(BifrostError, match="another machine") as e:
         sync.push(db, dest, keep=5, now=T0 + timedelta(minutes=1))
@@ -174,14 +174,14 @@ def test_push_recusa_remoto_escrito_por_outra_maquina_apos_o_ultimo_sync(db, des
 
 def test_push_aceita_remoto_de_outra_maquina_que_esta_no_marcador(db, dest):
     sync.push(db, dest, keep=5, now=T0)
-    meta = latest(dest) | {"maquina": "outra-maquina"}
+    meta = latest(dest) | {"machine": "outra-maquina"}
     (dest.folder / "LATEST.json").write_text(json.dumps(meta))
     sync.push(db, dest, keep=5, now=T0 + timedelta(minutes=1))  # sha igual ao do marcador
 
 
 def test_push_recusa_remoto_de_outra_maquina_sem_marcador_nenhum(db, dest, tmp_path):
     _remoto_com_seq(db, dest, tmp_path, 3)
-    meta = latest(dest) | {"maquina": "outra-maquina"}
+    meta = latest(dest) | {"machine": "outra-maquina"}
     (dest.folder / "LATEST.json").write_text(json.dumps(meta))
     with pytest.raises(BifrostError, match="another machine"):
         sync.push(db, dest, keep=5, now=T0 + timedelta(minutes=1))
@@ -213,7 +213,7 @@ def test_pull_restaura_o_banco_e_guarda_o_antigo(db, dest, tmp_path):
     c = core.open_db(db)
     assert c.execute("SELECT id FROM phases").fetchone()[0] == "remota"
     c.close()
-    before = db.with_name("state.db.antes-pull-20260101T120000")
+    before = db.with_name("state.db.before-pull-20260101T120000")
     assert before.exists() and seq_de(before) == 3
     assert r["seq"] == 5 and r["backup"] == str(before)
 
@@ -245,18 +245,18 @@ def test_pull_em_maquina_nova_nao_precisa_de_backup(tmp_path, dest):
     new = tmp_path / "nova" / "state.db"
     r = sync.pull(new, dest, now=T0)
     assert seq_de(new) == 4 and r["backup"] is None
-    assert not list(new.parent.glob("*.antes-pull-*"))
+    assert not list(new.parent.glob("*.before-pull-*"))
 
 
 def test_pull_com_checksum_corrompido_nao_substitui_nada(db, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 5)
-    file_path = dest.folder / latest(dest)["arquivo"]
+    file_path = dest.folder / latest(dest)["file"]
     file_path.write_bytes(file_path.read_bytes() + b"lixo")
     with pytest.raises(BifrostError, match="sha256") as e:
         sync.pull(db, dest, now=T0)
     assert e.value.code == "SYNC_CHECKSUM"
     assert seq_de(db) == 3
-    assert not list(db.parent.glob("*.antes-pull-*"))
+    assert not list(db.parent.glob("*.before-pull-*"))
     assert sorted(p.name for p in db.parent.iterdir() if p.name.startswith(".")) == []
 
 
@@ -279,7 +279,7 @@ def test_pull_sem_snapshot_remoto_diz_o_que_fazer(db, dest):
 
 def test_pull_recusa_nome_de_arquivo_fora_do_padrao(db, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 5)
-    (dest.folder / "LATEST.json").write_text(json.dumps(latest(dest) | {"arquivo": "../x.db.gz"}))
+    (dest.folder / "LATEST.json").write_text(json.dumps(latest(dest) | {"file": "../x.db.gz"}))
     with pytest.raises(BifrostError, match="unexpected"):
         sync.pull(db, dest, now=T0)
 
@@ -287,18 +287,18 @@ def test_pull_recusa_nome_de_arquivo_fora_do_padrao(db, dest, tmp_path):
 def test_push_e_pull_atualizam_o_marcador(db, dest, tmp_path):
     sync.push(db, dest, keep=5, now=T0)
     m = json.loads(db.with_name("sync.json").read_text())
-    assert m["remoto"]["sha256"] == latest(dest)["sha256"] and m["seq"] == 3
+    assert m["remote"]["sha256"] == latest(dest)["sha256"] and m["seq"] == 3
     _snapshot_de(tmp_path, dest, 7)
     sync.pull(db, dest, now=T0 + timedelta(seconds=1))
     m = json.loads(db.with_name("sync.json").read_text())
-    assert m["remoto"]["sha256"] == latest(dest)["sha256"] and m["seq"] == 7
+    assert m["remote"]["sha256"] == latest(dest)["sha256"] and m["seq"] == 7
 
 
 # ── chave estável do repositório ────────────────────────────────────────────────────────────
 
 
 def test_chave_usa_nome_configurado_primeiro(repo):
-    assert sync.repo_key(repo, SyncCfg("dir:/x", nome="fixo")) == "fixo"
+    assert sync.repo_key(repo, SyncCfg("dir:/x", name="fixo")) == "fixo"
 
 
 def test_chave_deriva_do_remote_origin(repo):
@@ -416,43 +416,43 @@ def test_erro_de_rede_do_aws_vira_mensagem_com_o_texto_do_aws(db, aws, monkeypat
 
 def test_status_sem_remoto(db, dest):
     s = sync.status(db, dest)
-    assert s["divergencia"] == "sem_remoto" and s["local"]["seq"] == 3 and s["remoto"] is None
+    assert s["divergence"] == "no_remote" and s["local"]["seq"] == 3 and s["remote"] is None
 
 
 def test_status_iguais_depois_do_push(db, dest):
     sync.push(db, dest, keep=5, now=T0)
     s = sync.status(db, dest)
-    assert s["divergencia"] == "iguais" and s["remoto"]["seq"] == 3
+    assert s["divergence"] == "equal" and s["remote"]["seq"] == 3
 
 
 def test_status_remoto_mais_novo_local_mais_novo_e_outra_maquina(db, dest, tmp_path):
     _snapshot_de(tmp_path, dest, 9)
-    assert sync.status(db, dest)["divergencia"] == "remoto_mais_novo"
+    assert sync.status(db, dest)["divergence"] == "remote_newer"
     sync.pull(db, dest, now=T0)
     c = core.open_db(db)
     evento(c)
     c.close()
-    assert sync.status(db, dest)["divergencia"] == "local_mais_novo"
+    assert sync.status(db, dest)["divergence"] == "local_newer"
     (dest.folder / "LATEST.json").write_text(
-        json.dumps(latest(dest) | {"maquina": "outra", "sha256": "1" * 64, "seq": 10})
+        json.dumps(latest(dest) | {"machine": "outra", "sha256": "1" * 64, "seq": 10})
     )
     c = core.open_db(db)
     evento(c, 5)
     c.close()
-    assert sync.status(db, dest)["divergencia"] == "outra_maquina"
+    assert sync.status(db, dest)["divergence"] == "other_machine"
 
 
 def test_status_com_remoto_inacessivel_reporta_sem_levantar(db, aws, monkeypatch):
     monkeypatch.setenv("FAKE_AWS_FALHAR", "1")
     s = sync.status(db, sync.S3Destination("s3://bkt/repo"))
-    assert s["divergencia"] == "remoto_inacessivel" and "ConnectTimeout" in s["erro"]
+    assert s["divergence"] == "remote_unreachable" and "ConnectTimeout" in s["error"]
 
 
 # ── doctor ──────────────────────────────────────────────────────────────────────────────────
 
 
 def _cfg(interval: int = 60) -> SyncCfg:
-    return SyncCfg("dir:/x", intervalo=interval)
+    return SyncCfg("dir:/x", interval=interval)
 
 
 def test_doctor_ok_quando_local_e_remoto_batem(db, dest):
@@ -523,7 +523,7 @@ def test_tick_nunca_levanta_e_registra_a_falha(db, aws, monkeypatch):
     auto = sync.AutoPusher(db, sync.S3Destination("s3://bkt/repo"), keep=5, interval=60)
     assert auto.tick() is False
     m = json.loads(db.with_name("sync.json").read_text())
-    assert m["tentativa"]["ok"] is False and "ConnectTimeout" in m["tentativa"]["erro"]
+    assert m["attempt"]["ok"] is False and "ConnectTimeout" in m["attempt"]["error"]
 
 
 def test_tick_com_divergencia_nao_envia_e_registra(db, dest, tmp_path):
@@ -570,7 +570,7 @@ def test_thread_do_intervalo_envia_a_mudanca_sem_esperar_o_encerramento(db, dest
 
 @pytest.fixture
 def repo_sync(repo, tmp_path, db):
-    escrever(repo, f'[sync]\ndestino = "dir:{tmp_path / "remoto"}"\nnome = "r"\n')
+    escrever(repo, f'[sync]\ndestination = "dir:{tmp_path / "remote"}"\nname = "r"\n')
     return repo
 
 
@@ -584,7 +584,7 @@ def test_cli_sync_push_status_pull(repo_sync, db, capsys, tmp_path):
     rc, out, _ = rodar(capsys, repo_sync, db, "sync", "push")
     assert rc == 0 and json.loads(out)["seq"] == 3
     rc, out, _ = rodar(capsys, repo_sync, db, "sync", "status")
-    assert rc == 0 and json.loads(out)["divergencia"] == "iguais"
+    assert rc == 0 and json.loads(out)["divergence"] == "equal"
     rc, out, _ = rodar(capsys, repo_sync, db, "sync", "pull")
     assert rc == 0 and json.loads(out)["seq"] == 3
 
@@ -596,7 +596,7 @@ def test_cli_sync_recusa_divergencia_e_forcar_destrava(repo_sync, db, capsys, tm
     c.close()
     rc, _, err = rodar(capsys, repo_sync, db, "sync", "pull")
     assert rc == 1 and "has work" in err
-    rc, out, _ = rodar(capsys, repo_sync, db, "sync", "pull", "--forcar")
+    rc, out, _ = rodar(capsys, repo_sync, db, "sync", "pull", "--force")
     assert rc == 0 and json.loads(out)["seq"] == 3
 
 
@@ -606,7 +606,7 @@ def test_cli_sync_sem_tabela_no_config_diz_como_ligar(repo, db, capsys):
 
 
 def test_erro_de_sync_nao_quebra_bifrost_status(repo, db, capsys, monkeypatch, tmp_path):
-    escrever(repo, '[sync]\ndestino = "s3://bkt/repo"\n')
+    escrever(repo, '[sync]\ndestination = "s3://bkt/repo"\n')
     so_git = tmp_path / "so-git"
     so_git.mkdir()
     (so_git / "git").symlink_to(shutil.which("git") or "git")

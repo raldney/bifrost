@@ -9,12 +9,12 @@ are read as aliases; messages quote the spelling the author wrote.
 
 Project rules (without the section, they do not run):
 
-    [[specs.proibir_padroes]]
-    padrao = "TODO"                 # regex that must not appear in the text of any unit
-    motivo = "close before merging"
+    [[specs.forbidden_patterns]]
+    pattern = "TODO"                # regex that must not appear in the text of any unit
+    reason = "close before merging"
 
     [specs]
-    exigir_caminhos_existentes = '`(src/[\\w./-]+)`'   # regex with one group: the cited path
+    required_existing_paths = '`(src/[\\w./-]+)`'   # regex with one group: the cited path
 
 The cited path must exist at the repository root or match a glob of the unit's `touches`.
 """
@@ -33,13 +33,13 @@ from bifrost.errors import BifrostError
 
 CONFIG = Path(".bifrost") / "config.toml"
 _LISTS = ("depends_on", "absorbs", "touches")
-_DESCRIPTION = {"priority": "integer", "critica": "true or false"}
+_DESCRIPTION = {"priority": "integer", "critical": "true or false"}
 _DESCRIPTION.update({field_name: "list of strings" for field_name in _LISTS})
 
 
 @dataclass(frozen=True, slots=True)
 class Problem:
-    level: str  # "erro" or "aviso"
+    level: str  # "error" or "warning"
     file: str
     field_name: str
     message: str
@@ -52,11 +52,11 @@ class Report:
 
     @property
     def errors(self) -> int:
-        return sum(p.level == "erro" for p in self.problems)
+        return sum(p.level == "error" for p in self.problems)
 
     @property
     def warnings(self) -> int:
-        return sum(p.level == "aviso" for p in self.problems)
+        return sum(p.level == "warning" for p in self.problems)
 
     def code(self) -> int:
         return 1 if self.errors else 0
@@ -95,21 +95,21 @@ def _compile(pattern: str, key: str) -> re.Pattern[str]:
 
 def _rules(cfg: dict[str, Any]) -> _Rules:
     forbidden: list[tuple[re.Pattern[str], str, str]] = []
-    for item in cast("list[object]", cfg.get("proibir_padroes", [])):
+    for item in cast("list[object]", cfg.get("forbidden_patterns", [])):
         d = cast("dict[str, object]", item) if isinstance(item, dict) else {}
-        pattern, reason = d.get("padrao"), d.get("motivo")
+        pattern, reason = d.get("pattern"), d.get("reason")
         if not (isinstance(pattern, str) and isinstance(reason, str)):
             raise BifrostError(
-                f"{CONFIG}: [[specs.proibir_padroes]] needs padrao and motivo",
+                f"{CONFIG}: [[specs.forbidden_patterns]] needs pattern and reason",
                 code="CONFIG_INVALID",
             )
-        forbidden.append((_compile(pattern, "proibir_padroes"), pattern, reason))
+        forbidden.append((_compile(pattern, "forbidden_patterns"), pattern, reason))
     path = None
-    if "exigir_caminhos_existentes" in cfg:
-        path = _compile(cfg["exigir_caminhos_existentes"], "exigir_caminhos_existentes")
+    if "required_existing_paths" in cfg:
+        path = _compile(cfg["required_existing_paths"], "required_existing_paths")
         if path.groups != 1:
             raise BifrostError(
-                f"{CONFIG}: exigir_caminhos_existentes needs exactly one capture group",
+                f"{CONFIG}: required_existing_paths needs exactly one capture group",
                 code="CONFIG_INVALID",
             )
     return _Rules(tuple(forbidden), path)
@@ -126,7 +126,7 @@ def is_string_list(value: object) -> TypeGuard[list[str]]:
 def _type_ok(field_name: str, value: object) -> bool:
     if field_name == "priority":
         return isinstance(value, int) and not isinstance(value, bool)
-    if field_name == "critica":
+    if field_name == "critical":
         return isinstance(value, bool)
     if field_name in _LISTS:
         return is_string_list(value)
@@ -141,18 +141,18 @@ def _str_list(meta: dict[str, Any], field_name: str) -> tuple[str, ...]:
 def _types(u: _Unit) -> list[Problem]:
     m = u.meta
     findings = [
-        _finding("erro", u.file, c, f"required field missing: {c}")
+        _finding("error", u.file, c, f"required field missing: {c}")
         for c in sorted(plan.REQUIRED - set(m))
     ]
     findings += [
-        _finding("erro", u.file, c, f"unknown field: {c}") for c in sorted(set(m) - plan.FIELDS)
+        _finding("error", u.file, c, f"unknown field: {c}") for c in sorted(set(m) - plan.FIELDS)
     ]
     for field_name, value in m.items():
         if field_name in plan.FIELDS and not _type_ok(field_name, value):
             expected = _DESCRIPTION.get(field_name, "text")
             name = u.name(field_name)
             findings.append(_finding(
-                "erro", u.file, name, f"field {name} must be {expected}, got {value!r}"
+                "error", u.file, name, f"field {name} must be {expected}, got {value!r}"
             ))  # fmt: skip
     return findings
 
@@ -169,7 +169,7 @@ def _map_by_id(units: list[_Unit]) -> tuple[dict[str, _Unit], list[Problem]]:
         key = (u.file.name.startswith("SPEC-"), u.id)
         if key in seen:
             findings.append(_finding(
-                "erro", u.file, "id", f"repeated id {u.id} (also in {seen[key].name})"
+                "error", u.file, "id", f"repeated id {u.id} (also in {seen[key].name})"
             ))  # fmt: skip
             continue
         seen[key] = u.file
@@ -185,13 +185,13 @@ def _references(by_id: dict[str, _Unit]) -> list[Problem]:
             for target in _str_list(u.meta, field_name):
                 if target not in by_id:
                     findings.append(_finding(
-                        "erro", u.file, name,
+                        "error", u.file, name,
                         f"field {name} cites '{target}', which does not exist",
                     ))  # fmt: skip
         if u.id in _str_list(u.meta, "absorbs"):
             name = u.name("absorbs")
             findings.append(_finding(
-                "erro", u.file, name, f"field {name} cites the unit itself"
+                "error", u.file, name, f"field {name} cites the unit itself"
             ))  # fmt: skip
     return findings
 
@@ -208,7 +208,7 @@ def _mutual_absorptions(by_id: dict[str, _Unit]) -> list[Problem]:
                 pairs.add(pair)
                 name = u.name("absorbs")
                 findings.append(_finding(
-                    "erro", u.file, name,
+                    "error", u.file, name,
                     f"field {name}: {pair[0]} and {pair[1]} absorb each other",
                 ))  # fmt: skip
     return findings
@@ -252,7 +252,7 @@ def _matches(p: str, q: str) -> bool:
 
 
 def _conflicts(by_id: dict[str, _Unit], merged: Collection[str] = ()) -> list[Problem]:
-    """Cycles and overlapping `toca`, only among the units that go to the queue (without the
+    """Cycles and overlapping `touches`, only among the units that go to the queue (without the
     absorbed ones). A unit already merged does not compete for files: a pair that includes it
     raises no warning."""
     owner_of = {
@@ -270,7 +270,7 @@ def _conflicts(by_id: dict[str, _Unit], merged: Collection[str] = ()) -> list[Pr
         file = queue[cycle[0]].file
         name = queue[cycle[0]].name("depends_on")
         findings.append(_finding(
-            "erro", file, name, f"field {name} forms a cycle: {' -> '.join(cycle)}"
+            "error", file, name, f"field {name} forms a cycle: {' -> '.join(cycle)}"
         ))  # fmt: skip
     for x, y in combinations(queue, 2):
         if x in merged or y in merged:
@@ -291,7 +291,7 @@ def _conflicts(by_id: dict[str, _Unit], merged: Collection[str] = ()) -> list[Pr
             shared = ", ".join(p if p == q else f"{p} ~ {q}" for p, q in pairs)
             name = unit_x.name("touches")
             findings.append(_finding(
-                "aviso", unit_x.file, name,
+                "warning", unit_x.file, name,
                 f"field {name} of {x} conflicts with {y} (lane {lane}, no dependency between them):"
                 f" {shared}",
             ))  # fmt: skip
@@ -303,7 +303,7 @@ def _check_texts(u: _Unit, repo: Path, rules: _Rules) -> list[Problem]:
     for rx, pattern, reason in rules.forbidden:
         if m := rx.search(u.text):
             findings.append(_finding(
-                "erro", u.file, "texto",
+                "error", u.file, "text",
                 f"matches the pattern '{pattern}' ({reason}): '{m.group()}'",
             ))  # fmt: skip
     if rules.path is not None:
@@ -313,7 +313,7 @@ def _check_texts(u: _Unit, repo: Path, rules: _Rules) -> list[Problem]:
             if (repo / p).exists() or any(fnmatch.fnmatchcase(p, t) for t in touches):
                 continue
             findings.append(_finding(
-                "erro", u.file, "texto",
+                "error", u.file, "text",
                 f"cites the path '{p}', which does not exist at the repo root nor match the "
                 f"{u.name('touches')}",
             ))  # fmt: skip
@@ -332,7 +332,7 @@ def verify(
     config = config_module.load(repo)
     rules = _rules(config.specs)
     folders = plan.discover_specs(folder, config) if specs_folders is None else list(specs_folders)
-    files = sorted(folder.glob(config.fichas_glob))
+    files = sorted(folder.glob(config.units_glob))
     files += [a for p in folders for a in sorted(p.glob(config.specs_glob))]
     findings: list[Problem] = []
     units: list[_Unit] = []
@@ -342,12 +342,12 @@ def verify(
         meta, error, _ = frontmatter.split_front_matter(text)
         if error is not None:
             total += 1
-            findings.append(_finding("erro", file_path, "front matter", error))
+            findings.append(_finding("error", file_path, "front matter", error))
         elif meta is not None:
             total += 1
             norm = frontmatter.normalize(meta)
             findings += [
-                _finding("erro", file_path, old, f"duplicate field: {new} and {old}")
+                _finding("error", file_path, old, f"duplicate field: {new} and {old}")
                 for new, old in norm.duplicates
             ]
             units.append(_Unit(file_path, text, norm.meta, norm.written))
@@ -366,10 +366,10 @@ def verify(
 def to_json(rel: Report) -> dict[str, Any]:
     return {
         "specs": rel.units,
-        "erros": rel.errors,
-        "avisos": rel.warnings,
-        "problemas": [
-            {"nivel": p.level, "arquivo": p.file, "campo": p.field_name, "mensagem": p.message}
+        "errors": rel.errors,
+        "warnings": rel.warnings,
+        "problems": [
+            {"level": p.level, "file": p.file, "field": p.field_name, "message": p.message}
             for p in rel.problems
         ],
     }

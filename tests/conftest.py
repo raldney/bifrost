@@ -39,7 +39,7 @@ def _casa_isolada(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(matches))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(matches / ".config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(matches / ".local" / "state"))
-    monkeypatch.setenv("BIFROST_SILENCIO", "1")
+    monkeypatch.setenv("BIFROST_QUIET", "1")
     monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(matches / "opencode.json"))
 
 

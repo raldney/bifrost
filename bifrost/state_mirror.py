@@ -1,4 +1,4 @@
-"""Mirror of bifrost's state as versionable JSONL (`.bifrost/estado.jsonl`).
+"""Mirror of bifrost's state as versionable JSONL (`.bifrost/state.jsonl`).
 
 bifrost's database is local; without this, switching computers forces you to rebuild the queue and
 mark the merged phases by hand. `export_jsonl` writes phases, dependencies and reviews (stable
@@ -14,7 +14,14 @@ from typing import Any
 
 from bifrost import core
 
-FILE = Path(".bifrost") / "estado.jsonl"
+FILE = Path(".bifrost") / "state.jsonl"
+LEGACY_FILE = Path(".bifrost") / "estado.jsonl"  # read when `FILE` does not exist yet
+
+
+def read_path(repo: Path) -> Path:
+    """The file to read: `FILE`, or the old name while the new one does not exist."""
+    legacy = repo / LEGACY_FILE
+    return legacy if not (repo / FILE).exists() and legacy.exists() else repo / FILE
 
 
 def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:

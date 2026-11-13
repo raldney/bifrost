@@ -18,36 +18,36 @@ IGNORED_LINE = ".claude/worktrees/"
 
 # One description per Config key; the test requires every dataclass key to be here.
 _DESCRIPTIONS: dict[str, str] = {
-    "criticos": (
+    "critical_paths": (
         "Paths that make a review critical (the merge requires --user-ok). An item with a trailing "
         '"/" = directory prefix; without a trailing "/" = exact file.'
     ),
-    "branches_protegidas": "Branches request_review refuses to ask a review from.",
-    "integrar": (
+    "protected_branches": "Branches request_review refuses to ask a review from.",
+    "integration_script": (
         "Integration script used by `bifrost merge` (relative to the repo, without ..). "
         "No default; "
         "example:"
     ),
-    "fichas_glob": "Pattern of the ficha files read by `bifrost plan`.",
+    "units_glob": "Pattern of the unit files read by `bifrost plan`.",
     "specs_glob": "Pattern of the spec files read by `bifrost plan`.",
-    "comum": "Common execution rules, relative to the fichas directory.",
-    "branch_padrao": "Regex of the phase branch; the named group (?P<fase>...) is required.",
-    "limite_agentes": "Phases in progress at the same time (integer >= 1).",
-    "max_rodadas": "Returns per phase before calling the owner (integer >= 1).",
-    "touches_vazio": (
-        'Phase without `touches` and with files in the review: "recusar" (safe) or "livre" '
+    "common_rules": "Common execution rules, relative to the units directory.",
+    "branch_pattern": "Regex of the phase branch; the named group (?P<phase>...) is required.",
+    "max_agents": "Phases in progress at the same time (integer >= 1).",
+    "max_rounds": "Returns per phase before calling the owner (integer >= 1).",
+    "empty_touches": (
+        'Phase without `touches` and with files in the review: "refuse" (safe) or "allow" '
         "(no check)."
     ),
     "review_gate": (
-        "Quality gate run by request_review over the changed files: a table with `comandos` "
-        "(each with {arquivos}), `cwd`, `extensoes`, `timeout_s`. Absent = runs nothing."
+        "Quality gate run by request_review over the changed files: a table with `commands` "
+        "(each with {files}), `cwd`, `extensions`, `timeout_s`. Absent = runs nothing."
     ),
     "merge": (
         "Native `bifrost merge`: `checks` (commands run in the phase's worktree), `cwd`, "
-        "`worktree` (integration checkout), `depois` (hooks after the merge). Absent = plain merge."
+        "`worktree` (integration checkout), `after` (hooks after the merge). Absent = plain merge."
     ),
     "specs": (
-        "Project rules for `bifrost specs check` (proibir_padroes, exigir_caminhos_existentes)."
+        "Project rules for `bifrost specs check` (forbidden_patterns, required_existing_paths)."
     ),
     "docs": (
         "Where `bifrost docs check` finds each kind of document (globs from the repo root, a "
@@ -55,22 +55,22 @@ _DESCRIPTIONS: dict[str, str] = {
         "`runbooks_glob`, and `path_roots` (roots whose cited paths must exist)."
     ),
     "sync": (
-        "Native backup/sync of the state database: `destino` (`s3://bucket/prefix` or "
-        "`dir:/abs/path`, required), `nome` (stable repository key), `intervalo` (seconds between "
-        "automatic pushes, 0 = manual), `reter` (snapshots kept). Absent = off."
+        "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
+        "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "
+        "automatic pushes, 0 = manual), `keep` (snapshots kept). Absent = off."
     ),
 }
 _EXAMPLES = {
-    "integrar": "tools/integrar.sh",
-    "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
-    "sync": '{ destino = "dir:/mnt/backup/bifrost", intervalo = 60, reter = 30 }',
+    "integration_script": "tools/integrate.sh",
+    "review_gate": '{ commands = ["ruff check {files}"], cwd = ".", timeout_s = 300 }',
+    "sync": '{ destination = "dir:/mnt/backup/bifrost", interval = 60, keep = 30 }',
     "docs": (
         '{ plans_glob = ["docs/plans/*.md"], units_glob = ["docs/plans/unidades/ut-*.md"], '
         'specs_glob = ["docs/specs/*/SPEC-*.md"], decisions_glob = ["docs/decisions/*.md"], '
         'runbooks_glob = ["docs/runbooks/*.md"], '
         'path_roots = ["backend", "frontend", "docs", "infra"] }'
     ),
-    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
+    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integration", after = [] }',
 }
 _RAW = frozenset(
     {"review_gate", "merge", "sync", "docs"}
@@ -131,7 +131,7 @@ def _append_gitignore(repo: Path) -> bool:
 
 
 def start(repo: Path, *, force: bool = False) -> Result:
-    """Prepares `repo`. Idempotent: does not overwrite the existing config without `forcar`."""
+    """Prepares `repo`. Idempotent: does not overwrite the existing config without `force`."""
     if not repo.is_dir() or _git(repo, "rev-parse", "--git-dir").returncode != 0:
         raise BifrostError(f"{repo} is not a git repository (run `git init` first)")
     toplevel = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()

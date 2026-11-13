@@ -3,7 +3,7 @@
 The database lives outside git, per machine. `push` uploads a consistent snapshot
 (`sqlite3.Connection.backup`, gzip) to a destination (`s3://bucket/prefix` through the `aws` CLI, or
 `dir:/path`); `pull` restores it. One writer at a time: both directions refuse when they would throw
-work away, unless `forcar`. The sync is best-effort: the automatic sender never raises.
+work away, unless `force`. The sync is best-effort: the automatic sender never raises.
 """
 
 import contextlib
@@ -33,6 +33,13 @@ from bifrost.log import log
 LATEST = "LATEST.json"
 VERSION = 1
 SNAPSHOT_PATTERN = re.compile(r"state-\d{8}T\d{6}Z\.db\.gz")
+# Old (Portuguese) key -> English key of LATEST.json and of the sync marker. Snapshots already at
+# a destination carry the old ones, so every reader goes through `_english`.
+_OLD_KEYS = {
+    "versao": "version", "quando": "when", "maquina": "machine", "escritor": "writer",
+    "arquivo": "file", "erro": "error", "ultimo_ok": "last_ok", "tentativa": "attempt",
+    "remoto": "remote",
+}  # fmt: skip
 PAGES_PER_STAGE = 16
 TIMEOUT_AWS_S = 300
 
@@ -43,6 +50,15 @@ def _json_object(text: str) -> dict[str, Any]:
     if type(parsed) is not dict:
         raise ValueError("not a JSON object")
     return parsed
+
+
+def _english(parsed: dict[str, Any]) -> dict[str, Any]:
+    """The same object with the old keys renamed (a key already in English is kept)."""
+    output = {_OLD_KEYS.get(k, k): v for k, v in parsed.items() if _OLD_KEYS.get(k) not in parsed}
+    for key in ("attempt", "remote"):
+        if isinstance(output.get(key), dict):
+            output[key] = _english(output[key])
+    return output
 
 
 class SyncError(BifrostError):
@@ -78,8 +94,9 @@ class Destination(ABC):
                 raise SyncError(
                     f"{LATEST} at the destination is not a valid JSON object ({e})"
                 ) from e
-        if not {"seq", "sha256", "arquivo"} <= set(meta):
-            raise SyncError(f"{LATEST} at the destination is missing fields (seq, sha256, arquivo)")
+        meta = _english(meta)
+        if not {"seq", "sha256", "file"} <= set(meta):
+            raise SyncError(f"{LATEST} at the destination is missing fields (seq, sha256, file)")
         return meta
 
 
@@ -90,7 +107,7 @@ class DirDestination(Destination):
     def send(self, source: Path, name: str) -> None:
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            tmp = self.folder / f".{name}.parcial"
+            tmp = self.folder / f".{name}.partial"
             shutil.copyfile(source, tmp)
             os.replace(tmp, self.folder / name)  # the file appears whole or not at all
         except OSError as e:
@@ -161,10 +178,10 @@ class S3Destination(Destination):
 
 
 def repo_key(repo: Path, cfg: SyncCfg) -> str:
-    """Stable repository key at the destination: `nome`, else the slug of the `origin` URL, else
+    """Stable repository key at the destination: `name`, else the slug of the `origin` URL, else
     the folder name. Not the state path's hash: it must be the same on every machine."""
-    if cfg.nome:
-        return cfg.nome
+    if cfg.name:
+        return cfg.name
     r = subprocess.run(
         ["git", "-C", str(repo), "remote", "get-url", "origin"],
         capture_output=True, text=True, check=False,
@@ -176,9 +193,9 @@ def repo_key(repo: Path, cfg: SyncCfg) -> str:
 
 
 def open_destination(cfg: SyncCfg, key: str) -> Destination:
-    if cfg.destino.startswith("s3://"):
-        return S3Destination(f"{cfg.destino.rstrip('/')}/{key}")
-    return DirDestination(Path(cfg.destino[len("dir:") :]) / key)
+    if cfg.destination.startswith("s3://"):
+        return S3Destination(f"{cfg.destination.rstrip('/')}/{key}")
+    return DirDestination(Path(cfg.destination[len("dir:") :]) / key)
 
 
 # ── local state ─────────────────────────────────────────────────────────────────────────────
@@ -221,7 +238,7 @@ def _marker_file(db: Path) -> Path:
 
 def _read_marker(db: Path) -> dict[str, Any]:
     try:
-        return _json_object(_marker_file(db).read_text(encoding="utf-8"))
+        return _english(_json_object(_marker_file(db).read_text(encoding="utf-8")))
     except OSError, ValueError:
         return {}
 
@@ -241,8 +258,8 @@ def _write_marker(db: Path, fields: dict[str, Any]) -> None:
 def record_attempt(db: Path, *, ok: bool, error: str, now: datetime | None = None) -> None:
     """Outcome of the last automatic send, read by `bifrost doctor`."""
     t = _iso(_now(now))
-    extra = {"ultimo_ok": t} if ok else {}
-    _write_marker(db, {"tentativa": {"quando": t, "ok": ok, "erro": error}, **extra})
+    extra = {"last_ok": t} if ok else {}
+    _write_marker(db, {"attempt": {"when": t, "ok": ok, "error": error}, **extra})
 
 
 def _machine() -> str:
@@ -285,9 +302,9 @@ def create_snapshot(
         shutil.copyfileobj(f, g)
     raw_db.unlink()
     meta = {
-        "versao": VERSION, "quando": _iso(t), "maquina": _machine(),
-        "escritor": os.environ.get("BIFROST_AGENT") or f"pid:{os.getpid()}",
-        "seq": seq, "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "arquivo": name,
+        "version": VERSION, "when": _iso(t), "machine": _machine(),
+        "writer": os.environ.get("BIFROST_AGENT") or f"pid:{os.getpid()}",
+        "seq": seq, "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "file": name,
     }  # fmt: skip
     return file, meta
 
@@ -296,18 +313,18 @@ def create_snapshot(
 
 
 def _from_other_machine_after_sync(remote: dict[str, Any], marker: dict[str, Any]) -> bool:
-    seen = _sub(marker, "remoto").get("sha256")
-    return remote.get("sha256") != seen and remote.get("maquina") != _machine()
+    seen = _sub(marker, "remote").get("sha256")
+    return remote.get("sha256") != seen and remote.get("machine") != _machine()
 
 
 def _classify(local_seq: int, remote: dict[str, Any] | None, marker: dict[str, Any]) -> str:
     if remote is None:
-        return "sem_remoto"
+        return "no_remote"
     if remote["seq"] > local_seq:
-        return "remoto_mais_novo"
+        return "remote_newer"
     if _from_other_machine_after_sync(remote, marker):
-        return "outra_maquina"
-    return "local_mais_novo" if remote["seq"] < local_seq else "iguais"
+        return "other_machine"
+    return "local_newer" if remote["seq"] < local_seq else "equal"
 
 
 # ── push / pull / status ────────────────────────────────────────────────────────────────────
@@ -326,18 +343,18 @@ def push(
     marker = _read_marker(db)
     if remote is not None and not force:
         state = _classify(local_seq, remote, marker)
-        if state == "remoto_mais_novo":
+        if state == "remote_newer":
             raise SyncError(
                 f"push refused: the remote snapshot is newer (seq {remote['seq']} > local "
-                f"{local_seq}). Run `bifrost sync pull` first, or `bifrost sync push --forcar` to "
+                f"{local_seq}). Run `bifrost sync pull` first, or `bifrost sync push --force` to "
                 "overwrite it",
                 code="SYNC_DIVERGED",
             )
-        if state == "outra_maquina":
+        if state == "other_machine":
             raise SyncError(
                 f"push refused: the remote was written by another machine "
-                f"({remote.get('maquina')}) after this one's last pull/push. "
-                "Run `bifrost sync pull` (or `bifrost sync push --forcar` to overwrite it)",
+                f"({remote.get('machine')}) after this one's last pull/push. "
+                "Run `bifrost sync pull` (or `bifrost sync push --force` to overwrite it)",
                 code="SYNC_DIVERGED",
             )
     with tempfile.TemporaryDirectory() as t:
@@ -346,15 +363,15 @@ def push(
         latest = Path(t) / LATEST
         latest.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
         destination.send(latest, LATEST)
-    ts = meta["quando"]
-    _write_marker(db, {"seq": meta["seq"], "remoto": meta, "ultimo_ok": ts})
-    result = {k: meta[k] for k in ("arquivo", "seq", "sha256", "quando")}
-    result["apagados"], result["aviso"] = _retain(destination, keep)
+    ts = meta["when"]
+    _write_marker(db, {"seq": meta["seq"], "remote": meta, "last_ok": ts})
+    result = {k: meta[k] for k in ("file", "seq", "sha256", "when")}
+    result["deleted"], result["warning"] = _retain(destination, keep)
     return result
 
 
 def _retain(destination: Destination, keep: int) -> tuple[list[str], str | None]:
-    """Deletes the oldest snapshots beyond `reter`. A failure here does not undo the push."""
+    """Deletes the oldest snapshots beyond `keep`. A failure here does not undo the push."""
     try:
         names = sorted(n for n in destination.list_names() if SNAPSHOT_PATTERN.fullmatch(n))
         old = names[: max(0, len(names) - keep)]
@@ -371,19 +388,19 @@ def pull(
     remote = destination.read_latest()
     if remote is None:
         raise SyncError("nothing to pull: the destination has no snapshot yet")
-    name = str(remote["arquivo"])
+    name = str(remote["file"])
     if not SNAPSHOT_PATTERN.fullmatch(name):
         raise SyncError(f"{LATEST} names an unexpected file ({name!r}); refusing to download it")
     local_seq = read_local_seq(db) if db.is_file() else 0
     if not force and local_seq > remote["seq"]:
         raise SyncError(
             f"pull refused: the local database has work the snapshot does not (seq {local_seq} > "
-            f"{remote['seq']}). Run `bifrost sync push` first, or `bifrost sync pull --forcar` to "
-            "replace it (the current one is kept as state.db.antes-pull-*)",
+            f"{remote['seq']}). Run `bifrost sync push` first, or `bifrost sync pull --force` to "
+            "replace it (the current one is kept as state.db.before-pull-*)",
             code="SYNC_DIVERGED",
         )
     db.parent.mkdir(parents=True, exist_ok=True)
-    new = db.with_name(f".{db.name}.novo-{os.getpid()}")
+    new = db.with_name(f".{db.name}.new-{os.getpid()}")
     try:
         with tempfile.TemporaryDirectory() as t:
             downloaded = Path(t) / name
@@ -400,8 +417,8 @@ def pull(
             db.with_name(db.name + suffix).unlink(missing_ok=True)
     finally:
         new.unlink(missing_ok=True)
-    _write_marker(db, {"seq": remote["seq"], "remoto": remote})
-    return {"arquivo": name, "seq": remote["seq"], "sha256": remote["sha256"],
+    _write_marker(db, {"seq": remote["seq"], "remote": remote})
+    return {"file": name, "seq": remote["seq"], "sha256": remote["sha256"],
             "backup": str(backup) if backup else None}  # fmt: skip
 
 
@@ -423,7 +440,7 @@ def _decompress(source: Path, destination: Path) -> None:
 def _store_current(db: Path, t: datetime) -> Path | None:
     if not db.is_file():
         return None
-    copy = db.with_name(f"{db.name}.antes-pull-{t.strftime('%Y%m%dT%H%M%S')}")
+    copy = db.with_name(f"{db.name}.before-pull-{t.strftime('%Y%m%dT%H%M%S')}")
     source = sqlite3.connect(db, timeout=10)
     destination = sqlite3.connect(copy)
     try:
@@ -437,19 +454,20 @@ def _store_current(db: Path, t: datetime) -> Path | None:
 def status(db: Path, destination: Destination) -> dict[str, Any]:
     """Local x remote. Never raises on a remote failure: it reports it."""
     exists = db.is_file()
-    local = {"existe": exists, "seq": read_local_seq(db) if exists else 0,
-             "fases": _phases(db) if exists else 0}  # fmt: skip
+    local = {"exists": exists, "seq": read_local_seq(db) if exists else 0,
+             "phases": _phases(db) if exists else 0}  # fmt: skip
     try:
         remote = destination.read_latest()
     except BifrostError as e:
-        return {"local": local, "remoto": None, "divergencia": "remoto_inacessivel", "erro": str(e)}
+        return {"local": local, "remote": None, "divergence": "remote_unreachable",
+                "error": str(e)}  # fmt: skip
     marker = _read_marker(db)
     return {
         "local": local,
-        "remoto": {k: remote.get(k) for k in ("seq", "quando", "maquina", "escritor", "arquivo")}
+        "remote": {k: remote.get(k) for k in ("seq", "when", "machine", "writer", "file")}
         if remote else None,
-        "divergencia": _classify(local["seq"], remote, marker),
-        "ultimo_envio_automatico": marker.get("tentativa"),
+        "divergence": _classify(local["seq"], remote, marker),
+        "last_automatic_push": marker.get("attempt"),
     }  # fmt: skip
 
 
@@ -461,39 +479,39 @@ def verify(
 ) -> Check:
     name = "sync"
     s = status(db, destination)
-    local, divergence = _sub(s, "local"), str(s["divergencia"])
-    remote = _sub(s, "remoto")  # empty = no snapshot at the destination
+    local, divergence = _sub(s, "local"), str(s["divergence"])
+    remote = _sub(s, "remote")  # empty = no snapshot at the destination
     marker = _read_marker(db)
-    attempt = _sub(marker, "tentativa")
+    attempt = _sub(marker, "attempt")
 
     def warning(detail: str, hint: str) -> Check:
         return Check(name, True, detail, hint, warning=True)
 
-    if divergence == "remoto_inacessivel":
-        return warning(f"remote unreachable: {s['erro']}"[:200], "check the destination and `aws`")
+    if divergence == "remote_unreachable":
+        return warning(f"remote unreachable: {s['error']}"[:200], "check the destination and `aws`")
     if attempt and not attempt.get("ok"):
         return warning(
-            f"last automatic push failed: {attempt.get('erro')}"[:200], "bifrost sync push"
+            f"last automatic push failed: {attempt.get('error')}"[:200], "bifrost sync push"
         )
-    if local["fases"] == 0 and remote:
+    if local["phases"] == 0 and remote:
         return warning(
             "the local database is empty but a remote snapshot exists", "bifrost sync pull"
         )
-    if divergence == "remoto_mais_novo":
+    if divergence == "remote_newer":
         return warning(f"remote is newer (seq {remote['seq']} > local {local['seq']})",
                      "bifrost sync pull")  # fmt: skip
-    if divergence == "outra_maquina":
-        return warning(f"remote was written by another machine ({remote['maquina']}) since "
+    if divergence == "other_machine":
+        return warning(f"remote was written by another machine ({remote['machine']}) since "
                      "the last sync", "bifrost sync pull")  # fmt: skip
-    if divergence == "sem_remoto":
+    if divergence == "no_remote":
         return warning("no snapshot at the destination yet", "bifrost sync push")
-    if divergence == "local_mais_novo" and cfg.intervalo > 0 and marker.get("ultimo_ok"):
-        last = datetime.strptime(marker["ultimo_ok"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-        if (_now(now) - last).total_seconds() > 3 * cfg.intervalo:
+    if divergence == "local_newer" and cfg.interval > 0 and marker.get("last_ok"):
+        last = datetime.strptime(marker["last_ok"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        if (_now(now) - last).total_seconds() > 3 * cfg.interval:
             return warning("unsent changes for more than 3 intervals", "bifrost sync push")
     detail = (
         f"local and remote match (seq {local['seq']})"
-        if divergence == "iguais"
+        if divergence == "equal"
         else (f"local is ahead (seq {local['seq']} > {remote['seq']}): next push is due")
     )
     return Check(name, True, detail)
@@ -503,7 +521,7 @@ def verify(
 
 
 class AutoPusher:
-    """Daemon thread: every `intervalo` seconds, pushes if the write position changed. One more
+    """Daemon thread: every `interval` seconds, pushes if the write position changed. One more
     push when it stops. It never raises: a failure is logged and recorded for `bifrost doctor`."""
 
     def __init__(self, db: Path, destination: Destination, *, keep: int, interval: float) -> None:

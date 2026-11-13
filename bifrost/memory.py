@@ -1,7 +1,7 @@
 """Durable project memory: short facts that hold for the next sessions (`remember`/`prime`).
 
 bifrost's database is local; for the memory to survive on another computer it is mirrored in a JSONL
-versioned in the repository (`.bifrost/memoria.jsonl`). Each fact has a content-based id (the same
+versioned in the repository (`.bifrost/memory.jsonl`). Each fact has a content-based id (the same
 fact said twice is just one) and, when two copies are merged, the most recent edit wins. Deleting
 leaves a tombstone, so the removal reaches the other machine too.
 """
@@ -15,7 +15,8 @@ from typing import Any
 
 from bifrost import core
 
-FILE = Path(".bifrost") / "memoria.jsonl"
+FILE = Path(".bifrost") / "memory.jsonl"
+LEGACY_FILE = Path(".bifrost") / "memoria.jsonl"  # read when `FILE` does not exist yet
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, text TEXT NOT NULL, tag TEXT, author TEXT,
@@ -108,11 +109,17 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> int:
     return changed
 
 
+def read_path(repo: Path) -> Path:
+    """The file to read: `FILE`, or the old name while the new one does not exist."""
+    legacy = repo / LEGACY_FILE
+    return legacy if not (repo / FILE).exists() and legacy.exists() else repo / FILE
+
+
 def synchronize(con: sqlite3.Connection, repo: Path) -> None:
-    """Brings in what came via git and sends back what is local (before/after each write)."""
-    file_path = repo / FILE
-    import_jsonl(con, file_path)
-    export_jsonl(con, file_path)
+    """Brings in what came via git and sends back what is local (before/after each write). Reads
+    the old file name when the new one does not exist; writes only the new one."""
+    import_jsonl(con, read_path(repo))
+    export_jsonl(con, repo / FILE)
 
 
 def prime(con: sqlite3.Connection, repo: Path) -> str:
@@ -128,5 +135,5 @@ def prime(con: sqlite3.Connection, repo: Path) -> str:
     if len(lines) == 2:
         lines.append('_No facts stored yet (`bifrost remember "..."`)._')
     st = core.status(con)
-    lines += ["", "## Queue", f"- merged: {st['mescladas']}"]
+    lines += ["", "## Queue", f"- merged: {st['merged']}"]
     return "\n".join(lines)

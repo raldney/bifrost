@@ -24,15 +24,19 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from bifrost.config import Config, ReviewGate
+from bifrost.config import FILES_PLACEHOLDER, Config, ReviewGate
 from bifrost.errors import BifrostError
 from bifrost.globs import matches
 
 PHASE_LEASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
 VERDICTS = frozenset({"approved", "merged", "changes_requested", "blocked"})
-SEVERITIES = frozenset({"BLOQUEANTE", "IMPORTANTE", "MENOR"})
-SEVERE = frozenset({"BLOQUEANTE", "IMPORTANTE"})
+SEVERITIES = frozenset({"BLOCKER", "MAJOR", "MINOR"})
+SEVERE = frozenset({"BLOCKER", "MAJOR"})
+# the Portuguese severities are still accepted on input and on read, and mean the same
+_SEVERITY_ALIASES = {"BLOQUEANTE": "BLOCKER", "IMPORTANTE": "MAJOR", "MENOR": "MINOR"}
+_CRITICAL = "critical"
+_LEGACY_CRITICAL = "critica"  # stored by versions before the English rename
 ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
 
@@ -155,7 +159,7 @@ def _migrate(con: sqlite3.Connection) -> None:
 def _index_one_open(con: sqlite3.Connection) -> None:
     """Invariant in the database itself: at most 1 open review (verdict IS NULL) per phase.
     A legacy database with duplicates cannot get the index yet; `repair_open_reviews` (via
-    `bifrost doctor --reparar`) marks the extras SUPERSEDED and creates it."""
+    `bifrost doctor --repair`) marks the extras SUPERSEDED and creates it."""
     with contextlib.suppress(sqlite3.IntegrityError):
         con.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_um_aberto"
@@ -419,24 +423,24 @@ def _limit_candidates(
     candidates: list[dict[str, Any]], lanes: dict[str, str | None], slots: int
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     """Of the phases that can start, only one per lane (those in the same lane do not run together)
-    and at most the free agent slots. The rest become `aguardando`, with the reason."""
+    and at most the free agent slots. The rest become `waiting`, with the reason."""
     queue: list[dict[str, Any]] = []
     deferred: list[dict[str, str]] = []
     lane_owner: dict[str, str] = {}
     for c in candidates:
-        lane = lanes[c["fase"]]
+        lane = lanes[c["phase"]]
         if lane and lane in lane_owner:
             deferred.append(
-                {"fase": c["fase"], "motivo": f"same lane {lane} as {lane_owner[lane]}"}
+                {"phase": c["phase"], "reason": f"same lane {lane} as {lane_owner[lane]}"}
             )
         elif len(queue) >= slots:
             deferred.append(
-                {"fase": c["fase"], "motivo": f"no slot: room for {slots} more agent(s)"}
+                {"phase": c["phase"], "reason": f"no slot: room for {slots} more agent(s)"}
             )
         else:
             queue.append(c)
             if lane:
-                lane_owner[lane] = c["fase"]
+                lane_owner[lane] = c["phase"]
     return queue, deferred
 
 
@@ -453,7 +457,7 @@ def ready_work(
     the slots that still fit under the limit of parallel agents. `renew=False` only reads (whoever
     waits from outside must not keep another agent's phases alive)."""
     now = _now(now)
-    limit = _cfg(config).limite_agentes
+    limit = _cfg(config).max_agents
     if renew:
         _renew(con, agent, now)
     p1: list[dict[str, Any]] = []
@@ -465,15 +469,15 @@ def ready_work(
         if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
             r = _last_review(con, f["id"])
             n = len(json.loads(r["findings"] or "[]")) if r else 0
-            p1.append({"prioridade": 1, "acao": "corrigir", "fase": f["id"], "achados": n})
+            p1.append({"priority": 1, "action": "fix", "phase": f["id"], "findings": n})
         elif st in ("OPEN", "ABANDONED"):
             reason = _ineligible_reason(con, f, now, limit)
             if reason is not None:
-                waiting.append({"fase": f["id"], "motivo": reason})
+                waiting.append({"phase": f["id"], "reason": reason})
                 continue
-            action = "assumir" if st == "ABANDONED" else "iniciar"
+            action = "take_over" if st == "ABANDONED" else "start"
             candidates.append(
-                {"prioridade": 2, "acao": action, "fase": f["id"], "titulo": f["title"]}
+                {"priority": 2, "action": action, "phase": f["id"], "title": f["title"]}
             )
             lanes[f["id"]] = f["lane"]
     slots = max(limit - len(_active(con, now)), 0)
@@ -482,10 +486,10 @@ def ready_work(
     merged = sum(1 for f in all_phases if f["merged_sha"])
     return {
         "agent": agent,
-        "fila": p1 + p2,
-        "aguardando": (waiting + deferred)[:10],
-        "ativas": _active(con, now),
-        "mescladas": f"{merged}/{len(all_phases)}",
+        "queue": p1 + p2,
+        "waiting": (waiting + deferred)[:10],
+        "active": _active(con, now),
+        "merged": f"{merged}/{len(all_phases)}",
     }
 
 
@@ -506,7 +510,7 @@ def start_phase(  # noqa: PLR0913
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
     (not from the repository's default branch). Returns the agent's isolation variables."""
     now = _now(now)
-    limit = _cfg(config).limite_agentes
+    limit = _cfg(config).max_agents
     with transaction(con):
         f = _phase(con, phase_id)
         st = phase_status(con, phase_id, now)
@@ -538,11 +542,11 @@ def start_phase(  # noqa: PLR0913
     con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destination), phase_id))
     _event(con, "phase_started", agent, phase_id, now, branch=f["branch"])
     output: dict[str, Any] = {
-        "fase": phase_id,
+        "phase": phase_id,
         "branch": f["branch"],
         "base_branch": f["base_branch"],
         "worktree": str(destination),
-        "reaproveitado": reused,
+        "reused": reused,
         "lane": f["lane"],
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
@@ -550,7 +554,7 @@ def start_phase(  # noqa: PLR0913
         "env": {"BIFROST_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
     }
     if warning:
-        output["aviso"] = warning
+        output["warning"] = warning
     return output
 
 
@@ -589,13 +593,13 @@ def _phase_of_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
 
 
 def _check_scope(f: sqlite3.Row, files: list[str], cfg: Config) -> None:
-    """Refuses empty `touches` (unless `touches_vazio = "livre"`) and files outside `touches`."""
+    """Refuses empty `touches` (unless `empty_touches = "allow"`) and files outside `touches`."""
     scope = json.loads(f["touches"])
-    if not scope and files and cfg.touches_vazio == "recusar":
+    if not scope and files and cfg.empty_touches == "refuse":
         raise BifrostError(
             f"phase '{f['id']}' does not declare `touches` and the review has changed files: "
-            "with no declared scope, any change would pass. Declare `toca` in the phase's ficha "
-            'or, in the repo\'s .bifrost/config.toml, set touches_vazio = "livre" to allow it',
+            "with no declared scope, any change would pass. Declare `touches` in the phase's unit "
+            'or, in the repo\'s .bifrost/config.toml, set empty_touches = "allow" to allow it',
             code="TOUCHES_EMPTY",
         )
     outside = [a for a in files if scope and not any(matches(a, p) for p in scope)]
@@ -613,14 +617,14 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
     targets: list[str] = []
     for a in files:
         p = (cwd / a).resolve()
-        if p.suffix in gate.extensoes and p.is_file() and p.is_relative_to(base):
+        if p.suffix in gate.extensions and p.is_file() and p.is_relative_to(base):
             targets.append(p.relative_to(base).as_posix())
     if not targets:
         return
     failures: list[str] = []
-    for template in gate.comandos:
+    for template in gate.commands:
         parts = shlex.split(template)
-        cmd = [x for p in parts for x in (targets if p == "{arquivos}" else [p])]
+        cmd = [x for p in parts for x in (targets if p == FILES_PLACEHOLDER else [p])]
         shown = " ".join(shlex.quote(x) for x in cmd)
         try:
             r = subprocess.run(
@@ -710,7 +714,7 @@ def request_review(  # noqa: PLR0913
         )
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     bases = {r["base_branch"] for r in _phases(con)}
-    if branch in cfg.branches_protegidas or branch in bases:
+    if branch in cfg.protected_branches or branch in bases:
         raise BifrostError(
             f"'{branch}' is a protected or integration branch; "
             "ask for a review of the phase's branch",
@@ -730,11 +734,11 @@ def request_review(  # noqa: PLR0913
     returned = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
     ).fetchone()[0]
-    if returned >= cfg.max_rodadas + f["extra_rounds"]:
-        cap = cfg.max_rodadas + f["extra_rounds"]
+    if returned >= cfg.max_rounds + f["extra_rounds"]:
+        cap = cfg.max_rounds + f["extra_rounds"]
         raise BifrostError(
             f"limit of {cap} returns reached in '{f['id']}': stop and "
-            f"report to the owner; they can allow one more with `bifrost liberar-rodada {f['id']}`",
+            f"report to the owner; they can allow one more with `bifrost grant-round {f['id']}`",
             code="RETURN_LIMIT_REACHED",
         )
     dirty = _git(cwd, "status", "--porcelain").stdout.strip()
@@ -757,13 +761,13 @@ def request_review(  # noqa: PLR0913
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
     head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
     data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat,
-             "critica" if critical else "normal")  # fmt: skip
+             _CRITICAL if critical else "normal")  # fmt: skip
     with transaction(con):
         review_id = _write_request(con, f, agent, data, now)
         _renew(con, agent, now)
         _event(con, "review_requested", agent, f["id"], now, review=review_id, commits=commits)
-    return {"review": review_id, "fase": f["id"], "head_sha": head, "commits": commits,
-            "arquivos": files, "criticidade": data[-1]}  # fmt: skip
+    return {"review": review_id, "phase": f["id"], "head_sha": head, "commits": commits,
+            "files": files, "criticality": data[-1]}  # fmt: skip
 
 
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
@@ -777,11 +781,11 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
         (now,),
     ).fetchall()
     return [
-        {"review": r["id"], "fase": r["phase_id"], "titulo": r["title"],
-         "implementado_por": r["implemented_by"], "branch": r["branch"],
+        {"review": r["id"], "phase": r["phase_id"], "title": r["title"],
+         "implemented_by": r["implemented_by"], "branch": r["branch"],
          "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
-         "tests": r["tests"], "arquivos": json.loads(r["changed_files"]), "stat": r["stat"],
-         "criticidade": r["criticality"]}
+         "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
+         "criticality": _criticality(r["criticality"])}
         for r in lines
     ]  # fmt: skip
 
@@ -799,8 +803,10 @@ def claim_review(
             raise BifrostError(
                 "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
             )
-        livre = r["verdict"] is None and (r["status"] == "PENDING" or (r["claim_until"] or 0) < now)
-        if not livre:
+        available = r["verdict"] is None and (
+            r["status"] == "PENDING" or (r["claim_until"] or 0) < now
+        )
+        if not available:
             raise BifrostError(
                 f"review {review_id} is not available (already claimed or decided)",
                 code="REVIEW_UNAVAILABLE",
@@ -828,20 +834,45 @@ def _check_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 f"finding {i} is missing: {', '.join(sorted(missing))}", code="FINDING_INCOMPLETE"
             )
         sev = a.get("severity")
-        if sev is not None and sev not in SEVERITIES:
+        if sev is not None and normalize_severity(sev) is None:
             raise BifrostError(
                 f"finding {i}: invalid severity '{sev}'; use {sorted(SEVERITIES)}",
                 code="SEVERITY_INVALID",
             )
-    return findings
+    return [_with_severity(a) for a in findings]
+
+
+def normalize_severity(value: object) -> str | None:
+    """`BLOCKER`/`MAJOR`/`MINOR`; the Portuguese spellings map to them. None for anything else."""
+    if not isinstance(value, str):
+        return None
+    value = _SEVERITY_ALIASES.get(value, value)
+    return value if value in SEVERITIES else None
+
+
+def _with_severity(a: dict[str, Any]) -> dict[str, Any]:
+    """The finding with its `severity` (when it has one) in the English spelling."""
+    severity = normalize_severity(a.get("severity"))
+    return a if severity is None else {**a, "severity": severity}
+
+
+def _read_findings(raw: str | None) -> list[dict[str, Any]]:
+    """Findings stored in the database, with old severities read as the new ones."""
+    return [_with_severity(a) for a in json.loads(raw or "[]")]
+
+
+def _criticality(value: str) -> str:
+    """`critical` or `normal`; rows written before the English rename say `critica`."""
+    return _CRITICAL if value in (_CRITICAL, _LEGACY_CRITICAL) else value
 
 
 def finding_severity(a: dict[str, Any]) -> str:
-    """The `severity` field; without it, the `BLOQUEANTE:`/`IMPORTANTE:`/`MENOR:` problem prefix."""
-    if a.get("severity") in SEVERITIES:
-        return str(a["severity"])
+    """The `severity` field; without it, the `BLOCKER:`/`MAJOR:`/`MINOR:` problem prefix (the
+    Portuguese ones count too); neither: MAJOR."""
+    if (severity := normalize_severity(a.get("severity"))) is not None:
+        return severity
     prefix = str(a.get("problem", "")).split(":", 1)[0].strip().upper()
-    return prefix if prefix in SEVERITIES else "IMPORTANTE"
+    return normalize_severity(prefix) or "MAJOR"
 
 
 def _update_base(repo: Path, base_branch: str) -> str | None:
@@ -887,7 +918,7 @@ def _check_verdict(  # noqa: PLR0913
         severe = [a for a in checked if finding_severity(a) in SEVERE]
         if severe:
             raise BifrostError(
-                f"approved refused: {len(severe)} open BLOQUEANTE/IMPORTANTE finding(s); "
+                f"approved refused: {len(severe)} open BLOCKER/MAJOR finding(s); "
                 "use changes_requested or lower the severity",
                 code="APPROVED_WITH_SEVERE_FINDING",
             )
@@ -895,7 +926,7 @@ def _check_verdict(  # noqa: PLR0913
     if verdict == "blocked" and not notes.strip():
         raise BifrostError("blocked requires `notes` with the reason", code="BLOCKED_WITHOUT_NOTES")
     if verdict == "merged":
-        if r["criticality"] == "critica" and not user_ok:
+        if _criticality(r["criticality"]) == _CRITICAL and not user_ok:
             raise BifrostError(
                 "critical phase: the merge requires user_ok=true (the user's go-ahead)",
                 code="CRITICAL_PHASE_WITHOUT_USER_OK",
@@ -938,7 +969,7 @@ def submit_review(  # noqa: PLR0913
     # approved -> merged: the same reviewer closes the cycle after the owner's merge (expired claim)
     # the same goes for changes_requested when another path fixed it and merged without a new
     # request: git (ancestor of BASE) and the critical phases' `user_ok` are still checked in
-    # _checar_veredito
+    # _check_verdict
     promotes = (
         verdict == "merged"
         and r["verdict"] in ("approved", "changes_requested")
@@ -978,7 +1009,7 @@ def submit_review(  # noqa: PLR0913
         if verdict == "merged":
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
-    return {"review": review_id, "fase": f["id"], "veredito": verdict}
+    return {"review": review_id, "phase": f["id"], "verdict": verdict}
 
 
 def inbox(
@@ -996,8 +1027,8 @@ def inbox(
         (agent,),
     ).fetchall()
     return [
-        {"review": r["id"], "fase": r["phase_id"], "veredito": r["verdict"], "notes": r["notes"],
-         "findings": json.loads(r["findings"] or "[]")}
+        {"review": r["id"], "phase": r["phase_id"], "verdict": r["verdict"], "notes": r["notes"],
+         "findings": _read_findings(r["findings"])}
         for r in lines
     ]  # fmt: skip
 
@@ -1019,13 +1050,13 @@ def status(con: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
     now = _now(now)
     phases = [
         {"id": f["id"], "status": phase_status(con, f["id"], now), "lane": f["lane"],
-         "agente": f["claimed_by"], "branch": f["branch"]}
+         "agent": f["claimed_by"], "branch": f["branch"]}
         for f in _phases(con)
     ]  # fmt: skip
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {
-        "mescladas": f"{sum(1 for f in alive if f['status'] == 'MERGED')}/{len(alive)}",
-        "fases": phases,
+        "merged": f"{sum(1 for f in alive if f['status'] == 'MERGED')}/{len(alive)}",
+        "phases": phases,
     }
 
 
@@ -1038,20 +1069,20 @@ def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None)
         "id": f["id"], "plan": f["plan"], "phase": f["phase"], "title": f["title"],
         "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
         "lane": f["lane"], "touches": json.loads(f["touches"]), "priority": f["priority"],
-        "critical": bool(f["critical"]), "agente": f["claimed_by"],
+        "critical": bool(f["critical"]), "agent": f["claimed_by"],
         "status": phase_status(con, phase_id, now),
-        "bloqueada_por": _pending_blockers(con, phase_id, now),
+        "blocked_by": _pending_blockers(con, phase_id, now),
     }  # fmt: skip
 
 
 def grant_round(
     con: sqlite3.Connection, phase_id: str, n: int = 1, *, config: Config | None = None
 ) -> dict[str, Any]:
-    """The owner allows `n` more returns on the phase (it went over the `max_rodadas` limit)."""
+    """The owner allows `n` more returns on the phase (it went over the `max_rounds` limit)."""
     _phase(con, phase_id)
     con.execute("UPDATE phases SET extra_rounds = extra_rounds + ? WHERE id=?", (n, phase_id))
     f = _phase(con, phase_id)
-    return {"fase": phase_id, "teto": _cfg(config).max_rodadas + f["extra_rounds"]}
+    return {"phase": phase_id, "cap": _cfg(config).max_rounds + f["extra_rounds"]}
 
 
 def abandon(
@@ -1103,7 +1134,7 @@ def abandon(
         con.execute(
             "UPDATE phases SET dropped_at=?, dropped_reason=? WHERE id=?", (now, text, phase_id)
         )
-    return {"fase": phase_id, "status": "DROPPED", "motivo": text}
+    return {"phase": phase_id, "status": "DROPPED", "reason": text}
 
 
 def stats(con: sqlite3.Connection) -> dict[str, Any]:
@@ -1112,28 +1143,28 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
     for r in con.execute("SELECT * FROM reviews ORDER BY id").fetchall():
         a = agents.setdefault(
             r["implemented_by"],
-            {"reviews": 0, "aprovados": 0, "devolvidos": 0, "bloqueados": 0, "fases": set(),
-             "achados": {"BLOQUEANTE": 0, "IMPORTANTE": 0, "MENOR": 0}},
+            {"reviews": 0, "approved": 0, "returned": 0, "blocked": 0, "phases": set(),
+             "findings": {"BLOCKER": 0, "MAJOR": 0, "MINOR": 0}},
         )  # fmt: skip
         a["reviews"] += 1
-        a["fases"].add(r["phase_id"])
+        a["phases"].add(r["phase_id"])
         v = r["verdict"]
-        a["aprovados"] += v in ("approved", "merged")
-        a["devolvidos"] += v == "changes_requested"
-        a["bloqueados"] += v == "blocked"
+        a["approved"] += v in ("approved", "merged")
+        a["returned"] += v == "changes_requested"
+        a["blocked"] += v == "blocked"
         if v == "changes_requested":
             for finding in json.loads(r["findings"] or "[]"):
-                a["achados"][finding_severity(finding)] += 1
+                a["findings"][finding_severity(finding)] += 1
     output: dict[str, Any] = {}
     for name, a in sorted(agents.items()):
-        phases = len(a.pop("fases"))
+        phases = len(a.pop("phases"))
         merged = con.execute(
             "SELECT COUNT(DISTINCT p.id) FROM phases p JOIN reviews r ON r.phase_id=p.id"
             " WHERE r.implemented_by=? AND p.merged_sha IS NOT NULL",
             (name,),
         ).fetchone()[0]
-        by_phase = round(a["devolvidos"] / phases, 2) if phases else 0.0
-        output[name] = {**a, "fases": phases, "mescladas": merged, "devolucoes_por_fase": by_phase}
+        by_phase = round(a["returned"] / phases, 2) if phases else 0.0
+        output[name] = {**a, "phases": phases, "merged": merged, "returns_per_phase": by_phase}
     return output
 
 
@@ -1164,17 +1195,17 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
             ).fetchall()
         ]
         reviews = [
-            {"review": r["id"], "head_sha": r["head_sha"], "autor": r["implemented_by"],
-             "veredito": r["verdict"], "criticidade": r["criticality"]}
+            {"review": r["id"], "head_sha": r["head_sha"], "author": r["implemented_by"],
+             "verdict": r["verdict"], "criticality": _criticality(r["criticality"])}
             for r in con.execute(
                 "SELECT * FROM reviews WHERE phase_id=? ORDER BY id", (f["id"],)
             ).fetchall()
         ]  # fmt: skip
         output.append(
-            {"id": f["id"], "titulo": f["title"], "status": phase_status(con, f["id"], now),
+            {"id": f["id"], "title": f["title"], "status": phase_status(con, f["id"], now),
              "branch": f["branch"], "base_branch": f["base_branch"], "lane": f["lane"],
-             "touches": json.loads(f["touches"]), "bloqueada_por": blocking_ids,
-             "agente": f["claimed_by"], "merged_sha": f["merged_sha"], "reviews": reviews}
+             "touches": json.loads(f["touches"]), "blocked_by": blocking_ids,
+             "agent": f["claimed_by"], "merged_sha": f["merged_sha"], "reviews": reviews}
         )  # fmt: skip
     return output
 
@@ -1183,6 +1214,18 @@ _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
      "priority", "critical", "lane", "touches", "blocked_by", "merged_sha"}
 )  # fmt: skip
+
+
+def seed_phases(document: dict[str, Any]) -> list[dict[str, Any]]:
+    """The phases of a seed JSON document: the `phases` key (the old `fases` is accepted).
+    Writing both is an error, like the other aliases."""
+    if "phases" in document and "fases" in document:
+        raise BifrostError("the seed has both 'phases' and 'fases': write only 'phases'")
+    key = "phases" if "phases" in document else "fases"
+    if key not in document:
+        raise BifrostError("the seed has no 'phases' list")
+    phases: list[dict[str, Any]] = document[key]
+    return phases
 
 
 def seed(
@@ -1217,7 +1260,7 @@ def seed(
         if f.get("merged_sha"):
             mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch)
             marked.append(f["id"])
-    return {"fases": len(phases), "mescladas_verificadas": marked}
+    return {"phases": len(phases), "merged_verified": marked}
 
 
 # ── presence and events ───────────────────────────────────────────────────────────────────────
@@ -1413,7 +1456,7 @@ def agents_online(
             continue
         online.append(
             {"agent": r["agent"], "session": r["session"], "pid": r["pid"], "cwd": r["cwd"],
-             "client": r["client"], "conectado_ha_s": int(now - r["started_at"]),
-             "ultimo_sinal_ha_s": int(now - r["last_seen"])}
+             "client": r["client"], "connected_for_s": int(now - r["started_at"]),
+             "last_seen_ago_s": int(now - r["last_seen"])}
         )  # fmt: skip
     return online

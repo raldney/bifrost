@@ -17,19 +17,48 @@ FILE = Path(".bifrost") / "config.toml"
 # Always critical; the config cannot remove them: editing them changes bifrost's own guards.
 BUILTIN_CRITICAL = (
     FILE.as_posix(),
+    (Path(".bifrost") / "state.jsonl").as_posix(),
+    (Path(".bifrost") / "memory.jsonl").as_posix(),
+    # the names before the English rename: files not migrated yet are still guarded
     (Path(".bifrost") / "estado.jsonl").as_posix(),
     (Path(".bifrost") / "memoria.jsonl").as_posix(),
 )
-DEFAULT_BRANCH_PATTERN = r"feat/[a-z0-9]+-(?P<fase>.+)"
+DEFAULT_BRANCH_PATTERN = r"feat/[a-z0-9]+-(?P<phase>.+)"
+FILES_PLACEHOLDER = "{files}"
+_LEGACY_FILES_PLACEHOLDER = "{arquivos}"
+
+# Old (Portuguese) spelling -> English key. The old one is still read; `legacy_keys` lists it.
+_TOP_ALIASES = {
+    "criticos": "critical_paths",
+    "branches_protegidas": "protected_branches",
+    "integrar": "integration_script",
+    "fichas_glob": "units_glob",
+    "comum": "common_rules",
+    "branch_padrao": "branch_pattern",
+    "limite_agentes": "max_agents",
+    "max_rodadas": "max_rounds",
+    "touches_vazio": "empty_touches",
+}
+_TABLE_ALIASES = {
+    "review_gate": {"comandos": "commands", "extensoes": "extensions"},
+    "merge": {"depois": "after"},
+    "sync": {"destino": "destination", "nome": "name", "intervalo": "interval", "reter": "keep"},
+    "specs": {
+        "proibir_padroes": "forbidden_patterns",
+        "exigir_caminhos_existentes": "required_existing_paths",
+    },
+}
+_FORBIDDEN_ALIASES = {"padrao": "pattern", "motivo": "reason"}
+_EMPTY_TOUCHES_VALUES = {"recusar": "refuse", "livre": "allow"}
 
 
 @dataclass(frozen=True)
 class ReviewGate:
     """Quality gate run by `request_review` over the files the phase changed (`[review_gate]`)."""
 
-    comandos: tuple[str, ...]  # each one must contain {arquivos}
+    commands: tuple[str, ...]  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
-    extensoes: tuple[str, ...] = (".py",)
+    extensions: tuple[str, ...] = (".py",)
     timeout_s: int = 300
 
 
@@ -41,17 +70,17 @@ class MergeCfg:
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
     worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
-    depois: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
+    after: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
 
 
 @dataclass(frozen=True)
 class SyncCfg:
     """`[sync]`: native backup/sync of the state database (see README, "Sync")."""
 
-    destino: str  # "s3://bucket/prefix" or "dir:/absolute/path"
-    nome: str | None = None  # stable repository key at the destination; None = derived
-    intervalo: int = 60  # seconds between automatic pushes when the state changed; 0 = manual only
-    reter: int = 30  # snapshots kept at the destination
+    destination: str  # "s3://bucket/prefix" or "dir:/absolute/path"
+    name: str | None = None  # stable repository key at the destination; None = derived
+    interval: int = 60  # seconds between automatic pushes when the state changed; 0 = manual only
+    keep: int = 30  # snapshots kept at the destination
 
 
 @dataclass(frozen=True)
@@ -69,16 +98,16 @@ class DocsCfg:
 @dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
-    criticos: tuple[str, ...] = ()
-    branches_protegidas: frozenset[str] = frozenset({"main", "master"})
-    integrar: Path | None = None  # integration script, relative to the repo
-    fichas_glob: str = "ut-*.md"
+    critical_paths: tuple[str, ...] = ()
+    protected_branches: frozenset[str] = frozenset({"main", "master"})
+    integration_script: Path | None = None  # integration script, relative to the repo
+    units_glob: str = "ut-*.md"
     specs_glob: str = "SPEC-*.md"
-    comum: Path = Path("_comum.md")  # common execution rules, next to the units
-    branch_padrao: str = DEFAULT_BRANCH_PATTERN  # regex with the `fase` group
-    limite_agentes: int = 3
-    max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
-    touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
+    common_rules: Path = Path("_comum.md")  # common execution rules, next to the units
+    branch_pattern: str = DEFAULT_BRANCH_PATTERN  # regex with the `phase` group
+    max_agents: int = 3
+    max_rounds: int = 3  # returns (changes_requested) per phase before calling the owner
+    empty_touches: str = "refuse"  # phase without `touches`: "refuse" (default) or "allow"
     merge: MergeCfg = MergeCfg()
     review_gate: ReviewGate | None = None  # absent = bifrost runs nothing (it is generic)
     specs: dict[str, Any] = field(
@@ -88,12 +117,12 @@ class Config:
     docs: DocsCfg = DocsCfg()
 
     def is_critical(self, file: str) -> bool:
-        """`criticos`: an item ending in "/" matches everything under the directory; the others,
-        only the file. The built-ins (`.bifrost/*` and the `integrar` script) are added, and the
-        config cannot turn them off."""
-        built_in = BUILTIN_CRITICAL + ((self.integrar.as_posix(),) if self.integrar else ())
-        return file in built_in or any(
-            file.startswith(c) if c.endswith("/") else file == c for c in self.criticos
+        """`critical_paths`: an item ending in "/" matches everything under the directory; the
+        others, only the file. The built-ins (`.bifrost/*` and the `integration_script`) are added,
+        and the config cannot turn them off."""
+        script = (self.integration_script.as_posix(),) if self.integration_script else ()
+        return file in BUILTIN_CRITICAL + script or any(
+            file.startswith(c) if c.endswith("/") else file == c for c in self.critical_paths
         )
 
 
@@ -140,14 +169,25 @@ def _regex(key: str, value: Any) -> str:
         compiled = re.compile(pattern)
     except re.error as e:
         raise ValueError(f"'{key}' is not a valid regex ({e})") from e
+    if "phase" in compiled.groupindex:
+        return pattern
     if "fase" not in compiled.groupindex:
-        raise ValueError(f"'{key}' needs the named group (?P<fase>...), got {pattern!r}")
-    return pattern
+        raise ValueError(f"'{key}' needs the named group (?P<phase>...), got {pattern!r}")
+    return pattern.replace("(?P<fase>", "(?P<phase>")  # the old group name, same meaning
+
+
+def branch_phase(pattern: str, branch: str) -> str | None:
+    """The `phase` group of `pattern` (or the old `fase` one) when the whole branch matches."""
+    m = re.fullmatch(pattern, branch)
+    if m is None:
+        return None
+    return m.group("phase" if "phase" in m.re.groupindex else "fase")
 
 
 def _empty_touches(key: str, value: Any) -> str:
-    if value not in ("recusar", "livre"):
-        raise ValueError(f'\'{key}\' must be "recusar" or "livre", got {value!r}')
+    value = _EMPTY_TOUCHES_VALUES.get(value, value) if isinstance(value, str) else value
+    if value not in ("refuse", "allow"):
+        raise ValueError(f'\'{key}\' must be "refuse" or "allow", got {value!r}')
     return str(value)
 
 
@@ -167,24 +207,25 @@ def _item_set(key: str, value: Any) -> frozenset[str]:
 
 def _review_gate(key: str, value: Any) -> ReviewGate:
     table = _table(key, value)
-    unknown_keys = sorted(set(table) - {"comandos", "cwd", "extensoes", "timeout_s"})
+    unknown_keys = sorted(set(table) - {"commands", "cwd", "extensions", "timeout_s"})
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
-    commands = _items_tuple(f"{key}.comandos", table.get("comandos"))
-    if not commands:
-        raise ValueError(f"'{key}.comandos' must have at least one command")
+    raw_commands = _items_tuple(f"{key}.commands", table.get("commands"))
+    if not raw_commands:
+        raise ValueError(f"'{key}.commands' must have at least one command")
+    commands = tuple(c.replace(_LEGACY_FILES_PLACEHOLDER, FILES_PLACEHOLDER) for c in raw_commands)
     for c in commands:
-        if "{arquivos}" not in c:
-            raise ValueError(f"'{key}.comandos': {c!r} needs the {{arquivos}} placeholder")
+        if FILES_PLACEHOLDER not in c:
+            raise ValueError(f"'{key}.commands': {c!r} needs the {FILES_PLACEHOLDER} placeholder")
     cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
-    ext = _items_tuple(f"{key}.extensoes", table.get("extensoes", [".py"]))
+    ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
     timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
-    return ReviewGate(comandos=commands, cwd=cwd, extensoes=ext, timeout_s=timeout)
+    return ReviewGate(commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout)
 
 
 def _merge(key: str, value: Any) -> MergeCfg:
     t = _table(key, value)
-    unknown_keys = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "depois"})
+    unknown_keys = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "after"})
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     return MergeCfg(
@@ -195,7 +236,7 @@ def _merge(key: str, value: Any) -> MergeCfg:
             str(k): Path(_text(f"{key}.worktrees.{k}", v))
             for k, v in _table(f"{key}.worktrees", t.get("worktrees", {})).items()
         },
-        depois=_items_tuple(f"{key}.depois", t.get("depois", [])),
+        after=_items_tuple(f"{key}.after", t.get("after", [])),
     )
 
 
@@ -230,16 +271,16 @@ def _sync_interval(key: str, value: Any) -> int:
 
 def _sync(key: str, value: Any) -> SyncCfg:
     t = _table(key, value)
-    unknown_keys = sorted(set(t) - {"destino", "nome", "intervalo", "reter"})
+    unknown_keys = sorted(set(t) - {"destination", "name", "interval", "keep"})
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
-    if "destino" not in t:
-        raise ValueError(f"'{key}.destino' is required")
+    if "destination" not in t:
+        raise ValueError(f"'{key}.destination' is required")
     return SyncCfg(
-        destino=_sync_destination(f"{key}.destino", t["destino"]),
-        nome=_sync_name(f"{key}.nome", t["nome"]) if "nome" in t else None,
-        intervalo=_sync_interval(f"{key}.intervalo", t["intervalo"]) if "intervalo" in t else 60,
-        reter=_integer(f"{key}.reter", t["reter"]) if "reter" in t else 30,
+        destination=_sync_destination(f"{key}.destination", t["destination"]),
+        name=_sync_name(f"{key}.name", t["name"]) if "name" in t else None,
+        interval=_sync_interval(f"{key}.interval", t["interval"]) if "interval" in t else 60,
+        keep=_integer(f"{key}.keep", t["keep"]) if "keep" in t else 30,
     )
 
 
@@ -261,16 +302,16 @@ def _docs(key: str, value: Any) -> DocsCfg:
 
 
 _READERS: dict[str, Callable[[str, Any], Any]] = {
-    "criticos": _items_tuple,
-    "branches_protegidas": _item_set,
-    "integrar": _relative_path,
-    "fichas_glob": _text,
+    "critical_paths": _items_tuple,
+    "protected_branches": _item_set,
+    "integration_script": _relative_path,
+    "units_glob": _text,
     "specs_glob": _text,
-    "comum": _relative_path,
-    "branch_padrao": _regex,
-    "limite_agentes": _integer,
-    "max_rodadas": _integer,
-    "touches_vazio": _empty_touches,
+    "common_rules": _relative_path,
+    "branch_pattern": _regex,
+    "max_agents": _integer,
+    "max_rounds": _integer,
+    "empty_touches": _empty_touches,
     "specs": _table,
     "review_gate": _review_gate,
     "merge": _merge,
@@ -279,15 +320,111 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
 }
 
 
+def _rename(
+    table: dict[str, Any],
+    aliases: dict[str, str],
+    where: str,
+    found: list[tuple[str, str]],
+    new_where: str | None = None,
+) -> dict[str, Any]:
+    """Renames the old keys of `table` to the English ones. Both spellings of one key is an error
+    (as in the front matter); every old key used is added to `found` as (old, new)."""
+    output = dict(table)
+    here = where if new_where is None else new_where
+    for old, new in aliases.items():
+        if old not in output:
+            continue
+        if new in output:
+            raise ValueError(
+                f"'{where}{old}' and '{here}{new}' are the same setting: write only '{here}{new}'"
+            )
+        output[new] = output.pop(old)
+        found.append((f"{where}{old}", f"{here}{new}"))
+    return output
+
+
+def _rename_specs(raw: dict[str, Any], found: list[tuple[str, str]]) -> dict[str, Any]:
+    specs = _rename(raw, _TABLE_ALIASES["specs"], "specs.", found)
+    items = specs.get("forbidden_patterns")
+    if isinstance(items, list):
+        renamed: list[Any] = []
+        for item in cast(list[Any], items):
+            renamed.append(
+                _rename(cast(dict[str, Any], item), _FORBIDDEN_ALIASES,
+                        "specs.proibir_padroes.", found, "specs.forbidden_patterns.")
+                if isinstance(item, dict)
+                else item
+            )  # fmt: skip
+        specs["forbidden_patterns"] = renamed
+    return specs
+
+
+def _normalize(raw: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """The TOML with every old key (and old value) replaced by the English one, plus the list of
+    what was replaced, as (old, new)."""
+    found: list[tuple[str, str]] = []
+    output = _rename(raw, _TOP_ALIASES, "", found)
+    for name, aliases in _TABLE_ALIASES.items():
+        value = output.get(name)
+        if not isinstance(value, dict):
+            continue
+        table = cast(dict[str, Any], value)
+        output[name] = (
+            _rename_specs(table, found)
+            if name == "specs"
+            else _rename(table, aliases, f"{name}.", found)
+        )
+    value = output.get("empty_touches")
+    if (
+        isinstance(value, str)
+        and value in _EMPTY_TOUCHES_VALUES
+        and not any(new == "empty_touches" for _, new in found)
+    ):
+        found.append(
+            (f"empty_touches = {value}", f"empty_touches = {_EMPTY_TOUCHES_VALUES[value]}")
+        )
+    pattern = output.get("branch_pattern")
+    if isinstance(pattern, str) and "(?P<fase>" in pattern and "(?P<phase>" not in pattern:
+        found.append(("branch_pattern: (?P<fase>)", "branch_pattern: (?P<phase>)"))
+    gate = output.get("review_gate")
+    if isinstance(gate, dict) and any(
+        isinstance(c, str) and _LEGACY_FILES_PLACEHOLDER in c
+        for c in cast(list[Any], cast(dict[str, Any], gate).get("commands") or [])
+    ):
+        found.append((f"review_gate.commands: {_LEGACY_FILES_PLACEHOLDER}", FILES_PLACEHOLDER))
+    return output, found
+
+
+def _read_toml(file: Path) -> dict[str, Any]:
+    try:
+        return tomllib.loads(file.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError as e:
+        raise BifrostError(f"{file}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+
+
+def legacy_keys(repo: Path) -> list[tuple[str, str]]:
+    """The old (Portuguese) spellings the repository's config still uses, as (old, new), for the
+    `doctor` warning. Never raises: a broken config is reported elsewhere."""
+    file = repo / FILE
+    if not file.is_file():
+        return []
+    try:
+        return _normalize(_read_toml(file))[1]
+    except BifrostError, ValueError, OSError:
+        return []
+
+
 def load(repo: Path) -> Config:
-    """Reads `<repo>/.bifrost/config.toml`; without the file, returns the defaults."""
+    """Reads `<repo>/.bifrost/config.toml`; without the file, returns the defaults. The old
+    (Portuguese) keys and values are accepted as aliases."""
     file = repo / FILE
     if not file.is_file():
         return Config()
+    raw = _read_toml(file)
     try:
-        raw = tomllib.loads(file.read_text(encoding="utf-8"))
-    except tomllib.TOMLDecodeError as e:
-        raise BifrostError(f"{file}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+        raw, _ = _normalize(raw)
+    except ValueError as e:
+        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
     unknown_keys = sorted(set(raw) - set(_READERS))
     if unknown_keys:
         raise BifrostError(

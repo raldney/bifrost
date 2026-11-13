@@ -69,7 +69,7 @@ def test_id_repetido_e_recusado(docs):
 def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, docs):
     units = plan.read_units(docs)
     r = plan.synchronize(con, repo, units, base_branch="integ", plan="docs/plano.md")
-    assert r["fases"] == 3 and sorted(r["novas"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"]
+    assert r["phases"] == 3 and sorted(r["new"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"]
     f = con.execute("SELECT * FROM phases WHERE id='pjc-1.4'").fetchone()
     assert f["lane"] == "C" and f["base_branch"] == "integ" and f["branch"] == "feat/pjc-1-4"
     assert f["touches"] == '["backend/x.py", "backend/y/**"]'
@@ -78,7 +78,7 @@ def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, 
         and str(docs / "_comum.md") in f["instructions"]
     )
     assert core.blockers(con, "pjc-1.4") == ["pjc-0.1"]
-    assert [x["fase"] for x in core.ready_work(con, "g1")["fila"]] == ["pjc-0.1"]
+    assert [x["phase"] for x in core.ready_work(con, "g1")["queue"]] == ["pjc-0.1"]
 
 
 def test_sincronizar_e_idempotente_e_nao_toca_no_estado(con, repo, docs):
@@ -164,7 +164,7 @@ def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
         cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
         == 0
     )
-    assert '"plano_atualizado": true' in capsys.readouterr().out
+    assert '"plan_updated": true' in capsys.readouterr().out
     text = md.read_text()
     assert "⏳ queued" in text and "🔒 waits for 0.1" in text
     assert cli.main([*base, "plan", "show", str(docs)]) == 0
@@ -173,7 +173,7 @@ def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
         cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
         == 0
     )
-    assert '"plano_atualizado": false' in capsys.readouterr().out  # nada mudou
+    assert '"plan_updated": false' in capsys.readouterr().out  # nada mudou
 
 
 def test_fichas_saem_em_ordem_natural_do_id(tmp_path):
@@ -289,12 +289,12 @@ def test_descobrir_specs_acha_as_pastas_de_area_ao_lado_do_plano(tmp_path):
 
 def test_sync_informa_novas_e_atualizadas(con, repo, docs):
     r1 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
-    assert sorted(r1["novas"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"] and r1["atualizadas"] == []
+    assert sorted(r1["new"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"] and r1["updated"] == []
     r2 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
-    assert r2["novas"] == [] and r2["atualizadas"] == []
+    assert r2["new"] == [] and r2["updated"] == []
     unit(docs, "9", id='"pjc-9"', titulo='"Depois, mudado"', depende_de='["pjc-1.4"]', prioridade=3)
     r3 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
-    assert r3["atualizadas"] == ["pjc-9"]
+    assert r3["updated"] == ["pjc-9"]
 
 
 def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
@@ -302,7 +302,7 @@ def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
 
     units = plan.read_units(docs)
     plan.synchronize(con, repo, units, base_branch="integ", plan="p.md")
-    _, r = entregar(con, repo, "g1", "pjc-0.1", config=Config(touches_vazio="livre"))
+    _, r = entregar(con, repo, "g1", "pjc-0.1", config=Config(empty_touches="allow"))
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
     assert "approved" in plan.table(con, units, T0)
@@ -343,7 +343,7 @@ def test_fila_identica_nas_duas_grafias(con, repo, tmp_path):
     assert [replace(f, file=Path()) for f in f_ant] == [replace(f, file=Path()) for f in f_nov]
     plan.synchronize(con, repo, f_ant, base_branch="integ", plan="p.md")
     r = plan.synchronize(con, repo, f_nov, base_branch="integ", plan="p.md")
-    assert r["novas"] == [] and r["atualizadas"] == []
+    assert r["new"] == [] and r["updated"] == []
 
 
 def test_campo_nas_duas_grafias_e_erro(tmp_path):

@@ -63,8 +63,8 @@ def test_cli_liberar_rodada_e_stats(con, repo, tmp_path, capsys, monkeypatch):
     c = core.open_db(db)
     phase(c, "a")
     c.close()
-    assert cli.main(["--repo", str(repo), "liberar-rodada", "a"]) == 0
-    assert '"teto": 4' in capsys.readouterr().out
+    assert cli.main(["--repo", str(repo), "grant-round", "a"]) == 0
+    assert '"cap": 4' in capsys.readouterr().out
     assert cli.main(["--repo", str(repo), "stats"]) == 0
 
 

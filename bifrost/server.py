@@ -3,12 +3,13 @@
 Configured through the MCP client's environment (each agent has its own):
   BIFROST_REPO   path of the target repository (required)
   BIFROST_AGENT  agent id, for example `gemini-1` or `claude-1` (required)
-  BIFROST_DB     database path (optional; default `core.caminho_estado(repo)`)
+  BIFROST_DB     database path (optional; default `core.state_path(repo)`)
   BIFROST_ADMIN  `1` also exposes `upsert_phase` (only for whoever registers phases)
   BIFROST_CLIENT client name (optional, shown in `agents`), for example `gemini-cli`
-  BIFROST_BATIMENTO_S  seconds between heartbeats (default 20)
+  BIFROST_HEARTBEAT_S  seconds between heartbeats (default 20; the old name BIFROST_BATIMENTO_S
+                 still works)
 
-Presence: on startup the server registers the agent's session, beats every BIFROST_BATIMENTO_S and
+Presence: on startup the server registers the agent's session, beats every BIFROST_HEARTBEAT_S and
 unregisters on exit. If the process dies without saying goodbye, the session is considered lost
 (dead pid or 90 s without a signal). `bifrost watch` (CLI) follows these events.
 
@@ -34,7 +35,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import config, core, memory, sync
+from bifrost import config, core, env, memory, sync
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
@@ -55,7 +56,7 @@ def _with_code(code: str, message: str) -> str:
 
 @contextmanager
 def _state() -> Generator[tuple[Connection, Path, str]]:
-    """Opens the agent's state. `ErroBifrost` becomes `ToolError`: in MCP 2.x any other exception
+    """Opens the agent's state. `BifrostError` becomes `ToolError`: in MCP 2.x any other exception
     reaches the client only as "Error executing tool", without the guard's message."""
     con: Connection | None = None
     try:
@@ -78,7 +79,7 @@ def _state() -> Generator[tuple[Connection, Path, str]]:
 
 @contextmanager
 def _read_state() -> Generator[tuple[Connection, Path, str]]:
-    """Like `_estado`, for resources: the refusal becomes `ResourceError` (with the guard's text)
+    """Like `_state`, for resources: the refusal becomes `ResourceError` (with the guard's text)
     instead of `ToolError`, which the SDK would treat as a crash."""
     try:
         with _state() as e:
@@ -98,15 +99,15 @@ async def _heartbeats(db_path: str | Path, session: str, interval_s: float) -> N
 
 
 def _start_sync(repo: Path, db_path: str | Path) -> sync.AutoPusher | None:
-    """Starts the automatic sender when `[sync]` asks for one (`intervalo` > 0). Best effort: a
+    """Starts the automatic sender when `[sync]` asks for one (`interval` > 0). Best effort: a
     broken config or destination is logged, never raised."""
     try:
         cfg = config.load(repo)
-        if cfg.sync is None or cfg.sync.intervalo == 0:
+        if cfg.sync is None or cfg.sync.interval == 0:
             return None
         destination = sync.open_destination(cfg.sync, sync.repo_key(repo, cfg.sync))
         pusher = sync.AutoPusher(
-            Path(db_path), destination, keep=cfg.sync.reter, interval=cfg.sync.intervalo
+            Path(db_path), destination, keep=cfg.sync.keep, interval=cfg.sync.interval
         )
         pusher.start()
         return pusher
@@ -132,7 +133,7 @@ async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
     else:  # a family (`claude-1`): this session takes the lowest free number of the family
         agent, session = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
         os.environ["BIFROST_AGENT"] = agent  # whoami, heartbeats and all tools use this name
-    interval = float(os.environ.get("BIFROST_BATIMENTO_S", "20"))
+    interval = float(env.read("BIFROST_HEARTBEAT_S", "BIFROST_BATIMENTO_S", "20") or "20")
     pusher = _start_sync(Path(repo).resolve(), db_path)
     try:
         async with anyio.create_task_group() as tg:
@@ -192,7 +193,7 @@ def _warn(r: Any) -> Any:
     """Stale-server warning in the return (a dict gets the key, a text gets the note)."""
     if isinstance(r, dict):
         body = cast(dict[str, Any], r)  # tool return: text keys
-        return {**body, "aviso": _RESTART_WARNING}
+        return {**body, "warning": _RESTART_WARNING}
     if isinstance(r, str):
         return f"{r}\n\nWARNING: {_RESTART_WARNING}"
     return r
@@ -230,8 +231,9 @@ def _with_log(server: MCPServer) -> None:
 
 def _annotate(*, read_only: bool = False, idempotent: bool = False, open_world: bool = False,
            destructive: bool = False) -> ToolAnnotations:  # fmt: skip
-    """MCP annotations (hints to the client, not guarantees). `leitura`: writes nothing in bifrost;
-    `destrutiva`: overwrites existing data; `mundo_aberto`: talks to the git remote (fetch)."""
+    """MCP annotations (hints to the client, not guarantees). `read_only`: writes nothing in
+    bifrost; `destructive`: overwrites existing data; `open_world`: talks to the git remote
+    (fetch)."""
     if read_only:
         return ToolAnnotations(read_only_hint=True, open_world_hint=open_world)
     return ToolAnnotations(
@@ -244,7 +246,7 @@ def _annotate(*, read_only: bool = False, idempotent: bool = False, open_world: 
 # pydantic would refuse the value before the core and the error message would change for clients.
 # The real validation stays in the core (second barrier, with the usual text).
 _VERDICT_ENUM: JsonDict = {"enum": [*sorted(core.VERDICTS)]}
-_WAIT_ENUM: JsonDict = {"enum": ["fila", "inbox", "reviews"]}
+_WAIT_ENUM: JsonDict = {"enum": ["queue", "inbox", "reviews"]}
 Verdict = Annotated[str, Field(json_schema_extra=_VERDICT_ENUM)]
 WaitTarget = Annotated[str, Field(json_schema_extra=_WAIT_ENUM)]
 _FINDING: JsonDict = {
@@ -252,7 +254,7 @@ _FINDING: JsonDict = {
     "properties": {
         "file": {"type": "string"}, "line": {"type": "integer"},
         "problem": {"type": "string"}, "expected": {"type": "string"},
-        "severity": {"type": "string", "enum": ["BLOQUEANTE", "IMPORTANTE", "MENOR"]},
+        "severity": {"type": "string", "enum": ["BLOCKER", "MAJOR", "MINOR"]},
     },
     "required": ["file", "line", "problem", "expected"],
 }  # fmt: skip
@@ -260,21 +262,21 @@ Finding = Annotated[dict[str, Any], Field(json_schema_extra=_FINDING)]
 Findings = list[Finding] | None
 
 # Stable-shaped returns become TypedDict: the SDK publishes the `outputSchema` and the returned
-# value is still the same dict. `extra="allow"` keeps extra keys (the stale-server `aviso`, from
-# `_com_log`); without it pydantic would drop them.
+# value is still the same dict. `extra="allow"` keeps extra keys (the stale-server `warning`, from
+# `_with_log`); without it pydantic would drop them.
 _OPEN = ConfigDict(extra="allow")
 
 
 @with_config(_OPEN)
 class Confirmation(TypedDict):
     review: int
-    confirmado: bool
+    confirmed: bool
 
 
 @with_config(_OPEN)
 class Claim(TypedDict):
     review: int
-    assumido_por: str
+    claimed_by: str
 
 
 @with_config(_OPEN)
@@ -284,7 +286,7 @@ class StoredFact(TypedDict):
 
 @with_config(_OPEN)
 class Messages(TypedDict):
-    mensagens: list[dict[str, Any]]
+    messages: list[dict[str, Any]]
 
 
 @with_config(_OPEN)
@@ -299,14 +301,14 @@ class Pending(TypedDict):
 
 @with_config(_OPEN)
 class Result(TypedDict):
-    achou: bool
-    dados: Any
+    found: bool
+    data: Any
 
 
 @with_config(_OPEN)
 class Overview(TypedDict):
-    mescladas: str
-    fases: list[dict[str, Any]]
+    merged: str
+    phases: list[dict[str, Any]]
 
 
 _READ_ONLY = _annotate(read_only=True)
@@ -358,20 +360,20 @@ def _register_implementer(server: MCPServer) -> None:
     def inbox() -> Messages:
         """Verdicts not yet acknowledged. Reading does not remove them; only `ack` does."""
         with _state() as (con, _repo, agent):
-            return {"mensagens": core.inbox(con, agent)}
+            return {"messages": core.inbox(con, agent)}
 
     @server.tool(annotations=_annotate(idempotent=True))
     def ack(review_id: int) -> Confirmation:
         """Acknowledges you read the verdict of one of your reviews."""
         with _state() as (con, _repo, agent):
             core.ack(con, agent, review_id)
-            return {"review": review_id, "confirmado": True}
+            return {"review": review_id, "confirmed": True}
 
     @server.tool(annotations=_READ_ONLY)
     def status() -> Overview:
         """Overview: phases, derived status, lanes and agents."""
         with _state() as (con, _repo, _agent):
-            # core.status returns the keys of `Visao`; the core does not import pydantic to type it
+            # core.status returns the keys of `Overview`; the core does not import pydantic
             return cast(Overview, core.status(con))
 
     @server.tool(annotations=_READ_ONLY)
@@ -389,33 +391,35 @@ def _register_diagnostics(server: MCPServer) -> None:
         (restart the session) and the tools this server exposes."""
         with _state() as (_con, repo, agent):
             return {
-                "agente": agent, "repo": str(repo), "versao": _code_version(),
-                "iniciado_em": time.strftime("%H:%M:%S", time.localtime(_STARTED)),
-                "codigo_mudou": _code_changed(), "ferramentas": sorted(_TOOLS),
+                "agent": agent, "repo": str(repo), "version": _code_version(),
+                "started_at": time.strftime("%H:%M:%S", time.localtime(_STARTED)),
+                "code_changed": _code_changed(), "tools": sorted(_TOOLS),
             }  # fmt: skip
 
     @server.tool(annotations=_READ_ONLY)
     def wait_for(what: WaitTarget, timeout_s: int = 20) -> Result:
-        """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `fila` (new work
-        for me) or `reviews` (a pending review to review). Returns {achou, dados}. If `achou` is
-        false, call again: the limit is short because the MCP client cuts long calls (30 s).
-        Read-only; never renews a claim nor takes anything."""
-        if what not in ("inbox", "fila", "reviews"):
+        """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `queue` (new work
+        for me; the old name `fila` also works) or `reviews` (a pending review to review). Returns
+        {found, data}. If `found` is false, call again: the limit is short because the MCP client
+        cuts long calls (30 s). Read-only; never renews a claim nor takes anything."""
+        if what == "fila":  # the old name of `queue`
+            what = "queue"
+        if what not in ("inbox", "queue", "reviews"):
             raise ToolError(
-                _with_code("PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
+                _with_code("PARAMETER_INVALID", "what must be 'inbox', 'queue' or 'reviews'")
             )
         limit = time.time() + max(1, min(timeout_s, 25))
         with _state() as (con, repo, agent):
-            cfg = config.load(repo) if what == "fila" else None
+            cfg = config.load(repo) if what == "queue" else None
             while True:
                 if what == "inbox":
                     data: Any = core.inbox(con, agent, renew=False)
-                elif what == "fila":
-                    data = core.ready_work(con, agent, renew=False, config=cfg)["fila"]
+                elif what == "queue":
+                    data = core.ready_work(con, agent, renew=False, config=cfg)["queue"]
                 else:
                     data = core.list_pending(con)
                 if data or time.time() >= limit:
-                    return {"achou": bool(data), "dados": data}
+                    return {"found": bool(data), "data": data}
                 time.sleep(2)
 
 
@@ -435,14 +439,14 @@ def _register_read(server: MCPServer) -> None:
             return json.dumps(core.status(con), ensure_ascii=False)
 
     @server.resource("bifrost://queue", mime_type="application/json")
-    def fila_resource() -> str:
+    def queue_resource() -> str:
         """The agent's queue, read-only: renews no claim and takes no phase."""
         with _read_state() as (con, repo, agent):
             queue = core.ready_work(con, agent, renew=False, config=config.load(repo))
             return json.dumps(queue, ensure_ascii=False)
 
     @server.resource("bifrost://phase/{phase_id}", mime_type="application/json")
-    def fase_resource(phase_id: str) -> str:
+    def phase_resource(phase_id: str) -> str:
         """The phase card: scope, instructions, derived status and open dependencies."""
         with _read_state() as (con, _repo, _agent):
             return json.dumps(core.phase_card(con, phase_id), ensure_ascii=False)
@@ -452,7 +456,7 @@ def _register_memory(server: MCPServer) -> None:
     @server.tool(annotations=_annotate(idempotent=True))
     def remember(fact: str, tag: str | None = None) -> StoredFact:
         """Stores a durable project fact (decision, preference, pitfall) for the next sessions.
-        Versioned in `.bifrost/memoria.jsonl`; the same fact said twice is just one."""
+        Versioned in `.bifrost/memory.jsonl`; the same fact said twice is just one."""
         with _state() as (con, repo, agent):
             memory.synchronize(con, repo)
             mid = memory.remember(con, fact, tag=tag, author=agent)
@@ -478,7 +482,7 @@ def _register_reviewer(server: MCPServer) -> None:
         """Claims the review atomically. Refused if the reviewer is the phase's author."""
         with _state() as (con, _repo, agent):
             core.claim_review(con, agent, review_id)
-            return {"review": review_id, "assumido_por": agent}
+            return {"review": review_id, "claimed_by": agent}
 
     @server.tool(annotations=_annotate(open_world=True))  # merged: fetch
     def submit_review(
@@ -523,17 +527,20 @@ def _register_admin(server: MCPServer) -> None:
                 plan_path=plan_path, priority=priority, critical=critical, lane=lane,
                 touches=touches or [], blocked_by=blocked_by or [],
             )  # fmt: skip
-            return {"fase": id}
+            return {"phase": id}
+
+
+def default_log_file(repo: Path) -> Path:
+    """The server's persistent log: next to the state database."""
+    return core.state_path(repo.resolve()).with_name("server.log")
 
 
 def main() -> None:
-    if repo := os.environ.get(
-        "BIFROST_REPO"
-    ):  # persistent log: the server's stderr vanishes inside the session
-        os.environ.setdefault(
-            "BIFROST_LOG_ARQUIVO",
-            str(core.state_path(Path(repo).resolve()).with_name("servidor.log")),
-        )
+    # persistent log: the server's stderr vanishes inside the session
+    if (repo := os.environ.get("BIFROST_REPO")) and not env.read(
+        "BIFROST_LOG_FILE", "BIFROST_LOG_ARQUIVO"
+    ):
+        os.environ["BIFROST_LOG_FILE"] = str(default_log_file(Path(repo)))
     log(f"MCP server started (agent {os.environ.get('BIFROST_AGENT', '?')}, repo {repo})")
     create_server().run("stdio")
 

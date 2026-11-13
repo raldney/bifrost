@@ -69,8 +69,8 @@ def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
     con.close()
 
     async def implementar(s):
-        queue = data(await s.call_tool("ready_work", {}))["fila"]
-        assert [x["fase"] for x in queue] == ["a"]
+        queue = data(await s.call_tool("ready_work", {}))["queue"]
+        assert [x["phase"] for x in queue] == ["a"]
         ini = data(await s.call_tool("start_phase", {"phase_id": "a"}))
         assert ini["env"]["S3_PREFIXO_CHAVES"] == "dev-g1" and ini["touches"] == ["a.txt"]
         commitar(Path(ini["worktree"]), "a.txt")
@@ -93,16 +93,16 @@ def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
             {"review_id": review, "verdict": "blocked", "notes": "falta decidir X"},
         )
 
-    assert data(conversar(repo, db, "c1", revisar))["veredito"] == "blocked"
+    assert data(conversar(repo, db, "c1", revisar))["verdict"] == "blocked"
 
     async def ler(s):
-        msgs = data(await s.call_tool("inbox", {}))["mensagens"]
+        msgs = data(await s.call_tool("inbox", {}))["messages"]
         await s.call_tool("ack", {"review_id": review})
-        after = data(await s.call_tool("inbox", {}))["mensagens"]
+        after = data(await s.call_tool("inbox", {}))["messages"]
         return msgs, after
 
     msgs, after = conversar(repo, db, "g1", ler)
-    assert msgs[0]["veredito"] == "blocked" and after == []
+    assert msgs[0]["verdict"] == "blocked" and after == []
 
 
 def test_trava_do_core_chega_ao_cliente_como_erro_legivel(repo, tmp_path):
@@ -160,9 +160,9 @@ def test_whoami_diz_quem_sou_e_expoe_as_ferramentas(repo, tmp_path):
         return await s.call_tool("whoami", {})
 
     d = data(conversar(repo, tmp_path / "s.db", "g7", roteiro))
-    assert d["agente"] == "g7" and d["repo"] == str(repo)
-    assert {"ready_work", "whoami", "wait_for"} <= set(d["ferramentas"])
-    assert isinstance(d["codigo_mudou"], bool) and d["versao"]
+    assert d["agent"] == "g7" and d["repo"] == str(repo)
+    assert {"ready_work", "whoami", "wait_for"} <= set(d["tools"])
+    assert isinstance(d["code_changed"], bool) and d["version"]
 
 
 def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo, tmp_path):
@@ -172,5 +172,5 @@ def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo
         return ok, " ".join(getattr(c, "text", "") for c in ruim.content)
 
     ok, error = conversar(repo, tmp_path / "s.db", "g7", roteiro)
-    assert data(ok) == {"achou": False, "dados": []}
+    assert data(ok) == {"found": False, "data": []}
     assert "must be 'inbox'" in error

@@ -23,67 +23,67 @@ def escrever(repo: Path, text: str) -> None:
 
 def test_sem_arquivo_valem_os_padroes_genericos(tmp_path):
     c = config.load(tmp_path)
-    assert c.criticos == ()
-    assert c.branches_protegidas == frozenset({"main", "master"})
-    assert c.integrar is None
-    assert (c.fichas_glob, c.specs_glob) == ("ut-*.md", "SPEC-*.md")
-    assert c.limite_agentes == 3 and c.max_rodadas == 3
-    assert c.comum == Path("_comum.md")
-    assert re.fullmatch(c.branch_padrao, "feat/ut-1.4").group("fase") == "1.4"
-    assert re.fullmatch(c.branch_padrao, "feat/t2-a").group("fase") == "a"  # dígito no plano
+    assert c.critical_paths == ()
+    assert c.protected_branches == frozenset({"main", "master"})
+    assert c.integration_script is None
+    assert (c.units_glob, c.specs_glob) == ("ut-*.md", "SPEC-*.md")
+    assert c.max_agents == 3 and c.max_rounds == 3
+    assert c.common_rules == Path("_comum.md")
+    assert re.fullmatch(c.branch_pattern, "feat/ut-1.4").group("phase") == "1.4"
+    assert re.fullmatch(c.branch_pattern, "feat/t2-a").group("phase") == "a"  # dígito no plano
 
 
 def test_le_todas_as_chaves(tmp_path):
     escrever(
         tmp_path,
-        'criticos = ["db/", "Dockerfile"]\nbranches_protegidas = ["trunk"]\n'
-        'integrar = "tools/integrar.sh"\nfichas_glob = "fic-*.md"\nspecs_glob = "S-*.md"\n'
-        'branch_padrao = "wip/(?P<fase>.+)"\nlimite_agentes = 5\nmax_rodadas = 2\n',
+        'critical_paths = ["db/", "Dockerfile"]\nprotected_branches = ["trunk"]\n'
+        'integration_script = "tools/integrar.sh"\nunits_glob = "fic-*.md"\nspecs_glob = "S-*.md"\n'
+        'branch_pattern = "wip/(?P<phase>.+)"\nmax_agents = 5\nmax_rounds = 2\n',
     )
     c = config.load(tmp_path)
-    assert c.criticos == ("db/", "Dockerfile")
-    assert c.branches_protegidas == frozenset({"trunk"})
-    assert c.integrar == Path("tools/integrar.sh")
-    assert (c.fichas_glob, c.specs_glob) == ("fic-*.md", "S-*.md")
-    assert c.branch_padrao == "wip/(?P<fase>.+)"
-    assert (c.limite_agentes, c.max_rodadas) == (5, 2)
+    assert c.critical_paths == ("db/", "Dockerfile")
+    assert c.protected_branches == frozenset({"trunk"})
+    assert c.integration_script == Path("tools/integrar.sh")
+    assert (c.units_glob, c.specs_glob) == ("fic-*.md", "S-*.md")
+    assert c.branch_pattern == "wip/(?P<phase>.+)"
+    assert (c.max_agents, c.max_rounds) == (5, 2)
 
 
 def test_config_e_imutavel():
     with pytest.raises(AttributeError):
-        config.Config().max_rodadas = 9  # type: ignore[misc]
+        config.Config().max_rounds = 9  # type: ignore[misc]
 
 
 @pytest.mark.parametrize(
     ("text", "trecho"),
     [
         ("nada = 1", "nada"),
-        ("limite_agentes = 0", "limite_agentes"),
-        ('limite_agentes = "3"', "limite_agentes"),
-        ("limite_agentes = true", "limite_agentes"),
-        ("max_rodadas = 0", "max_rodadas"),
-        ("max_rodadas = 1.5", "max_rodadas"),
-        ('criticos = "db/"', "criticos"),
-        ("criticos = [1]", "criticos"),
-        ('criticos = ["db/", ""]', "criticos"),
-        ('criticos = ["  "]', "criticos"),
-        ('branches_protegidas = [""]', "branches_protegidas"),
-        ('branches_protegidas = ["main", " "]', "branches_protegidas"),
-        ('branches_protegidas = "main"', "branches_protegidas"),
-        ("branches_protegidas = [2]", "branches_protegidas"),
-        ("integrar = 3", "integrar"),
-        ('integrar = ""', "integrar"),
-        ('integrar = "   "', "integrar"),
-        ('integrar = "/bin/sh"', "integrar"),
-        ('integrar = "tools/../../x.sh"', "integrar"),
-        ('integrar = "../x.sh"', "integrar"),
-        ('comum = "/etc/regras.md"', "comum"),
-        ('comum = "../regras.md"', "comum"),
-        ('comum = ""', "comum"),
-        ("fichas_glob = 1", "fichas_glob"),
+        ("max_agents = 0", "max_agents"),
+        ('max_agents = "3"', "max_agents"),
+        ("max_agents = true", "max_agents"),
+        ("max_rounds = 0", "max_rounds"),
+        ("max_rounds = 1.5", "max_rounds"),
+        ('critical_paths = "db/"', "critical_paths"),
+        ("critical_paths = [1]", "critical_paths"),
+        ('critical_paths = ["db/", ""]', "critical_paths"),
+        ('critical_paths = ["  "]', "critical_paths"),
+        ('protected_branches = [""]', "protected_branches"),
+        ('protected_branches = ["main", " "]', "protected_branches"),
+        ('protected_branches = "main"', "protected_branches"),
+        ("protected_branches = [2]", "protected_branches"),
+        ("integration_script = 3", "integration_script"),
+        ('integration_script = ""', "integration_script"),
+        ('integration_script = "   "', "integration_script"),
+        ('integration_script = "/bin/sh"', "integration_script"),
+        ('integration_script = "tools/../../x.sh"', "integration_script"),
+        ('integration_script = "../x.sh"', "integration_script"),
+        ('common_rules = "/etc/regras.md"', "common_rules"),
+        ('common_rules = "../regras.md"', "common_rules"),
+        ('common_rules = ""', "common_rules"),
+        ("units_glob = 1", "units_glob"),
         ('specs_glob = ""', "specs_glob"),
-        ('branch_padrao = "feat/("', "branch_padrao"),
-        ('branch_padrao = "feat/(.+)"', "fase"),
+        ('branch_pattern = "feat/("', "branch_pattern"),
+        ('branch_pattern = "feat/(.+)"', "phase"),
         ("isto não é toml", "config.toml"),
     ],
 )
@@ -103,7 +103,7 @@ def _criticidade(con, repo, file, cfg):
     data = core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]
     commitar(wt, file)
-    return core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)["criticidade"]
+    return core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)["criticality"]
 
 
 def test_criticos_padrao_vazio_nada_e_critico(con, repo):
@@ -111,11 +111,11 @@ def test_criticos_padrao_vazio_nada_e_critico(con, repo):
 
 
 def test_criticos_configurado_marca_o_prefixo_como_critico(con, repo):
-    assert _criticidade(con, repo, "db/x.sql", config.Config(criticos=("db/",))) == "critica"
+    assert _criticidade(con, repo, "db/x.sql", config.Config(critical_paths=("db/",))) == "critical"
 
 
 def test_criticos_configurado_nao_marca_arquivo_fora_do_prefixo(con, repo):
-    assert _criticidade(con, repo, "src/x.py", config.Config(criticos=("db/",))) == "normal"
+    assert _criticidade(con, repo, "src/x.py", config.Config(critical_paths=("db/",))) == "normal"
 
 
 CRITICOS_DO_EXTRATOR = (
@@ -126,20 +126,20 @@ CRITICOS_DO_EXTRATOR = (
 @pytest.mark.parametrize(
     ("file", "esperada"),
     [
-        ("Dockerfile", "critica"),
+        ("Dockerfile", "critical"),
         ("Dockerfile.dev", "normal"),
         ("sub/Dockerfile", "normal"),
-        ("backend/server.py", "critica"),
+        ("backend/server.py", "critical"),
         ("backend/server.pyc", "normal"),
-        ("backend/migrations/0001.py", "critica"),
-        ("backend/migrations/sub/0002.py", "critica"),
+        ("backend/migrations/0001.py", "critical"),
+        ("backend/migrations/sub/0002.py", "critical"),
         ("backend/migrationsx/a.py", "normal"),
-        (".github/workflows/ci.yml", "critica"),
+        (".github/workflows/ci.yml", "critical"),
         (".github/CODEOWNERS", "normal"),
     ],
 )
 def test_criticos_barra_final_e_prefixo_e_sem_barra_e_arquivo_exato(con, repo, file, esperada):
-    cfg = config.Config(criticos=CRITICOS_DO_EXTRATOR)
+    cfg = config.Config(critical_paths=CRITICOS_DO_EXTRATOR)
     assert _criticidade(con, repo, file, cfg) == esperada
 
 
@@ -151,7 +151,7 @@ def test_branch_protegido_configurado_bloqueia_o_pedido_de_review(con, repo):
     data = core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]
     commitar(wt, "a.txt")
-    cfg = config.Config(branches_protegidas=frozenset({"feat/t-a"}))
+    cfg = config.Config(protected_branches=frozenset({"feat/t-a"}))
     with pytest.raises(BifrostError, match="protected"):
         core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)
 
@@ -171,16 +171,16 @@ def test_branch_fora_da_lista_nao_e_protegido(con, repo):
 def test_limite_agentes_configurado_corta_a_fila(con, repo):
     phase(con, "a")
     phase(con, "b")
-    um = core.ready_work(con, "g1", T0, config=config.Config(limite_agentes=1))
-    assert [x["fase"] for x in um["fila"]] == ["a"]
-    dois = core.ready_work(con, "g1", T0, config=config.Config(limite_agentes=2))
-    assert [x["fase"] for x in dois["fila"]] == ["a", "b"]
+    um = core.ready_work(con, "g1", T0, config=config.Config(max_agents=1))
+    assert [x["phase"] for x in um["queue"]] == ["a"]
+    dois = core.ready_work(con, "g1", T0, config=config.Config(max_agents=2))
+    assert [x["phase"] for x in dois["queue"]] == ["a", "b"]
 
 
 def test_limite_agentes_barra_start_phase_alem_do_teto(con, repo):
     phase(con, "a", touches=["a/**"])
     phase(con, "b", touches=["b/**"])
-    cfg = config.Config(limite_agentes=1)
+    cfg = config.Config(max_agents=1)
     core.start_phase(con, repo, "g1", "a", now=T0, config=cfg)
     with pytest.raises(BifrostError, match="limit of 1 agents"):
         core.start_phase(con, repo, "g2", "b", now=T0, config=cfg)
@@ -203,21 +203,21 @@ def _devolver(con, repo, cfg, rodadas):
 
 
 def test_max_rodadas_configurado_barra_no_teto(con, repo):
-    cfg = config.Config(max_rodadas=1)
+    cfg = config.Config(max_rounds=1)
     wt = _devolver(con, repo, cfg, 1)
     with pytest.raises(BifrostError, match="limit of 1 returns"):
         core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)
 
 
 def test_max_rodadas_abaixo_do_teto_ainda_aceita(con, repo):
-    cfg = config.Config(max_rodadas=2)
+    cfg = config.Config(max_rounds=2)
     wt = _devolver(con, repo, cfg, 1)
     assert core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)["review"]
 
 
 def test_liberar_rodada_soma_ao_max_rodadas_configurado(con):
     phase(con, "a")
-    assert core.grant_round(con, "a", config=config.Config(max_rodadas=5))["teto"] == 6
+    assert core.grant_round(con, "a", config=config.Config(max_rounds=5))["cap"] == 6
 
 
 # ── fichas_glob e specs_glob ────────────────────────────────────────────────────────────────
@@ -230,7 +230,7 @@ def _ficha(folder: Path, name: str, id_: str) -> None:
 def test_fichas_glob_configurado_escolhe_os_arquivos(tmp_path):
     _ficha(tmp_path, "fic-1.md", "p-1")
     _ficha(tmp_path, "ut-2.md", "p-2")
-    cfg = config.Config(fichas_glob="fic-*.md")
+    cfg = config.Config(units_glob="fic-*.md")
     assert [f.id for f in plan.read_units(tmp_path, config=cfg)] == ["p-1"]
     assert [f.id for f in plan.read_units(tmp_path)] == ["p-2"]
 
@@ -257,7 +257,7 @@ def test_descobrir_specs_usa_o_specs_glob(tmp_path):
 
 def test_comum_configurado_vira_o_arquivo_de_regras_da_instrucao(con, repo, tmp_path):
     _ficha(tmp_path, "ut-1.md", "p-1")
-    cfg = config.Config(comum=Path("regras.md"))
+    cfg = config.Config(common_rules=Path("regras.md"))
     plan.synchronize(
         con,
         repo,
@@ -275,7 +275,7 @@ def test_cli_plan_sync_usa_o_comum_da_config(repo, tmp_path, monkeypatch):
     folder = repo / "unidades"
     folder.mkdir()
     _ficha(folder, "ut-1.md", "p-1")
-    escrever(repo, 'comum = "regras.md"\n')
+    escrever(repo, 'common_rules = "regras.md"\n')
     assert (
         cli.main(["--repo", str(repo), "plan", "sync", str(folder), "--base-branch", "integ"]) == 0
     )
@@ -285,7 +285,7 @@ def test_cli_plan_sync_usa_o_comum_da_config(repo, tmp_path, monkeypatch):
 
 
 def test_erro_de_plano_vazio_cita_o_glob_configurado(con, repo):
-    cfg = config.Config(fichas_glob="fic-*.md")
+    cfg = config.Config(units_glob="fic-*.md")
     with pytest.raises(BifrostError, match=re.escape("fic-*.md")):
         plan.synchronize(con, repo, [], base_branch="integ", plan="p", config=cfg)
 
@@ -338,30 +338,30 @@ def test_merge_sem_integrar_e_nativo_e_explica_o_checkout_de_integracao(
 def test_merge_com_integrar_configurado_roda_o_script_com_o_contrato(repo, tmp_path, monkeypatch):
     rid = _aprovada(repo, tmp_path, monkeypatch)
     _script(repo, "meu.sh")
-    escrever(repo, 'integrar = "meu.sh"\n')
-    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "msg"]) == 0
+    escrever(repo, 'integration_script = "meu.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--message", "msg"]) == 0
     assert (repo / "saida.txt").read_text() == f"a|{rid}|msg"
 
 
 def test_merge_com_script_na_linha_de_comando_dispensa_a_config(repo, tmp_path, monkeypatch):
     rid = _aprovada(repo, tmp_path, monkeypatch)
     s = _script(repo)
-    assert cli.main(["--repo", str(repo), "merge", "a", "--script", str(s), "--mensagem", "m"]) == 0
+    assert cli.main(["--repo", str(repo), "merge", "a", "--script", str(s), "--message", "m"]) == 0
     assert (repo / "saida.txt").read_text() == f"a|{rid}|m"
 
 
 def test_merge_branch_fora_do_padrao_configurado_cita_o_padrao(repo, tmp_path, monkeypatch, capsys):
     _aprovada(repo, tmp_path, monkeypatch)
-    escrever(repo, 'branch_padrao = "wip/(?P<fase>.+)"\nintegrar = "x.sh"\n')
+    escrever(repo, 'branch_pattern = "wip/(?P<phase>.+)"\nintegration_script = "x.sh"\n')
     assert cli.main(["--repo", str(repo), "merge", "a"]) == 1
-    assert "wip/(?P<fase>.+)" in capsys.readouterr().err
+    assert "wip/(?P<phase>.+)" in capsys.readouterr().err
 
 
 def test_merge_extrai_o_sufixo_pelo_grupo_fase_configurado(repo, tmp_path, monkeypatch):
     rid = _aprovada(repo, tmp_path, monkeypatch)
     _script(repo)
-    escrever(repo, 'branch_padrao = "feat/t-(?P<fase>.+)"\nintegrar = "integrar.sh"\n')
-    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 0
+    escrever(repo, 'branch_pattern = "feat/t-(?P<phase>.+)"\nintegration_script = "integrar.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--message", "m"]) == 0
     assert (repo / "saida.txt").read_text() == f"a|{rid}|m"
 
 
@@ -383,8 +383,8 @@ def test_merge_branch_padrao_aceita_digito_no_plano(repo, tmp_path, monkeypatch)
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
     con.close()
     _script(repo)
-    escrever(repo, 'integrar = "integrar.sh"\n')
-    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 0
+    escrever(repo, 'integration_script = "integrar.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--message", "m"]) == 0
     assert (repo / "saida.txt").read_text().startswith("a|")
 
 
@@ -400,10 +400,10 @@ def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, m
     outside.mkdir()
     target = _script(outside)
     (repo / "link.sh").symlink_to(target)
-    escrever(repo, 'integrar = "link.sh"\n')
-    assert cli.main(["--repo", str(repo), "merge", "a", "--mensagem", "m"]) == 1
+    escrever(repo, 'integration_script = "link.sh"\n')
+    assert cli.main(["--repo", str(repo), "merge", "a", "--message", "m"]) == 1
     err = capsys.readouterr().err
-    assert "integrar" in err and "outside the repository" in err
+    assert "integration_script" in err and "outside the repository" in err
     assert not (outside / "saida.txt").exists() and not (repo / "saida.txt").exists()
 
 
@@ -414,22 +414,22 @@ def test_merge_recusa_integrar_que_e_symlink_para_fora_do_repo(repo, tmp_path, m
     "file", [".bifrost/config.toml", ".bifrost/estado.jsonl", ".bifrost/memoria.jsonl"]
 )
 def test_arquivos_do_bifrost_sao_criticos_mesmo_sem_criticos_no_config(con, repo, file):
-    assert _criticidade(con, repo, file, config.Config(criticos=())) == "critica"
+    assert _criticidade(con, repo, file, config.Config(critical_paths=())) == "critical"
 
 
 def test_script_integrar_e_critico_mesmo_sem_criticos_no_config(con, repo):
-    cfg = config.Config(integrar=Path("bin/integrar.sh"))
-    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critica"
+    cfg = config.Config(integration_script=Path("bin/integrar.sh"))
+    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critical"
 
 
 def test_integrar_com_prefixo_ponto_barra_continua_critico(con, repo, tmp_path):
-    escrever(tmp_path, 'integrar = "./bin/integrar.sh"\n')
+    escrever(tmp_path, 'integration_script = "./bin/integrar.sh"\n')
     cfg = config.load(tmp_path)
-    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critica"
+    assert _criticidade(con, repo, "bin/integrar.sh", cfg) == "critical"
 
 
 def test_outro_script_nao_e_critico_so_porque_integrar_existe(con, repo):
-    cfg = config.Config(integrar=Path("bin/integrar.sh"))
+    cfg = config.Config(integration_script=Path("bin/integrar.sh"))
     assert _criticidade(con, repo, "bin/outro.sh", cfg) == "normal"
 
 
@@ -438,13 +438,13 @@ def test_arquivo_comum_continua_normal(con, repo):
 
 
 def test_embutidos_somam_aos_criticos_configurados(con, repo):
-    cfg = config.Config(criticos=("Dockerfile",))
-    assert _criticidade(con, repo, ".bifrost/config.toml", cfg) == "critica"
+    cfg = config.Config(critical_paths=("Dockerfile",))
+    assert _criticidade(con, repo, ".bifrost/config.toml", cfg) == "critical"
 
 
 def test_criticos_configurados_continuam_valendo_com_embutidos(con, repo):
-    cfg = config.Config(criticos=("Dockerfile",))
-    assert _criticidade(con, repo, "Dockerfile", cfg) == "critica"
+    cfg = config.Config(critical_paths=("Dockerfile",))
+    assert _criticidade(con, repo, "Dockerfile", cfg) == "critical"
 
 
 def test_arquivo_parecido_com_embutido_nao_e_critico(con, repo):

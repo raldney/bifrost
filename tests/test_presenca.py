@@ -26,7 +26,7 @@ def pid_morto() -> int:
 def test_agente_conectado_aparece_online_e_some_ao_desconectar(con):
     s = core.agent_connect(con, "gemini-1", pid=os.getpid(), cwd="/x", client="gemini-cli", now=T0)
     on = core.agents_online(con, T0 + 5)
-    assert [(a["agent"], a["client"], a["ultimo_sinal_ha_s"]) for a in on] == [
+    assert [(a["agent"], a["client"], a["last_seen_ago_s"]) for a in on] == [
         ("gemini-1", "gemini-cli", 5)
     ]
     core.agent_disconnect(con, s, T0 + 10)
@@ -97,7 +97,7 @@ def test_cli_agents_e_watch_com_notificacao(repo, tmp_path, capsys, monkeypatch)
 
     warnings: list[tuple[str, str]] = []
     monkeypatch.setattr(cli, "_notify", lambda t, x: warnings.append((t, x)))
-    assert cli.main([*base, "watch", "--desde", "0", "--uma-vez", "--notify"]) == 0
+    assert cli.main([*base, "watch", "--since", "0", "--once", "--notify"]) == 0
     assert "gemini-1 connected" in capsys.readouterr().out
     assert warnings == [("bifrost", "gemini-1 connected")]
 
@@ -107,7 +107,7 @@ def test_cli_watch_sem_desde_so_mostra_o_que_vier_depois(repo, tmp_path, capsys)
     con = core.open_db(db)
     core.agent_connect(con, "velho", pid=os.getpid())
     con.close()
-    assert cli.main(["--repo", str(repo), "--db", str(db), "watch", "--uma-vez"]) == 0
+    assert cli.main(["--repo", str(repo), "--db", str(db), "watch", "--once"]) == 0
     assert capsys.readouterr().out == ""
 
 
@@ -117,7 +117,7 @@ def test_cli_watch_sem_desde_so_mostra_o_que_vier_depois(repo, tmp_path, capsys)
 def test_servidor_registra_a_sessao_ao_subir_e_encerra_ao_sair(repo, tmp_path):
     db = tmp_path / "s.db"
     env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "gemini-1",
-           "BIFROST_CLIENT": "teste", "BIFROST_BATIMENTO_S": "0.2"}  # fmt: skip
+           "BIFROST_CLIENT": "teste", "BIFROST_HEARTBEAT_S": "0.2"}  # fmt: skip
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
@@ -205,16 +205,16 @@ def test_wait_reviews_volta_na_hora_se_ja_ha_review_pendente(repo, tmp_path, cap
     db, con, r = _db_com_review(repo, tmp_path)
     con.close()
     base = ["--repo", str(repo), "--db", str(db)]
-    assert cli.main([*base, "wait", "--reviews", "--timeout", "5", "--intervalo", "0.1"]) == 0
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "5", "--interval", "0.1"]) == 0
     output = capsys.readouterr().out
-    assert '"reviews_pendentes"' in output and f'"review": {r["review"]}' in output
+    assert '"pending_reviews"' in output and f'"review": {r["review"]}' in output
 
 
 def test_wait_sem_nada_esgota_o_tempo_com_saida_2(repo, tmp_path, capsys):
     db = tmp_path / "s.db"
     core.open_db(db).close()
     base = ["--repo", str(repo), "--db", str(db)]
-    assert cli.main([*base, "wait", "--reviews", "--timeout", "0.3", "--intervalo", "0.1"]) == 2
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "0.3", "--interval", "0.1"]) == 2
     assert "timed out" in capsys.readouterr().err
 
 
@@ -242,7 +242,7 @@ def test_wait_acorda_quando_o_review_chega_durante_a_espera(repo, tmp_path, caps
     fio = threading.Thread(target=liberar)
     fio.start()
     start = time.time()
-    assert cli.main([*base, "wait", "--reviews", "--timeout", "10", "--intervalo", "0.1"]) == 0
+    assert cli.main([*base, "wait", "--reviews", "--timeout", "10", "--interval", "0.1"]) == 0
     fio.join()
     assert 0.3 < time.time() - start < 5  # esperou a liberação e acordou logo depois
     con.close()
@@ -264,7 +264,7 @@ def test_wait_inbox_espera_veredito_sem_renovar_a_reserva_do_agente(repo, tmp_pa
     assert before > time.time()  # a reserva ainda vale, então uma renovação indevida apareceria
     con.close()
     base = ["--repo", str(repo), "--db", str(db)]
-    assert cli.main([*base, "wait", "--inbox", "g1", "--timeout", "5", "--intervalo", "0.1"]) == 0
+    assert cli.main([*base, "wait", "--inbox", "g1", "--timeout", "5", "--interval", "0.1"]) == 0
     assert '"blocked"' in capsys.readouterr().out
     con = core.open_db(db)
     after = con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0]
@@ -292,10 +292,10 @@ def test_wait_ready_acorda_quando_surge_trabalho_novo_e_nao_renova_reserva(repo,
     fio = threading.Thread(target=liberar)
     fio.start()
     start = time.time()
-    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "10", "--intervalo", "0.1"]) == 0
+    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "10", "--interval", "0.1"]) == 0
     fio.join()
     assert 0.3 < time.time() - start < 5
-    assert '"fase": "b"' in capsys.readouterr().out
+    assert '"phase": "b"' in capsys.readouterr().out
     assert con.execute("SELECT lease_until FROM phases WHERE id='a'").fetchone()[0] == before
     con.close()
 
@@ -304,7 +304,7 @@ def test_wait_ready_sem_trabalho_esgota_o_tempo(repo, tmp_path, capsys):
     db = tmp_path / "s.db"
     core.open_db(db).close()
     base = ["--repo", str(repo), "--db", str(db)]
-    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "0.3", "--intervalo", "0.1"]) == 2
+    assert cli.main([*base, "wait", "--ready", "g1", "--timeout", "0.3", "--interval", "0.1"]) == 2
 
 
 def test_batimento_mantem_a_reserva_da_fase_de_quem_esta_vivo_mesmo_sem_chamar_ferramenta(
@@ -353,9 +353,7 @@ def test_watch_imprime_uma_linha_por_evento_no_formato_hora_agente_verbo(repo, t
     core._event(con, "review_decided", "c1", "a", verdict="approved")  # pyright: ignore[reportPrivateUsage]
     core._event(con, "merge_confirmed", "dono", "a", review=3, tty=True)  # pyright: ignore[reportPrivateUsage]
     con.close()
-    assert (
-        cli.main(["--repo", str(repo), "--db", str(db), "watch", "--desde", "0", "--uma-vez"]) == 0
-    )
+    assert cli.main(["--repo", str(repo), "--db", str(db), "watch", "--since", "0", "--once"]) == 0
     lines = [ln.split("  ", 1)[1] for ln in capsys.readouterr().out.splitlines()]
     assert lines == [
         "g1 connected",

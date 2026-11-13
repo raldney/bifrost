@@ -55,10 +55,10 @@ def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado,
     hook = py(
         tmp_path, "h.py",
         f"import os;open(r'{after}','w').write('|'.join(os.environ[k] for k in "
-        "('BIFROST_FASE','BIFROST_BRANCH','BIFROST_BASE_BRANCH','BIFROST_REVIEW')))",
+        "('BIFROST_PHASE','BIFROST_FASE','BIFROST_BRANCH','BIFROST_BASE_BRANCH','BIFROST_REVIEW')))",
     )  # fmt: skip
     r = merge_phase(
-        con, repo, cfg(integration_checkout, checks=(checks,), depois=(hook,)), "cancel-1.1"
+        con, repo, cfg(integration_checkout, checks=(checks,), after=(hook,)), "cancel-1.1"
     )
     assert r["merge"] == "ok"
     head = git(wt, "rev-parse", "HEAD")
@@ -68,7 +68,8 @@ def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado,
     assert core.phase_status(con, "cancel-1.1") == "MERGED"
     assert con.execute("SELECT merged_sha FROM phases").fetchone()[0] == head
     assert mark.read_text() == str(wt.resolve())  # checks rodam no worktree DA FASE
-    assert after.read_text() == f"cancel-1.1|{BRANCH}|staging|{review}"
+    # the hook gets the new variable name and the old one (hooks written before the rename)
+    assert after.read_text() == f"cancel-1.1|cancel-1.1|{BRANCH}|staging|{review}"
 
 
 def test_recusa_se_o_head_da_branch_diverge_do_review_aprovado(montado, repo):
@@ -128,7 +129,7 @@ def test_cli_sem_script_usa_o_merge_nativo(montado, repo, tmp_path, monkeypatch)
     con.close()
     (repo / ".bifrost").mkdir(exist_ok=True)
     (repo / ".bifrost" / "config.toml").write_text(
-        'branch_padrao = "wip/(?P<fase>.+)"\n[merge]\n'
+        'branch_pattern = "wip/(?P<phase>.+)"\n[merge]\n'
         f'worktree = "{integration_checkout}"\nchecks = []\n'
     )
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
@@ -180,7 +181,7 @@ def test_doctor_reparar_pela_cli_de_ponta_a_ponta(montado, repo, capsys):
     con.close()
     assert rodar(repo, db, "doctor") == 1
     assert "open reviews" in capsys.readouterr().out
-    rodar(repo, db, "doctor", "--reparar")
+    rodar(repo, db, "doctor", "--repair")
     assert "marked SUPERSEDED" in capsys.readouterr().out
     c = core.open_db(db)
     assert core.phases_with_duplicate_review(c) == {}

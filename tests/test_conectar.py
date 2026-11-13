@@ -226,7 +226,7 @@ def test_comandos_acham_o_repositorio_pelo_diretorio_atual_mesmo_num_worktree(
     monkeypatch.chdir(repo / ".claude/worktrees/feat-t-a")
     monkeypatch.delenv("BIFROST_REPO", raising=False)
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
-    assert cli.main(["wait", "--reviews", "--timeout", "0.2", "--intervalo", "0.05"]) == 2
+    assert cli.main(["wait", "--reviews", "--timeout", "0.2", "--interval", "0.05"]) == 2
     assert "timed out" in capsys.readouterr().err  # chegou ao banco do repositório certo
 
 

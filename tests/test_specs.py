@@ -46,11 +46,11 @@ def units(repo: Path) -> Path:
     return d
 
 
-def problems(rel: specs.Report, level: str = "erro") -> list[specs.Problem]:
+def problems(rel: specs.Report, level: str = "error") -> list[specs.Problem]:
     return [p for p in rel.problems if p.level == level]
 
 
-def unico(rel: specs.Report, level: str = "erro") -> specs.Problem:
+def unico(rel: specs.Report, level: str = "error") -> specs.Problem:
     findings = problems(rel, level)
     assert len(findings) == 1, rel.problems
     return findings[0]
@@ -179,7 +179,7 @@ def test_toca_sobreposto_na_mesma_raia_sem_dependencia_avisa(repo, units):
     unit(units, "c", 'id = "t-c"\ntitulo = "C"\nraia = "R"\ntoca = ["src/*.py"]')
     rel = specs.verify(repo, units)
     assert rel.code() == 0
-    p = unico(rel, "aviso")
+    p = unico(rel, "warning")
     assert p.field_name == "toca"
     assert "t-a" in p.message and "t-c" in p.message and "src/a.py" in p.message
 
@@ -188,19 +188,21 @@ def test_toca_sobreposto_com_dependencia_indireta_nao_avisa(repo, units):
     # t-c depends on t-b, which depends on t-a: they never run together, so there is no conflict
     unit(units, "c", 'id = "t-c"\ntitulo = "C"\nraia = "R"\ndepende_de = ["t-b"]\n'
           'toca = ["src/a.py"]')  # fmt: skip
-    assert problems(specs.verify(repo, units), "aviso") == []
+    assert problems(specs.verify(repo, units), "warning") == []
 
 
 def test_toca_sobreposto_em_raias_diferentes_nao_avisa(repo, units):
     unit(units, "c", 'id = "t-c"\ntitulo = "C"\nraia = "S"\ntoca = ["src/a.py"]')
-    assert problems(specs.verify(repo, units), "aviso") == []
+    assert problems(specs.verify(repo, units), "warning") == []
 
 
 def test_proibir_padroes_acha_o_texto_proibido(repo, units):
-    config(repo, '[[specs.proibir_padroes]]\npadrao = "TODO"\nmotivo = "feche antes de fundir"\n')
+    config(
+        repo, '[[specs.forbidden_patterns]]\npattern = "TODO"\nreason = "feche antes de fundir"\n'
+    )
     unit(units, "c", 'id = "t-c"\ntitulo = "C"', body="Falta fazer o TODO aqui.\n")
     p = unico(specs.verify(repo, units))
-    assert (p.file, p.field_name) == ("ut-c.md", "texto")
+    assert (p.file, p.field_name) == ("ut-c.md", "text")
     assert "'TODO'" in p.message and "feche antes de fundir" in p.message
 
 
@@ -210,15 +212,15 @@ def test_sem_config_nenhuma_regra_configuravel_roda(repo, units):
 
 
 def test_exigir_caminhos_acha_caminho_que_nao_existe(repo, units):
-    config(repo, "[specs]\nexigir_caminhos_existentes = '`(src/[\\w./-]+)`'\n")
+    config(repo, "[specs]\nrequired_existing_paths = '`(src/[\\w./-]+)`'\n")
     unit(units, "c", 'id = "t-c"\ntitulo = "C"', body="Veja `src/sumiu.py`.\n")
     p = unico(specs.verify(repo, units))
-    assert (p.file, p.field_name) == ("ut-c.md", "texto")
+    assert (p.file, p.field_name) == ("ut-c.md", "text")
     assert "src/sumiu.py" in p.message
 
 
 def test_exigir_caminhos_aceita_o_que_existe_ou_esta_no_toca(repo, units):
-    config(repo, "[specs]\nexigir_caminhos_existentes = '`(src/[\\w./-]+)`'\n")
+    config(repo, "[specs]\nrequired_existing_paths = '`(src/[\\w./-]+)`'\n")
     unit(
         units, "c", 'id = "t-c"\ntitulo = "C"\ntoca = ["src/novo/*.py"]',
         body="Use `src/a.py` e crie `src/novo/x.py`.\n",
@@ -227,13 +229,13 @@ def test_exigir_caminhos_aceita_o_que_existe_ou_esta_no_toca(repo, units):
 
 
 def test_config_com_regex_invalida_e_erro_de_configuracao(repo, units):
-    config(repo, '[[specs.proibir_padroes]]\npadrao = "("\nmotivo = "x"\n')
-    with pytest.raises(BifrostError, match="proibir_padroes"):
+    config(repo, '[[specs.forbidden_patterns]]\npattern = "("\nreason = "x"\n')
+    with pytest.raises(BifrostError, match="forbidden_patterns"):
         specs.verify(repo, units)
 
 
 def test_config_com_caminhos_sem_grupo_de_captura(repo, units):
-    config(repo, '[specs]\nexigir_caminhos_existentes = "src/\\\\w+"\n')
+    config(repo, '[specs]\nrequired_existing_paths = "src/\\\\w+"\n')
     with pytest.raises(BifrostError, match="exactly one capture group"):
         specs.verify(repo, units)
 
@@ -247,12 +249,12 @@ def test_config_toml_invalido(repo, units):
 def test_json_traz_os_mesmos_dados(repo, units):
     unit(units, "c", 'id = "t-c"')
     data = specs.to_json(specs.verify(repo, units))
-    assert data["specs"] == 3 and data["erros"] == 1 and data["avisos"] == 0
-    (finding,) = data["problemas"]
-    assert {k: finding[k] for k in ("nivel", "arquivo", "campo")} == {
-        "nivel": "erro", "arquivo": "ut-c.md", "campo": "title",
+    assert data["specs"] == 3 and data["errors"] == 1 and data["warnings"] == 0
+    (finding,) = data["problems"]
+    assert {k: finding[k] for k in ("level", "file", "field")} == {
+        "level": "error", "file": "ut-c.md", "field": "title",
     }  # fmt: skip
-    assert "ut-c.md" in finding["mensagem"] and "title" in finding["mensagem"]
+    assert "ut-c.md" in finding["message"] and "title" in finding["message"]
 
 
 def test_cli_sai_1_com_erro_e_mostra_o_resumo(repo, units, capsys):
@@ -274,7 +276,7 @@ def test_cli_sai_0_com_so_aviso(repo, units, capsys):
 def test_cli_json_e_codigo_de_saida(repo, units, capsys):
     assert cli.main(["--repo", str(repo), "specs", "check", str(units), "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "specs": 2, "erros": 0, "avisos": 0, "problemas": [],
+        "specs": 2, "errors": 0, "warnings": 0, "problems": [],
     }  # fmt: skip
 
 
@@ -296,8 +298,8 @@ def test_subcomando_specs_aparece_no_help(capsys):
 
 def test_toca_sobreposto_ignora_unidade_ja_mesclada(repo, units):
     unit(units, "c", 'id = "t-c"\ntitulo = "C"\nraia = "R"\ntoca = ["src/*.py"]')
-    assert len(problems(specs.verify(repo, units), "aviso")) == 1
-    assert problems(specs.verify(repo, units, merged={"t-a"}), "aviso") == []
+    assert len(problems(specs.verify(repo, units), "warning")) == 1
+    assert problems(specs.verify(repo, units, merged={"t-a"}), "warning") == []
 
 
 def test_mesclada_nao_esconde_erro_de_outra_regra(repo, units):
@@ -363,7 +365,7 @@ def test_ciclo_e_conflito_de_toca_com_chaves_em_ingles(repo):
     unit(d, "d", 'id = "t-d"\ntitle = "D"\nlane = "R"\ntouches = ["src/a.py"]')
     rel = specs.verify(repo, d)
     assert "forms a cycle" in unico(rel).message
-    assert "conflicts with t-d" in unico(rel, "aviso").message
+    assert "conflicts with t-d" in unico(rel, "warning").message
 
 
 def test_campos_do_padrao_nao_sao_desconhecidos(repo, units):

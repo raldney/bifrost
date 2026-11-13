@@ -139,6 +139,6 @@ def test_servidor_aloca_o_numero_e_exporta_o_nome_da_sessao(repo, tmp_path):
             return (await s.call_tool("whoami", {})).structured_content
 
     who = asyncio.run(roteiro())
-    assert who["agente"] == "claude-2"  # whoami usa o nome alocado, não o valor do ambiente
+    assert who["agent"] == "claude-2"  # whoami usa o nome alocado, não o valor do ambiente
     assert [a["agent"] for a in core.agents_online(con)] == ["claude-1"]  # a de -2 saiu ao sair
     assert [e["agent"] for e in eventos(con, "agent_connected")] == ["claude-1", "claude-2"]

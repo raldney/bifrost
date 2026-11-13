@@ -58,7 +58,7 @@ def test_touches_vazio_recusa_por_padrao_e_livre_libera(con, repo):
     _stage(wt_b, "qualquer.txt")
     with pytest.raises(BifrostError, match="touches"):
         guard.verify(con, wt_b, Config())
-    guard.verify(con, wt_b, Config(touches_vazio="livre"))
+    guard.verify(con, wt_b, Config(empty_touches="allow"))
 
 
 def test_nome_com_espaco_e_acento(con, wt):

@@ -32,7 +32,7 @@ STATUS: dict[str, tuple[str, ...]] = {
     "session": (),
 }
 _OPEN_STATUSES = ("draft", "active")
-_TEXTS = ("id", "title", "kind", "status", "owner", "area", "lane", "plan", "branch", "plano")
+_TEXTS = ("id", "title", "kind", "status", "owner", "area", "lane", "plan", "branch", "plan_file")
 _LISTS = ("depends_on", "absorbs", "touches")
 _DATES = ("created_at", "updated_at")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -47,7 +47,7 @@ _INFERENCE_ORDER = ("unit", "spec", "decision", "runbook", "plan")  # plans last
 
 @dataclass(frozen=True, slots=True)
 class Finding:
-    level: str  # "erro" or "aviso"
+    level: str  # "error" or "warning"
     path: str
     field_name: str
     rule: str
@@ -56,16 +56,16 @@ class Finding:
 
 @dataclass(frozen=True, slots=True)
 class Report:
-    documentos: dict[str, int]
+    documents: dict[str, int]
     findings: tuple[Finding, ...]
 
     @property
     def errors(self) -> int:
-        return sum(a.level == "erro" for a in self.findings)
+        return sum(a.level == "error" for a in self.findings)
 
     @property
     def warnings(self) -> int:
-        return sum(a.level == "aviso" for a in self.findings)
+        return sum(a.level == "warning" for a in self.findings)
 
     def code(self, *, strict: bool = False) -> int:
         return 1 if self.errors or (strict and self.warnings) else 0
@@ -96,10 +96,10 @@ class _Findings:
         self.items: list[Finding] = []
 
     def error(self, d: _Doc, field_name: str, rule: str, msg: str) -> None:
-        self.items.append(Finding("erro", d.rel, field_name, rule, msg))
+        self.items.append(Finding("error", d.rel, field_name, rule, msg))
 
     def warning(self, d: _Doc, field_name: str, rule: str, msg: str) -> None:
-        self.items.append(Finding("aviso", d.rel, field_name, rule, msg))
+        self.items.append(Finding("warning", d.rel, field_name, rule, msg))
 
 
 def _relative(repo: Path, file: Path) -> str:
@@ -118,7 +118,7 @@ def _globs_by_kind(cfg: config_module.DocsCfg) -> dict[str, tuple[str, ...]]:
 
 def _infer(rel: str, cfg: config_module.Config) -> str | None:
     name = Path(rel).name
-    if fnmatch.fnmatchcase(name, cfg.fichas_glob):
+    if fnmatch.fnmatchcase(name, cfg.units_glob):
         return "unit"
     if fnmatch.fnmatchcase(name, cfg.specs_glob):
         return "spec"
@@ -180,7 +180,7 @@ def _str_list(d: _Doc, field_name: str) -> list[str]:
 def _type_ok(field_name: str, value: object) -> bool:
     if field_name == "priority":
         return isinstance(value, int) and not isinstance(value, bool)
-    if field_name == "critica":
+    if field_name == "critical":
         return isinstance(value, bool)
     if field_name in _LISTS:
         return is_string_list(value)
@@ -189,14 +189,14 @@ def _type_ok(field_name: str, value: object) -> bool:
 
 _EXPECTED = {
     "priority": "integer",
-    "critica": "true or false",
+    "critical": "true or false",
     **dict.fromkeys(_LISTS, "a list of strings"),
 }
 
 
 def _types(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
     for field_name, value in meta.items():
-        if field_name in (*_TEXTS, *_LISTS, "priority", "critica") and not _type_ok(
+        if field_name in (*_TEXTS, *_LISTS, "priority", "critical") and not _type_ok(
             field_name, value
         ):
             name = d.name(field_name)
@@ -318,7 +318,7 @@ def _ids(docs: list[_Doc], findings: _Findings) -> dict[str, _Doc]:
             by_id[d.id] = spec_
             findings.warning(
                 spec_, "id", "unit-and-spec",
-                f"id {d.id} is also a unit in {unit_.rel}: a ficha or a spec, never both",
+                f"id {d.id} is also a unit in {unit_.rel}: a unit or a spec, never both",
             )  # fmt: skip
         else:
             findings.error(d, "id", "id", f"repeated id {d.id} (also in {before[0].rel})")
@@ -383,17 +383,17 @@ def _cited_paths(d: _Doc, repo: Path, roots: Sequence[str], findings: _Findings)
             continue
         if (repo / p).exists() or any(fnmatch.fnmatchcase(p, t) for t in touches):
             continue
-        findings.warning(d, "texto", "path", f"cites the path '{p}', which does not exist")
+        findings.warning(d, "text", "path", f"cites the path '{p}', which does not exist")
 
 
 def _anchors(d: _Doc, findings: _Findings) -> None:
     for m in dict.fromkeys(x.group() for x in _SHA.finditer(d.body)):
         findings.warning(
-            d, "texto", "anchor-sha", f"commit anchor {m} (cite the symbol, not the SHA)"
+            d, "text", "anchor-sha", f"commit anchor {m} (cite the symbol, not the SHA)"
         )
     for m in dict.fromkeys(x.group() for x in _LINE.finditer(d.body)):
         findings.warning(
-            d, "texto", "anchor-line", f"line anchor '{m}' (cite the symbol, not the line)"
+            d, "text", "anchor-line", f"line anchor '{m}' (cite the symbol, not the line)"
         )
 
 
@@ -404,7 +404,7 @@ def _links(d: _Doc, findings: _Findings) -> None:
         path = unquote(target.split("#", 1)[0].split("?", 1)[0])
         if path and not (d.file.parent / path).exists():
             findings.warning(
-                d, "texto", "link", f"link '{target}' points to a file that does not exist"
+                d, "text", "link", f"link '{target}' points to a file that does not exist"
             )
 
 
@@ -440,7 +440,7 @@ def verify(
     rels = {_relative(repo, a) for a in chosen}
     visible = tuple(
         a
-        for a in sorted(findings.items, key=lambda a: (a.path, a.level != "erro"))
+        for a in sorted(findings.items, key=lambda a: (a.path, a.level != "error"))
         if a.path in rels
     )
     count = Counter(d.kind or "unknown" for d in docs if d.rel in rels)
@@ -450,28 +450,28 @@ def verify(
 def lines(rel: Report) -> list[str]:
     """One line per finding, then the summary."""
     output = [
-        f"{a.path}: {'ERRO' if a.level == 'erro' else 'AVISO'}: {a.field_name}: {a.message}"
+        f"{a.path}: {'ERROR' if a.level == 'error' else 'WARNING'}: {a.field_name}: {a.message}"
         for a in rel.findings
     ]
-    total = sum(rel.documentos.values())
-    by_kind = ", ".join(f"{k} {n}" for k, n in rel.documentos.items()) or "none"
+    total = sum(rel.documents.values())
+    by_kind = ", ".join(f"{k} {n}" for k, n in rel.documents.items()) or "none"
     output.append(f"{total} documents ({by_kind}); {rel.errors} errors, {rel.warnings} warnings")
     return output
 
 
 def to_json(rel: Report) -> dict[str, Any]:
     return {
-        "documentos": rel.documentos,
-        "erros": rel.errors,
-        "avisos": rel.warnings,
-        "por_regra": dict(Counter(f"{a.level}:{a.rule}" for a in rel.findings)),
-        "achados": [
+        "documents": rel.documents,
+        "errors": rel.errors,
+        "warnings": rel.warnings,
+        "by_rule": dict(Counter(f"{a.level}:{a.rule}" for a in rel.findings)),
+        "findings": [
             {
-                "nivel": a.level,
-                "caminho": a.path,
-                "campo": a.field_name,
-                "regra": a.rule,
-                "mensagem": a.message,
+                "level": a.level,
+                "path": a.path,
+                "field": a.field_name,
+                "rule": a.rule,
+                "message": a.message,
             }
             for a in rel.findings
         ],

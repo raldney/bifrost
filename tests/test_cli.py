@@ -15,7 +15,7 @@ def rodar(repo, db, *args):
 
 def seed_json(tmp_path, phases):
     file_path = tmp_path / "seed.json"
-    file_path.write_text(json.dumps({"fases": phases}))
+    file_path.write_text(json.dumps({"phases": phases}))
     return str(file_path)
 
 
@@ -29,9 +29,9 @@ def test_seed_status_e_export(repo, tmp_path, capsys):
     sha = git(repo, "rev-parse", "origin/integ")
     file_path = seed_json(tmp_path, [phase("a", merged_sha=sha), phase("b", blocked_by=["a"])])
     assert rodar(repo, db, "seed", file_path) == 0
-    assert json.loads(capsys.readouterr().out)["mescladas_verificadas"] == ["a"]
+    assert json.loads(capsys.readouterr().out)["merged_verified"] == ["a"]
     assert rodar(repo, db, "status") == 0
-    assert json.loads(capsys.readouterr().out)["mescladas"] == "1/2"
+    assert json.loads(capsys.readouterr().out)["merged"] == "1/2"
     output = tmp_path / "grafo.jsonl"
     assert rodar(repo, db, "export", "--out", str(output)) == 0
     assert [json.loads(x)["id"] for x in output.read_text().splitlines()] == ["a", "b"]
@@ -53,9 +53,9 @@ def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypa
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "Dockerfile")
     r = core.request_review(
-        con, wt, "g1", "r", "ok", now=T0, config=Config(criticos=("Dockerfile",))
+        con, wt, "g1", "r", "ok", now=T0, config=Config(critical_paths=("Dockerfile",))
     )
-    assert d["fase"] == "a" and r["criticidade"] == "critica"
+    assert d["phase"] == "a" and r["criticality"] == "critical"
     merge_(repo, "feat/t-a")
     con.close()
     assert rodar(repo, db, "claim", str(r["review"]), "--agent", "c1") == 0
@@ -63,7 +63,7 @@ def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypa
     sub = ["submit", str(r["review"]), "--agent", "c1", "--verdict", "merged"]
     assert rodar(repo, db, *sub) == 1 and "user_ok" in capsys.readouterr().err
     assert rodar(repo, db, *sub, "--user-ok") == 0
-    assert json.loads(capsys.readouterr().out)["veredito"] == "merged"
+    assert json.loads(capsys.readouterr().out)["verdict"] == "merged"
 
 
 def test_parser_exige_repo(monkeypatch, tmp_path):
@@ -75,7 +75,7 @@ def test_parser_exige_repo(monkeypatch, tmp_path):
 @pytest.mark.parametrize("command", ["status", "pending"])
 def test_comandos_de_leitura_em_banco_vazio(repo, tmp_path, command, capsys):
     assert rodar(repo, tmp_path / "s.db", command) == 0
-    assert capsys.readouterr().out.strip() in ("[]", '{\n  "mescladas": "0/0",\n  "fases": []\n}')
+    assert capsys.readouterr().out.strip() in ("[]", '{\n  "merged": "0/0",\n  "phases": []\n}')
 
 
 def montar_review_critico(repo, tmp_path):
@@ -120,7 +120,7 @@ def montar_fase_aprovada(repo, tmp_path, *, critical):
     core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "Dockerfile" if critical else "a.txt")
-    cfg = Config(criticos=("Dockerfile",))
+    cfg = Config(critical_paths=("Dockerfile",))
     r = core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
@@ -203,6 +203,21 @@ def test_merge_nao_critico_com_terminal_e_id_certo_roda_o_script_com_a_variavel(
     review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
     con.close()
     assert rastro.read_text().strip() == f"a:{review}"
+
+
+def test_merge_script_gets_the_new_and_the_old_variable_names(repo, tmp_path, monkeypatch):
+    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    for name in ("BIFROST_MERGE_CONFIRMED", "BIFROST_MERGE_CONFIRMADO", "BIFROST_PHASE"):
+        monkeypatch.delenv(name, raising=False)
+    names = ("BIFROST_MERGE_CONFIRMED", "BIFROST_MERGE_CONFIRMADO", "BIFROST_PHASE", "BIFROST_FASE")
+    script.write_text("#!/bin/sh\necho " + " ".join(f'"${n}"' for n in names) + f" > {rastro}\n")
+    assert _merge(repo, db, script) == 0
+    con = core.open_db(db)
+    review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
+    con.close()
+    assert rastro.read_text().split() == [f"a:{review}", f"a:{review}", "a", "a"]
 
 
 def test_merge_critico_continua_exigindo_user_ok_alem_do_terminal(

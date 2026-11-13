@@ -18,6 +18,17 @@ def _ks(obj: Any) -> list[str]:
     return sorted(obj)
 
 
+def _sorted(value: Any) -> Any:
+    """The expected key lists, in the same (sorted) order `_ks` produces."""
+    if isinstance(value, dict):
+        return {k: _sorted(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_sorted(v) for v in value)
+    if isinstance(value, list) and all(isinstance(x, str) for x in value):
+        return sorted(value)
+    return value
+
+
 def test_chaves_das_ferramentas_mcp(repo, tmp_path):
     db = tmp_path / "s.db"
     con = core.open_db(db)
@@ -30,9 +41,9 @@ def test_chaves_das_ferramentas_mcp(repo, tmp_path):
     async def implementador(s):
         obtido["whoami"] = _ks(data(await s.call_tool("whoami", {})))
         st = data(await s.call_tool("status", {}))
-        obtido["status"] = (_ks(st), _ks(st["fases"][0]))
+        obtido["status"] = (_ks(st), _ks(st["phases"][0]))
         rw = data(await s.call_tool("ready_work", {}))
-        obtido["ready_work"] = (_ks(rw), _ks(rw["fila"][0]), _ks(rw["aguardando"][0]))
+        obtido["ready_work"] = (_ks(rw), _ks(rw["queue"][0]), _ks(rw["waiting"][0]))
         ini = data(await s.call_tool("start_phase", {"phase_id": "a"}))
         obtido["start_phase"] = _ks(ini)
         commitar(Path(ini["worktree"]), "a.txt")
@@ -55,7 +66,7 @@ def test_chaves_das_ferramentas_mcp(repo, tmp_path):
         p = data(await s.call_tool("list_pending", {}))
         obtido["list_pending"] = (_ks(p), _ks(p["reviews"][0]))
         obtido["claim_review"] = _ks(data(await s.call_tool("claim_review", {"review_id": review})))
-        finding = {"severity": "MENOR", "file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+        finding = {"severity": "MINOR", "file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
         veredito = {
             "review_id": review,
             "verdict": "changes_requested",
@@ -68,62 +79,64 @@ def test_chaves_das_ferramentas_mcp(repo, tmp_path):
 
     async def leitor(s):
         ib = data(await s.call_tool("inbox", {}))
-        obtido["inbox"] = (_ks(ib), _ks(ib["mensagens"][0]))
+        obtido["inbox"] = (_ks(ib), _ks(ib["messages"][0]))
         obtido["ack"] = _ks(data(await s.call_tool("ack", {"review_id": review})))
 
     conversar(repo, db, "g1", leitor)
 
-    assert obtido == {
-        "whoami": ["agente", "codigo_mudou", "ferramentas", "iniciado_em", "repo", "versao"],
-        "status": (["fases", "mescladas"], ["agente", "branch", "id", "lane", "status"]),
-        "ready_work": (
-            ["agent", "aguardando", "ativas", "fila", "mescladas"],
-            ["acao", "fase", "prioridade", "titulo"],
-            ["fase", "motivo"],
-        ),
-        "start_phase": [
-            "base_branch",
-            "branch",
-            "env",
-            "fase",
-            "instructions",
-            "lane",
-            "plan_path",
-            "reaproveitado",
-            "touches",
-            "worktree",
-        ],
-        "request_review": ["arquivos", "commits", "criticidade", "fase", "head_sha", "review"],
-        "remember": ["id"],
-        "prime": ["result"],
-        "agents": (
-            ["online"],
-            ["agent", "client", "conectado_ha_s", "cwd", "pid", "session", "ultimo_sinal_ha_s"],
-        ),
-        "wait_for": ["achou", "dados"],
-        "inbox_vazio": ["mensagens"],
-        "list_pending": (
-            ["reviews"],
-            [
-                "arquivos",
+    assert _sorted(obtido) == _sorted(
+        {
+            "whoami": ["agent", "code_changed", "tools", "started_at", "repo", "version"],
+            "status": (["phases", "merged"], ["agent", "branch", "id", "lane", "status"]),
+            "ready_work": (
+                ["agent", "waiting", "active", "queue", "merged"],
+                ["action", "phase", "priority", "title"],
+                ["phase", "reason"],
+            ),
+            "start_phase": [
                 "base_branch",
                 "branch",
-                "criticidade",
-                "fase",
-                "head_sha",
-                "implementado_por",
-                "review",
-                "stat",
-                "summary",
-                "tests",
-                "titulo",
+                "env",
+                "phase",
+                "instructions",
+                "lane",
+                "plan_path",
+                "reused",
+                "touches",
+                "worktree",
             ],
-        ),
-        "claim_review": ["assumido_por", "review"],
-        "submit_review": ["fase", "review", "veredito"],
-        "inbox": (["mensagens"], ["fase", "findings", "notes", "review", "veredito"]),
-        "ack": ["confirmado", "review"],
-    }
+            "request_review": ["files", "commits", "criticality", "phase", "head_sha", "review"],
+            "remember": ["id"],
+            "prime": ["result"],
+            "agents": (
+                ["online"],
+                ["agent", "client", "connected_for_s", "cwd", "pid", "session", "last_seen_ago_s"],
+            ),
+            "wait_for": ["found", "data"],
+            "inbox_vazio": ["messages"],
+            "list_pending": (
+                ["reviews"],
+                [
+                    "files",
+                    "base_branch",
+                    "branch",
+                    "criticality",
+                    "phase",
+                    "head_sha",
+                    "implemented_by",
+                    "review",
+                    "stat",
+                    "summary",
+                    "tests",
+                    "title",
+                ],
+            ),
+            "claim_review": ["claimed_by", "review"],
+            "submit_review": ["phase", "review", "verdict"],
+            "inbox": (["messages"], ["phase", "findings", "notes", "review", "verdict"]),
+            "ack": ["confirmed", "review"],
+        }
+    )
 
 
 def test_chaves_da_saida_json_da_cli(repo, tmp_path, capsys):
@@ -155,48 +168,52 @@ def test_chaves_da_saida_json_da_cli(repo, tmp_path, capsys):
     estatisticas = {agent: _ks(v) for agent, v in core.stats(con).items()}
     con.close()
 
-    assert _ks(sync) == ["atualizadas", "fases", "novas", "plano_atualizado"]
-    assert (_ks(status), _ks(status["fases"][0])) == (
-        ["fases", "mescladas"],
-        ["agente", "branch", "id", "lane", "status"],
+    assert _ks(sync) == sorted(["updated", "phases", "new", "plan_updated"])
+    assert (_ks(status), _ks(status["phases"][0])) == (
+        ["merged", "phases"],
+        ["agent", "branch", "id", "lane", "status"],
     )
-    assert _ks(pending[0]) == [
-        "arquivos",
-        "base_branch",
-        "branch",
-        "criticidade",
-        "fase",
-        "head_sha",
-        "implementado_por",
-        "review",
-        "stat",
-        "summary",
-        "tests",
-        "titulo",
-    ]
+    assert _ks(pending[0]) == sorted(
+        [
+            "files",
+            "base_branch",
+            "branch",
+            "criticality",
+            "phase",
+            "head_sha",
+            "implemented_by",
+            "review",
+            "stat",
+            "summary",
+            "tests",
+            "title",
+        ]
+    )
     assert agents == []
     assert _ks(graph) == [
-        "agente",
+        "agent",
         "base_branch",
-        "bloqueada_por",
+        "blocked_by",
         "branch",
         "id",
         "lane",
         "merged_sha",
         "reviews",
         "status",
-        "titulo",
+        "title",
         "touches",
     ]
     assert estatisticas == {
-        "g1": [
-            "achados",
-            "aprovados",
-            "bloqueados",
-            "devolucoes_por_fase",
-            "devolvidos",
-            "fases",
-            "mescladas",
-            "reviews",
-        ]
+        "g1": sorted(
+            [
+                "findings",
+                "approved",
+                "blocked",
+                "returns_per_phase",
+                "returned",
+                "phases",
+                "merged",
+                "reviews",
+            ]
+        )
     }

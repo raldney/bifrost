@@ -112,7 +112,7 @@ def test_start_phase_que_falha_no_git_devolve_a_reserva(con, repo):
     with pytest.raises(BifrostError, match="nao-existe"):
         core.start_phase(con, repo, "g1", "a", now=T0)
     assert core.phase_status(con, "a", T0) == "OPEN"
-    assert core.ready_work(con, "g1", T0)["ativas"] == []
+    assert core.ready_work(con, "g1", T0)["active"] == []
 
 
 def test_start_phase_que_falha_restaura_o_estado_abandonado_anterior(con, repo):
@@ -160,7 +160,7 @@ def test_start_phase_com_fetch_quebrado_segue_mas_avisa(con, repo):
     phase(con, "a")
     quebrar_origin(repo)
     d = core.start_phase(con, repo, "g1", "a", now=T0)
-    assert "fetch" in d["aviso"] and Path(d["worktree"]).exists()
+    assert "fetch" in d["warning"] and Path(d["worktree"]).exists()
 
 
 # ── 2. identidade do banco ──────────────────────────────────────────────────────────────────

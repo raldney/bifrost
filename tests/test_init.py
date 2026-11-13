@@ -30,18 +30,18 @@ def test_cria_config_comentada(target):
 def test_segunda_execucao_nao_sobrescreve(target):
     file = target / ".bifrost" / "config.toml"
     init_module.start(target)
-    file.write_text("limite_agentes = 7\n")
+    file.write_text("max_agents = 7\n")
     r = init_module.start(target)
-    assert file.read_text() == "limite_agentes = 7\n"
+    assert file.read_text() == "max_agents = 7\n"
     assert r.config_created is False
 
 
 def test_force_sobrescreve(target):
     file = target / ".bifrost" / "config.toml"
     init_module.start(target)
-    file.write_text("limite_agentes = 7\n")
+    file.write_text("max_agents = 7\n")
     init_module.start(target, force=True)
-    assert "limite_agentes = 7\n" not in file.read_text()
+    assert "max_agents = 7\n" not in file.read_text()
     assert config.load(target) == config.Config()
 
 
@@ -88,12 +88,14 @@ def test_toml_gerado_carrega_com_os_padroes(target):
 
 
 def test_toda_chave_da_config_aparece_com_o_padrao_documentado(target):
-    """Descomentar todas as chaves (menos `integrar`, `review_gate`, `merge` e `sync`, sem padrão) tem de dar a Config padrão."""  # noqa: E501
+    """Descomentar todas as chaves (menos `integration_script`, `review_gate`, `merge` e `sync`, sem padrão) tem de dar a Config padrão."""  # noqa: E501
     init_module.start(target)
     text = (target / ".bifrost" / "config.toml").read_text()
     for field_name in dataclasses.fields(config.Config):
         assert re.search(rf"^# {field_name.name} = ", text, re.M), field_name.name
-    ativo = re.sub(r"^# (?!integrar |review_gate |merge |sync )(\w+ = )", r"\1", text, flags=re.M)
+    ativo = re.sub(
+        r"^# (?!integration_script |review_gate |merge |sync )(\w+ = )", r"\1", text, flags=re.M
+    )
     (target / ".bifrost" / "config.toml").write_text(ativo)
     assert config.load(target) == config.Config()
 

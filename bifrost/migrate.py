@@ -1,9 +1,11 @@
-"""`bifrost migrate`: carries a repository over from the old name of the tool (`ponte`).
+"""`bifrost migrate`: carries a repository over from the old names of the tool.
 
-The rename moved everything the tool keeps outside its own code: the state directory, the
-repository's config directory, the plan-table markers, the pre-commit hook and the MCP
-registrations. Each step is idempotent and never overwrites data: when both the old and the new
-exist, it stops at a warning and leaves the choice to the owner.
+Two renames moved everything the tool keeps outside its own code. The first one, `ponte` to
+`bifrost`: the state directory, the repository's config directory, the pre-commit hook and the MCP
+registrations. The second one, Portuguese to English: the `.bifrost/` mirror files, the plan-table
+markers and the server log. Each step is idempotent and never overwrites data: when both the old
+and the new exist, it stops at a warning and leaves the choice to the owner. Config keys are not
+rewritten (the old ones are still read; `bifrost doctor` points at them).
 """
 
 import os
@@ -22,8 +24,14 @@ from bifrost import connect, core, guard
 LEGACY = "ponte"
 _LEGACY_DIR = Path(f".{LEGACY}")
 _NEW_DIR = Path(".bifrost")
-_LEGACY_MARKER = f"{LEGACY}:fila:"
-_NEW_MARKER = "bifrost:fila:"
+# `<!-- ponte:fila:inicio -->` and `<!-- bifrost:fila:inicio -->` (and `fim`) become
+# `<!-- bifrost:queue:start -->` and `<!-- bifrost:queue:end -->`.
+_LEGACY_MARKER = rf"(?:{LEGACY}|bifrost):fila:(inicio|fim)"
+_LEGACY_MARKER_ERE = rf"({LEGACY}|bifrost):fila:(inicio|fim)"  # for `git grep -E`
+_MARKER_WORDS = {"inicio": "start", "fim": "end"}
+# (old, new) names inside `.bifrost/`
+_MIRROR_FILES = (("estado.jsonl", "state.jsonl"), ("memoria.jsonl", "memory.jsonl"))
+_OLD_LOG, _NEW_LOG = "servidor.log", "server.log"
 # The old name as a whole word (`mcp__ponte__x` counts; `ponteiro` and `apontei` do not).
 _LEGACY_WORD = rf"(^|[^[:alpha:]]){LEGACY}([^[:alpha:]]|$)"
 _LEGACY_AGENT = re.compile(r"PONTE_AGENT[=:]\s*[\"']?([\w.-]+)")
@@ -82,7 +90,7 @@ def _migrate_state(repo: Path, simulate: bool) -> Step:
         return Step(name, "simulated", f"{source} -> {destination}")
     extra = ""
     if destination.exists():  # an empty database created by a command run before the migration
-        stored = destination.with_name(f"{destination.name}.vazio-{int(time.time())}")
+        stored = destination.with_name(f"{destination.name}.empty-{int(time.time())}")
         destination.rename(stored)
         extra = f" (the empty {destination.name} was kept as {stored.name})"
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -115,19 +123,69 @@ def _migrate_config(repo: Path, simulate: bool) -> Step:
     return Step(name, "migrated", f"{_LEGACY_DIR}/ -> {_NEW_DIR}/")
 
 
+def _migrate_file(repo: Path, old: str, new: str, simulate: bool) -> Step:
+    """Renames `.bifrost/<old>` to `.bifrost/<new>` (`git mv` when it is tracked)."""
+    source, destination = repo / _NEW_DIR / old, repo / _NEW_DIR / new
+    if not source.is_file():
+        return Step(new, "nothing", f"no {_NEW_DIR}/{old}")
+    if destination.exists():
+        return Step(
+            new,
+            "warning",
+            f"both {_NEW_DIR}/{old} and {_NEW_DIR}/{new} exist; nothing was moved. "
+            "Merge them by hand",
+        )
+    if simulate:
+        return Step(new, "simulated", f"{_NEW_DIR}/{old} -> {_NEW_DIR}/{new}")
+    if _git(repo, "ls-files", "--", str(source.relative_to(repo))).stdout.strip():
+        r = _git(repo, "mv", str(source.relative_to(repo)), str(destination.relative_to(repo)))
+        if r.returncode != 0:
+            return Step(new, "failed", r.stderr.strip()[:200])
+        return Step(new, "migrated", f"{_NEW_DIR}/{old} -> {_NEW_DIR}/{new} (staged: commit it)")
+    source.rename(destination)
+    return Step(new, "migrated", f"{_NEW_DIR}/{old} -> {_NEW_DIR}/{new}")
+
+
+def _migrate_state_file(repo: Path, simulate: bool) -> Step:
+    return _migrate_file(repo, *_MIRROR_FILES[0], simulate)
+
+
+def _migrate_memory_file(repo: Path, simulate: bool) -> Step:
+    return _migrate_file(repo, *_MIRROR_FILES[1], simulate)
+
+
+def _migrate_log(repo: Path, simulate: bool) -> Step:
+    name = "server log"
+    folder = core.state_path(repo).parent
+    source, destination = folder / _OLD_LOG, folder / _NEW_LOG
+    if not source.is_file():
+        return Step(name, "nothing", f"no {source}")
+    if destination.exists():
+        return Step(
+            name, "warning", f"both {_OLD_LOG} and {_NEW_LOG} exist in {folder}; nothing was moved"
+        )
+    if simulate:
+        return Step(name, "simulated", f"{source} -> {destination}")
+    source.rename(destination)
+    return Step(name, "migrated", f"{_OLD_LOG} -> {_NEW_LOG}")
+
+
 def _migrate_markers(repo: Path, simulate: bool) -> Step:
     name = "plan markers"
-    r = _git(repo, "grep", "-l", "-z", "-I", "-F", _LEGACY_MARKER)
+    r = _git(repo, "grep", "-l", "-z", "-I", "-E", _LEGACY_MARKER_ERE)
     files = [a for a in r.stdout.split("\0") if a]
     if not files:
-        return Step(name, "nothing", f"no `{_LEGACY_MARKER}` marker in tracked files")
+        return Step(name, "nothing", "no old queue marker in tracked files")
     listing = ", ".join(files[:5]) + (" ..." if len(files) > 5 else "")
     if simulate:
         return Step(name, "simulated", listing)
     for a in files:
         file = repo / a
         text = file.read_text(encoding="utf-8")
-        file.write_text(text.replace(_LEGACY_MARKER, _NEW_MARKER), encoding="utf-8")
+        file.write_text(
+            re.sub(_LEGACY_MARKER, lambda m: f"bifrost:queue:{_MARKER_WORDS[m[1]]}", text),
+            encoding="utf-8",
+        )
     return Step(name, "migrated", f"{listing} (not staged: review and commit)")
 
 
@@ -229,6 +287,11 @@ def pending(repo: Path) -> list[str]:
         findings.append(str(legacy_state(repo)))
     if (repo / _LEGACY_DIR).is_dir():
         findings.append(f"{_LEGACY_DIR}/")
+    for old, new in _MIRROR_FILES:
+        if _migrate_file(repo, old, new, simulate=True).action in ("simulated", "warning"):
+            findings.append(f"{_NEW_DIR}/{old}")
+    if _migrate_log(repo, simulate=True).action in ("simulated", "warning"):
+        findings.append(_OLD_LOG)
     if _migrate_hook(repo, simulate=True).action == "simulated":
         findings.append("pre-commit hook")
     if _migrate_markers(repo, simulate=True).action == "simulated":
@@ -247,6 +310,9 @@ def migrate(
     stages: list[Callable[[Path, bool], Step]] = [
         _migrate_state,
         _migrate_config,
+        _migrate_state_file,
+        _migrate_memory_file,
+        _migrate_log,
         _migrate_markers,
         _migrate_hook,
     ]

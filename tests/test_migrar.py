@@ -62,7 +62,7 @@ def test_banco_novo_vazio_e_guardado_e_nao_apagado(repo):
     core.open_db(new).close()  # um comando rodado antes da migração criou o banco vazio
     p = _passos(repo)["state"]
     assert p.action == "migrated" and "kept as" in p.detail
-    assert len(list(new.parent.parent.glob(f"{new.parent.name}.vazio-*"))) == 1
+    assert len(list(new.parent.parent.glob(f"{new.parent.name}.empty-*"))) == 1
     con = core.open_db(new)
     assert con.execute("SELECT count(*) FROM phases").fetchone()[0] == 1
     con.close()
@@ -78,7 +78,7 @@ def test_dois_bancos_com_fases_nao_sao_tocados(repo):
 
 
 def test_move_o_diretorio_de_config_versionado_com_git_mv(repo):
-    commitar(repo, ".ponte/config.toml", "limite_agentes = 5\n")
+    commitar(repo, ".ponte/config.toml", "max_agents = 5\n")
     (repo / ".ponte" / "solto.txt").write_text("não versionado\n")
     p = _passos(repo)["config directory"]
     assert p.action == "migrated" and "staged" in p.detail
@@ -88,9 +88,9 @@ def test_move_o_diretorio_de_config_versionado_com_git_mv(repo):
 
 def test_move_o_diretorio_de_config_nao_versionado(repo):
     (repo / ".ponte").mkdir()
-    (repo / ".ponte" / "config.toml").write_text("limite_agentes = 5\n")
+    (repo / ".ponte" / "config.toml").write_text("max_agents = 5\n")
     assert _passos(repo)["config directory"].action == "migrated"
-    assert (repo / ".bifrost" / "config.toml").read_text() == "limite_agentes = 5\n"
+    assert (repo / ".bifrost" / "config.toml").read_text() == "max_agents = 5\n"
 
 
 def test_config_nos_dois_nomes_nao_e_tocada(repo):
@@ -107,7 +107,9 @@ def test_troca_os_marcadores_da_tabela_do_plano(repo):
     p = _passos(repo)["plan markers"]
     assert p.action == "migrated" and "docs/plano.md" in p.detail
     new = (repo / "docs" / "plano.md").read_text()
-    assert new == text.replace("ponte:fila", "bifrost:fila")
+    assert new == (
+        "# Plano\n<!-- bifrost:queue:start -->\n| a |\n<!-- bifrost:queue:end -->\nfim\n"
+    )
 
 
 def test_reescreve_o_hook_antigo_e_respeita_o_alheio(repo):
@@ -124,7 +126,7 @@ def test_reescreve_o_hook_antigo_e_respeita_o_alheio(repo):
 
 def test_simular_nao_altera_nada(repo):
     old = _estado_antigo(repo, "a")
-    commitar(repo, ".ponte/config.toml", "limite_agentes = 5\n")
+    commitar(repo, ".ponte/config.toml", "max_agents = 5\n")
     commitar(repo, "plano.md", "<!-- ponte:fila:inicio -->\n<!-- ponte:fila:fim -->\n")
     p = _passos(repo, simulate=True)
     assert {p[n].action for n in ("state", "config directory", "plan markers")} == {"simulated"}
@@ -135,7 +137,7 @@ def test_simular_nao_altera_nada(repo):
 
 def test_repetir_a_migracao_nao_faz_nada(repo):
     _estado_antigo(repo, "a")
-    commitar(repo, ".ponte/config.toml", "limite_agentes = 5\n")
+    commitar(repo, ".ponte/config.toml", "max_agents = 5\n")
     _passos(repo)
     segunda = _passos(repo)
     assert {segunda[n].action for n in ("state", "config directory", "plan markers")} == {"nothing"}

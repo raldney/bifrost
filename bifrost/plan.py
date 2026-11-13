@@ -1,5 +1,5 @@
 """The plan is the source of the queue: each unit is a file with TOML front matter metadata.
-The default file name pattern is `ut-*.md`, configurable in `fichas_glob` (`.bifrost/config.toml`).
+The default file name pattern is `ut-*.md`, configurable in `units_glob` (`.bifrost/config.toml`).
 
 `synchronize` reads the units and registers/updates the phases in the database (the queue);
 `table` returns each unit's state to go back into a section of the plan, between markers. There
@@ -16,8 +16,8 @@ Front matter format (TOML between `+++` lines; the field names are a stable cont
     touches = ["src/pacote/modulo.py"]
     +++
 
-The keys are canonical in English; `titulo`, `depende_de`, `absorve`, `toca`, `raia`, `prioridade`
-and `dono` are still read as aliases (see `bifrost.frontmatter`).
+The keys are canonical in English; `titulo`, `depende_de`, `absorve`, `toca`, `raia`, `prioridade`,
+`dono`, `critica` and `plano` are still read as aliases (see `bifrost.frontmatter`).
 """
 
 import json
@@ -33,10 +33,15 @@ from bifrost import core, frontmatter
 from bifrost.config import Config
 from bifrost.log import log
 
-MARKER_START = "<!-- bifrost:fila:inicio -->"
-MARKER_END = "<!-- bifrost:fila:fim -->"
+MARKER_START = "<!-- bifrost:queue:start -->"
+MARKER_END = "<!-- bifrost:queue:end -->"
+# Markers written by older versions: still found, and rewritten as the new ones.
+_LEGACY_MARKERS = (
+    ("<!-- bifrost:fila:inicio -->", "<!-- bifrost:fila:fim -->"),
+    ("<!-- ponte:fila:inicio -->", "<!-- ponte:fila:fim -->"),
+)
 FIELDS = {
-    "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critica", "plano",
+    "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
@@ -105,7 +110,7 @@ def read_unit(file: Path) -> Unit | None:
         file=file, id=str(meta["id"]), title=str(meta["title"]), lane=meta.get("lane"),
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
-        critical=bool(meta.get("critica", False)), plan=meta.get("plano"),
+        critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
         absorbs=tuple(meta.get("absorbs", ())),
     )  # fmt: skip
 
@@ -141,14 +146,14 @@ def _read_files(files: list[Path]) -> list[Unit]:
 def read_units(
     directory: Path, specs: Path | Sequence[Path] | None = None, *, config: Config | None = None
 ) -> list[Unit]:
-    """The plan's units in natural order: `fichas_glob` and, if any, `specs_glob`.
+    """The plan's units in natural order: `units_glob` and, if any, `specs_glob`.
 
     A spec overrides the unit with the same id and **absorbs** other units: the absorbed ones
     leave the queue (the owning spec covers them) and whoever depended on them now depends on the
     owner. A duplicate id in the same directory is an error.
     """
     cfg = config or Config()
-    all_units = {f.id: f for f in _read_files(sorted(directory.glob(cfg.fichas_glob)))}
+    all_units = {f.id: f for f in _read_files(sorted(directory.glob(cfg.units_glob)))}
     for folder in [specs] if isinstance(specs, Path) else (specs or ()):
         all_units.update({f.id: f for f in _read_files(sorted(folder.glob(cfg.specs_glob)))})
     owner_of = {a: f.id for f in all_units.values() for a in f.absorbs}
@@ -166,7 +171,7 @@ def read_units(
 
 
 def _instruction(unit: Unit, common_rules: Path) -> str:
-    doc = "spec" if unit.file.name.startswith("SPEC-") else "ficha"
+    doc = "spec" if unit.file.name.startswith("SPEC-") else "unit"
     extra = f" It absorbs {', '.join(unit.absorbs)}: deliver everything on a single branch."
     extra = extra if unit.absorbs else ""
     return (
@@ -191,8 +196,8 @@ def synchronize(  # noqa: PLR0913
     """Registers/updates the units' phases (the queue) in the DB; phase state is untouched."""
     cfg = config or Config()
     if not units:
-        raise core.BifrostError(f"no {cfg.fichas_glob} ficha with front matter in the directory")
-    common_rules = common_rules or units[0].file.parent / cfg.comum
+        raise core.BifrostError(f"no {cfg.units_glob} unit with front matter in the directory")
+    common_rules = common_rules or units[0].file.parent / cfg.common_rules
     data: list[dict[str, Any]] = []
     for f in units:
         prefix, _, phase = f.id.partition("-")
@@ -235,7 +240,7 @@ def synchronize(  # noqa: PLR0913
         f"updated {len(updated)} {updated or ''} | "
         f"unchanged {len(data) - len(new_ids) - len(updated)}"
     )
-    return {"fases": summary["fases"], "novas": new_ids, "atualizadas": updated}
+    return {"phases": summary["phases"], "new": new_ids, "updated": updated}
 
 
 def prune(con: sqlite3.Connection, units: list[Unit], now: float | None = None) -> list[str]:
@@ -282,7 +287,7 @@ def _state(con: sqlite3.Connection, unit: Unit, now: float) -> str:
 def table(con: sqlite3.Connection, units: list[Unit], now: float | None = None) -> str:
     """The state table, to sit between the plan's markers."""
     t = time.time() if now is None else now
-    lines = ["| State | UT | Title | Lane | Depends on | Ficha |", "|---|---|---|---|---|---|"]
+    lines = ["| State | UT | Title | Lane | Depends on | Unit |", "|---|---|---|---|---|---|"]
     for f in units:
         deps = ", ".join(_short(d) for d in f.depends_on) or "-"
         rel = _relative(f.file)
@@ -299,20 +304,26 @@ def table(con: sqlite3.Connection, units: list[Unit], now: float | None = None) 
 def write_table(plan_md: Path, content: str) -> bool:
     """Replaces what sits between the plan's markers. Returns True if the file changed."""
     text = plan_md.read_text(encoding="utf-8")
-    i, j = text.find(MARKER_START), text.find(MARKER_END)
+    start, end = MARKER_START, MARKER_END
+    i, j = text.find(start), text.find(end)
+    for legacy_start, legacy_end in _LEGACY_MARKERS:
+        if i < 0 and j < 0:  # the old markers count when the new ones are not there
+            start, end = legacy_start, legacy_end
+            i, j = text.find(start), text.find(end)
     if i < 0 or j < 0 or j < i:
         raise core.BifrostError(
             f"{plan_md.name}: the queue markers {MARKER_START} and {MARKER_END} are missing"
         )
-    new = text[: i + len(MARKER_START)] + "\n" + content + "\n" + text[j:]
+    new = text[:i] + MARKER_START + "\n" + content + "\n" + MARKER_END + text[j + len(end) :]
     if new == text:
         return False
     plan_md.write_text(new, encoding="utf-8")
     return True
 
 
-# The row label of the spec files is a contract with the repositories that own them.
-_SPEC_STATE = re.compile(r"^\|\s*\*\*Estado\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
+# The row label of the spec files is a contract with the repositories that own them (`Estado` is
+# the old, Portuguese label).
+_SPEC_STATE = re.compile(r"^\|\s*\*\*(?:Estado|State)\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
 
 
 def index(

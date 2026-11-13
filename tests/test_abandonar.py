@@ -34,7 +34,7 @@ def test_fase_mesclada_e_recusada(con):
     phase(con, "a")
     con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='a'")
     with pytest.raises(BifrostError) as e:
-        core.abandon(con, "a", "motivo", now=T0)
+        core.abandon(con, "a", "reason", now=T0)
     assert e.value.code == "PHASE_ALREADY_MERGED"
 
 
@@ -49,7 +49,7 @@ def test_fase_ja_dropped_e_recusada(con):
 
 def test_fase_inexistente_e_recusada(con):
     with pytest.raises(BifrostError) as e:
-        core.abandon(con, "nao-existe", "motivo", now=T0)
+        core.abandon(con, "nao-existe", "reason", now=T0)
     assert e.value.code == "PHASE_NOT_FOUND"
 
 
@@ -65,7 +65,7 @@ def test_em_andamento_em_revisao_ou_aprovada_e_recusada(con, repo, stage):
             core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
     assert core.phase_status(con, "a", T0) == stage
     with pytest.raises(BifrostError, match=stage) as e:
-        core.abandon(con, "a", "motivo", now=T0)
+        core.abandon(con, "a", "reason", now=T0)
     assert e.value.code == "PHASE_IN_USE"
     assert _dropped(con, "a")["dropped_at"] is None
 
@@ -75,7 +75,7 @@ def test_dependente_vivo_bloqueia_e_lista_quem(con):
     phase(con, "b", blocked_by=["a"])
     phase(con, "c", blocked_by=["a"])
     with pytest.raises(BifrostError) as e:
-        core.abandon(con, "a", "motivo", now=T0)
+        core.abandon(con, "a", "reason", now=T0)
     assert e.value.code == "PHASE_HAS_DEPENDENTS"
     assert "b" in str(e.value) and "c" in str(e.value)
     assert _dropped(con, "a")["dropped_at"] is None
@@ -89,7 +89,7 @@ def test_dependente_que_saiu_ou_foi_mesclado_nao_bloqueia(con, dependente_sai):
         core.abandon(con, "b", "fora do plano", now=T0)
     else:
         con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='b'")
-    core.abandon(con, "a", "motivo", now=T0)
+    core.abandon(con, "a", "reason", now=T0)
     assert core.phase_status(con, "a", T0) == "DROPPED"
 
 
@@ -149,9 +149,9 @@ def test_dropped_em_correcao_sai_da_fila_do_implementador(con, repo):
     findings = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
     core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=findings,
                        now=T0)  # fmt: skip
-    assert core.ready_work(con, "g1", T0)["fila"][0]["acao"] == "corrigir"
+    assert core.ready_work(con, "g1", T0)["queue"][0]["action"] == "fix"
     core.abandon(con, "a", "fora", now=T0)
-    assert core.ready_work(con, "g1", T0)["fila"] == []
+    assert core.ready_work(con, "g1", T0)["queue"] == []
 
 
 def test_dropped_nao_ocupa_raia_nem_arquivos(con, repo):
@@ -162,7 +162,7 @@ def test_dropped_nao_ocupa_raia_nem_arquivos(con, repo):
     findings = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
     core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=findings,
                        now=T0)  # fmt: skip
-    assert "lane A occupied by a" in core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"]
+    assert "lane A occupied by a" in core.ready_work(con, "g2", T0)["waiting"][0]["reason"]
     core.abandon(con, "a", "fora", now=T0)
     assert ids(core.ready_work(con, "g2", T0)) == ["b"]
 
@@ -174,8 +174,8 @@ def test_mescladas_do_status_nao_conta_a_dropped(con):
     con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='b'")
     core.abandon(con, "a", "fora", now=T0)
     s = core.status(con, T0)
-    assert s["mescladas"] == "1/2"
-    assert {f["id"]: f["status"] for f in s["fases"]} == {
+    assert s["merged"] == "1/2"
+    assert {f["id"]: f["status"] for f in s["phases"]} == {
         "a": "DROPPED", "b": "MERGED", "c": "OPEN"
     }  # fmt: skip
 
@@ -282,13 +282,13 @@ def test_cli_abandon_imprime_json_e_recusa_com_codigo_1(repo, tmp_path, capsys):
     base = ["--repo", str(repo), "--db", str(db)]
     assert cli.main([*base, "abandon", "a", "--reason", "fora do plano"]) == 0
     assert json.loads(capsys.readouterr().out) == {
-        "fase": "a", "status": "DROPPED", "motivo": "fora do plano"
+        "phase": "a", "status": "DROPPED", "reason": "fora do plano"
     }  # fmt: skip
     assert cli.main([*base, "abandon", "a", "--reason", "de novo"]) == 1
     error = capsys.readouterr().err
     assert error.startswith("bifrost: ") and "DROPPED" in error
     assert cli.main([*base, "status"]) == 0
-    assert json.loads(capsys.readouterr().out)["fases"][0]["status"] == "DROPPED"
+    assert json.loads(capsys.readouterr().out)["phases"][0]["status"] == "DROPPED"
 
 
 def test_request_review_de_fase_dropped_e_recusado(con, repo):

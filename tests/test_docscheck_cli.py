@@ -34,10 +34,10 @@ def test_saida_humana_uma_linha_por_achado_e_resumo(projeto, capsys):
     assert rodar(projeto) == 1
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == (
-        "docs/plans/unidades/ut-a.md: ERRO: depends_on: "
+        "docs/plans/unidades/ut-a.md: ERROR: depends_on: "
         "field depends_on cites 'x', which does not exist"
     )
-    assert lines[1].startswith("docs/plans/unidades/ut-a.md: AVISO: texto: commit anchor")
+    assert lines[1].startswith("docs/plans/unidades/ut-a.md: WARNING: text: commit anchor")
     assert lines[-1] == "1 documents (unit 1); 1 errors, 1 warnings"
 
 
@@ -52,11 +52,11 @@ def test_json_traz_achados_e_contagens(projeto, capsys):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n\n`abcdef1`\n")
     assert rodar(projeto, "--json") == 0
     data = json.loads(capsys.readouterr().out)
-    assert data["documentos"] == {"unit": 1} and data["erros"] == 0 and data["avisos"] == 1
-    assert data["por_regra"] == {"aviso:anchor-sha": 1}
-    (a,) = data["achados"]
-    assert (a["nivel"], a["caminho"], a["regra"]) == (
-        "aviso", "docs/plans/unidades/ut-a.md", "anchor-sha",
+    assert data["documents"] == {"unit": 1} and data["errors"] == 0 and data["warnings"] == 1
+    assert data["by_rule"] == {"warning:anchor-sha": 1}
+    (a,) = data["findings"]
+    assert (a["level"], a["path"], a["rule"]) == (
+        "warning", "docs/plans/unidades/ut-a.md", "anchor-sha",
     )  # fmt: skip
 
 

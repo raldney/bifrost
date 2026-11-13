@@ -57,10 +57,10 @@ def test_schema_declara_os_valores_fechados(repo, tmp_path):
     veredito = tools["submit_review"].input_schema["properties"]["verdict"]
     assert veredito["enum"] == ["approved", "blocked", "changes_requested", "merged"]
     assert tools["wait_for"].input_schema["properties"]["what"]["enum"] == [
-        "fila", "inbox", "reviews",
+        "queue", "inbox", "reviews",
     ]  # fmt: skip
     item = tools["submit_review"].input_schema["properties"]["findings"]["anyOf"][0]["items"]
-    assert item["properties"]["severity"]["enum"] == ["BLOQUEANTE", "IMPORTANTE", "MENOR"]
+    assert item["properties"]["severity"]["enum"] == ["BLOCKER", "MAJOR", "MINOR"]
 
 
 def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
@@ -71,7 +71,7 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
 
     v, w = conversar(repo, tmp_path / "s.db", "g1", roteiro)
     assert v.is_error and "invalid verdict 'talvez'" in v.content[0].text
-    assert w.is_error and "what must be 'inbox', 'fila' or 'reviews'" in w.content[0].text
+    assert w.is_error and "what must be 'inbox', 'queue' or 'reviews'" in w.content[0].text
 
 
 # ── códigos de erro estáveis ──────────────────────────────────────────────────────────────
@@ -134,7 +134,7 @@ def test_codigo_fase_bloqueada(repo, tmp_path):
 
 def test_codigo_limite_de_agentes(repo, tmp_path):
     db = _db(repo, tmp_path, fase_dict("a", touches=["a/**"]), fase_dict("b", touches=["b/**"]))
-    _config(repo, "limite_agentes = 1\n")
+    _config(repo, "max_agents = 1\n")
     _chamar(repo, db, "g1", "start_phase", {"phase_id": "a"})
     r = _chamar(repo, db, "g2", "start_phase", {"phase_id": "b"})
     _recusou(r, "AGENT_LIMIT", "limit of 1 agents")
@@ -199,15 +199,15 @@ def test_codigo_ack_sem_veredito(repo, tmp_path, review_pendente):
 
 def test_codigo_config_invalida(repo, tmp_path):
     db = _db(repo, tmp_path, fase_dict("a"))
-    _config(repo, "limite_agentes = 0\n")
+    _config(repo, "max_agents = 0\n")
     r = _chamar(repo, db, "g1", "ready_work", {})
-    _recusou(r, "CONFIG_INVALID", "limite_agentes")
+    _recusou(r, "CONFIG_INVALID", "max_agents")
 
 
 def test_codigo_wait_for_parametro_invalido(repo, tmp_path):
     db = _db(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "wait_for", {"what": "nada"})
-    _recusou(r, "PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
+    _recusou(r, "PARAMETER_INVALID", "what must be 'inbox', 'queue' or 'reviews'")
 
 
 def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
@@ -265,10 +265,10 @@ def test_status_fila_e_ficha_como_resources(repo, tmp_path):
     assert uris == {"bifrost://status", "bifrost://queue"} and modelos == {
         "bifrost://phase/{phase_id}"
     }
-    assert lido["bifrost://status"]["mescladas"] == "0/2"
-    assert [x["fase"] for x in lido["bifrost://queue"]["fila"]] == ["a"]
+    assert lido["bifrost://status"]["merged"] == "0/2"
+    assert [x["phase"] for x in lido["bifrost://queue"]["queue"]] == ["a"]
     b = lido["bifrost://phase/b"]
-    assert b["status"] == "OPEN" and b["bloqueada_por"] == ["a"] and b["instructions"] == "faça"
+    assert b["status"] == "OPEN" and b["blocked_by"] == ["a"] and b["instructions"] == "faça"
 
 
 def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path):
@@ -281,24 +281,24 @@ def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path)
             error = str(e)
         else:
             error = ""
-        start = (await s.call_tool("ready_work", {})).structured_content["fila"]
+        start = (await s.call_tool("ready_work", {})).structured_content["queue"]
         return error, start
 
     error, queue = conversar(repo, db, "g1", roteiro)
-    assert "phase 'zzz' does not exist" in error and [x["fase"] for x in queue] == ["a"]
+    assert "phase 'zzz' does not exist" in error and [x["phase"] for x in queue] == ["a"]
 
 
 # ── outputSchema nas ferramentas de retorno estável ───────────────────────────────────────
 
 SAIDAS = {
-    "ack": {"review", "confirmado"},
-    "claim_review": {"review", "assumido_por"},
+    "ack": {"review", "confirmed"},
+    "claim_review": {"review", "claimed_by"},
     "remember": {"id"},
-    "inbox": {"mensagens"},
+    "inbox": {"messages"},
     "agents": {"online"},
     "list_pending": {"reviews"},
-    "wait_for": {"achou", "dados"},
-    "status": {"mescladas", "fases"},
+    "wait_for": {"found", "data"},
+    "status": {"merged", "phases"},
 }
 
 
@@ -326,5 +326,5 @@ def test_chave_extra_do_aviso_de_servidor_desatualizado_continua_no_retorno(
     monkeypatch.setattr(server, "_code_changed", lambda: True)
     r = asyncio.run(server.create_server().call_tool("status", {}))
     assert r.structured_content is not None
-    assert "restart the client session" in r.structured_content["aviso"]
-    assert r.structured_content["mescladas"] == "0/1"
+    assert "restart the client session" in r.structured_content["warning"]
+    assert r.structured_content["merged"] == "0/1"

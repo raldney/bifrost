@@ -153,7 +153,7 @@ def _gate(tmp_path, **kw):
         "bad=[a for a in sys.argv[1:] if 'RUIM' in pathlib.Path(a).read_text()]\n"
         "print('E999 problema em', bad) if bad else None\nsys.exit(1 if bad else 0)\n",
     )
-    return Config(review_gate=ReviewGate(comandos=(cmd + " {arquivos}",), **kw))
+    return Config(review_gate=ReviewGate(commands=(cmd + " {files}",), **kw))
 
 
 def test_sem_review_gate_nao_roda_nada(con, repo, tmp_path):
@@ -197,7 +197,7 @@ def test_gate_roda_no_cwd_configurado_com_caminhos_relativos_a_ele(con, repo, tm
         tmp_path, "cwd.py",
         "import sys,os\nprint(os.path.basename(os.getcwd()), sys.argv[1:])\nsys.exit(1)\n",
     )  # fmt: skip
-    cfg = Config(review_gate=ReviewGate(comandos=(cmd + " {arquivos}",), cwd=Path("backend")))
+    cfg = Config(review_gate=ReviewGate(commands=(cmd + " {files}",), cwd=Path("backend")))
     data = core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]
     commitar(wt, "backend/pkg/m.py")
@@ -209,7 +209,7 @@ def test_gate_roda_no_cwd_configurado_com_caminhos_relativos_a_ele(con, repo, tm
 
 def test_gate_comando_inexistente_e_recusa_clara(con, repo):
     phase(con, "a")
-    cfg = Config(review_gate=ReviewGate(comandos=("comando-que-nao-existe-xyz {arquivos}",)))
+    cfg = Config(review_gate=ReviewGate(commands=("comando-que-nao-existe-xyz {files}",)))
     with pytest.raises(BifrostError) as e:
         entregar(con, repo, "g1", "a", "x.py", config=cfg)
     assert e.value.code == "REVIEW_GATE_FAILED" and "comando-que-nao-existe-xyz" in str(e.value)
@@ -219,7 +219,7 @@ def test_gate_roda_todos_os_comandos_e_lista_cada_falha(con, repo, tmp_path):
     phase(con, "a")
     falha = _script(tmp_path, "f.py", "print('SAIDA-%s')\nraise SystemExit(1)\n")
     ok = _script(tmp_path, "o.py", "")
-    cfg = Config(review_gate=ReviewGate(comandos=(ok + " {arquivos}", falha + " {arquivos}")))
+    cfg = Config(review_gate=ReviewGate(commands=(ok + " {files}", falha + " {files}")))
     with pytest.raises(BifrostError) as e:
         entregar(con, repo, "g1", "a", "x.py", config=cfg)
     assert "f.py" in str(e.value) and "SAIDA-%s" in str(e.value) and "o.py" not in str(e.value)
@@ -228,13 +228,13 @@ def test_gate_roda_todos_os_comandos_e_lista_cada_falha(con, repo, tmp_path):
 def test_config_review_gate_le_a_tabela(tmp_path):
     (tmp_path / ".bifrost").mkdir()
     (tmp_path / ".bifrost" / "config.toml").write_text(
-        '[review_gate]\ncomandos = ["ruff check {arquivos}", "ruff format --check {arquivos}"]\n'
-        'cwd = "backend"\nextensoes = [".py"]\ntimeout_s = 60\n'
+        '[review_gate]\ncommands = ["ruff check {files}", "ruff format --check {files}"]\n'
+        'cwd = "backend"\nextensions = [".py"]\ntimeout_s = 60\n'
     )
     g = config.load(tmp_path).review_gate
     assert g == ReviewGate(
-        comandos=("ruff check {arquivos}", "ruff format --check {arquivos}"),
-        cwd=Path("backend"), extensoes=(".py",), timeout_s=60,
+        commands=("ruff check {files}", "ruff format --check {files}"),
+        cwd=Path("backend"), extensions=(".py",), timeout_s=60,
     )  # fmt: skip
     assert config.load(tmp_path / "vazio").review_gate is None
 
@@ -242,12 +242,12 @@ def test_config_review_gate_le_a_tabela(tmp_path):
 @pytest.mark.parametrize(
     "text",
     [
-        "[review_gate]\ncomandos = []",
-        '[review_gate]\ncomandos = "ruff"',
-        '[review_gate]\ncomandos = ["ruff check"]',  # sem {arquivos}
-        '[review_gate]\ncomandos = ["x {arquivos}"]\ncwd = "../fora"',
-        '[review_gate]\ncomandos = ["x {arquivos}"]\nextra = 1',
-        '[review_gate]\ncomandos = ["x {arquivos}"]\ntimeout_s = 0',
+        "[review_gate]\ncommands = []",
+        '[review_gate]\ncommands = "ruff"',
+        '[review_gate]\ncommands = ["ruff check"]',  # sem {files}
+        '[review_gate]\ncommands = ["x {files}"]\ncwd = "../fora"',
+        '[review_gate]\ncommands = ["x {files}"]\nextra = 1',
+        '[review_gate]\ncommands = ["x {files}"]\ntimeout_s = 0',
     ],
 )
 def test_config_review_gate_invalida(tmp_path, text):

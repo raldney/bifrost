@@ -76,13 +76,13 @@ def test_conjunto_limpo_conta_os_documentos_por_kind(repo):
     escrever(repo, "docs/runbooks/r.md", 'id = "rb-1"\ntitle = "R"\nkind = "runbook"')
     rel = verify(repo)
     assert rel.findings == ()
-    assert rel.documentos == {"plan": 1, "unit": 1, "spec": 1, "decision": 1, "runbook": 1}
+    assert rel.documents == {"plan": 1, "unit": 1, "spec": 1, "decision": 1, "runbook": 1}
     assert rel.code(strict=True) == 0
 
 
 def test_repo_sem_documentos(repo):
     rel = verify(repo)
-    assert rel.documentos == {} and rel.findings == ()
+    assert rel.documents == {} and rel.findings == ()
 
 
 # --- front matter ------------------------------------------------------------------------
@@ -91,21 +91,21 @@ def test_repo_sem_documentos(repo):
 def test_front_matter_sem_fechamento_e_erro(repo):
     (repo / "docs/plans").mkdir(parents=True)
     (repo / "docs/plans/p.md").write_text('+++\nid = "x"\n')
-    a = um(verify(repo), "front-matter", "erro")
+    a = um(verify(repo), "front-matter", "error")
     assert a.path == "docs/plans/p.md" and "no closing" in a.message
 
 
 def test_front_matter_toml_invalido_e_erro(repo):
     escrever(repo, "docs/plans/p.md", 'id = "x')
-    assert "invalid TOML" in um(verify(repo), "front-matter", "erro").message
+    assert "invalid TOML" in um(verify(repo), "front-matter", "error").message
 
 
 def test_sem_front_matter_e_aviso_nao_erro(repo):
     escrever(repo, "docs/plans/p.md", None)
     rel = verify(repo)
-    a = um(rel, "front-matter", "aviso")
+    a = um(rel, "front-matter", "warning")
     assert a.path == "docs/plans/p.md" and rel.errors == 0
-    assert rel.documentos == {"plan": 1}
+    assert rel.documents == {"plan": 1}
 
 
 # --- id ----------------------------------------------------------------------------------
@@ -113,21 +113,21 @@ def test_sem_front_matter_e_aviso_nao_erro(repo):
 
 def test_id_ausente_e_erro(repo):
     plan(repo, 'title = "x"\nkind = "plan"')
-    a = um(verify(repo), "id", "erro")
+    a = um(verify(repo), "id", "error")
     assert a.field_name == "id" and "missing" in a.message
 
 
 def test_id_repetido_no_mesmo_kind_e_erro(repo):
     plan(repo, name="a.md")
     plan(repo, name="b.md")
-    a = um(verify(repo), "id", "erro")
+    a = um(verify(repo), "id", "error")
     assert a.path == "docs/plans/b.md" and "also in docs/plans/a.md" in a.message
 
 
 def test_id_repetido_entre_kinds_diferentes_e_erro(repo):
     plan(repo)
     escrever(repo, "docs/decisions/d.md", 'id = "pjc"\nkind = "decision"')
-    a = um(verify(repo), "id", "erro")  # the later path in sorted order is the repeat
+    a = um(verify(repo), "id", "error")  # the later path in sorted order is the repeat
     assert a.path == "docs/plans/pjc.md" and "docs/decisions/d.md" in a.message
 
 
@@ -142,7 +142,7 @@ def test_id_diferentes_nao_sao_duplicados(repo):
 
 def test_kind_fora_do_enum_e_erro(repo):
     plan(repo, PLANO.replace('kind = "plan"', 'kind = "plano"'))
-    a = um(verify(repo), "kind", "erro")
+    a = um(verify(repo), "kind", "error")
     assert a.field_name == "kind" and "plano" in a.message
 
 
@@ -156,15 +156,15 @@ def test_kind_ausente_e_inferido_pelo_caminho_e_so_avisa_no_estrito(repo):
     plan(repo, PLANO.replace('kind = "plan"\n', ""))
     unidade(repo, "a", u("pjc-1").replace('kind = "unit"\n', ""))
     rel = verify(repo)
-    assert rel.documentos == {"plan": 1, "unit": 1} and findings(rel, "kind") == []
+    assert rel.documents == {"plan": 1, "unit": 1} and findings(rel, "kind") == []
     strict = verify(repo, strict=True)
-    assert len(findings(strict, "kind", "aviso")) == 2
+    assert len(findings(strict, "kind", "warning")) == 2
     assert strict.code(strict=True) == 1
 
 
 def test_kind_declarado_vale_mais_que_o_caminho(repo):
     escrever(repo, "docs/plans/x.md", 'id = "x"\nkind = "runbook"')
-    assert verify(repo).documentos == {"runbook": 1}
+    assert verify(repo).documents == {"runbook": 1}
 
 
 # --- status ------------------------------------------------------------------------------
@@ -178,7 +178,7 @@ def test_status_validos_de_plan_unit_e_spec(repo, status):
 
 def test_status_de_plan_fora_do_enum_e_erro(repo):
     plan(repo, PLANO.replace('"active"', '"accepted"'))
-    assert um(verify(repo), "status", "erro").field_name == "status"
+    assert um(verify(repo), "status", "error").field_name == "status"
 
 
 @pytest.mark.parametrize("status", ["proposed", "accepted", "superseded", "rejected"])
@@ -189,13 +189,13 @@ def test_status_validos_de_decision(repo, status):
 
 def test_status_de_decision_fora_do_enum_e_erro(repo):
     escrever(repo, "docs/decisions/d.md", 'id = "d"\nkind = "decision"\nstatus = "draft"')
-    assert um(verify(repo), "status", "erro")
+    assert um(verify(repo), "status", "error")
 
 
 @pytest.mark.parametrize("kind", ["runbook", "session"])
 def test_runbook_e_session_nao_tem_status(repo, kind):
     escrever(repo, "docs/runbooks/r.md", f'id = "r"\nkind = "{kind}"\nstatus = "active"')
-    assert "has no status" in um(verify(repo), "status", "erro").message
+    assert "has no status" in um(verify(repo), "status", "error").message
 
 
 @pytest.mark.parametrize("kind", ["plan", "unit", "spec"])
@@ -205,7 +205,7 @@ def test_status_ausente_em_plan_unit_spec_avisa(repo, kind):
         "docs/x/a.md",
         f'id = "a"\ntitle = "t"\nkind = "{kind}"\nowner = "o"\nupdated_at = 2026-01-01',
     )
-    assert um(verify(repo, paths=[repo / "docs/x/a.md"]), "status", "aviso")
+    assert um(verify(repo, paths=[repo / "docs/x/a.md"]), "status", "warning")
 
 
 @pytest.mark.parametrize("kind", ["decision", "runbook", "session"])
@@ -220,7 +220,7 @@ def test_status_ausente_nos_outros_kinds_nao_avisa(repo, kind):
 def test_plan_sem_owner_e_sem_updated_at_avisa_cada_um(repo):
     plan(repo, 'id = "pjc"\nkind = "plan"\nstatus = "active"')
     rel = verify(repo)
-    assert {a.field_name for a in findings(rel, "missing-field", "aviso")} == {
+    assert {a.field_name for a in findings(rel, "missing-field", "warning")} == {
         "owner",
         "updated_at",
     }
@@ -253,7 +253,7 @@ def test_datas_validas(repo, value):
 )
 def test_datas_invalidas_sao_erro(repo, value):
     plan(repo, PLANO + f"\ncreated_at = {value}")
-    a = um(verify(repo), "date", "erro")
+    a = um(verify(repo), "date", "error")
     assert a.field_name == "created_at"
 
 
@@ -269,25 +269,25 @@ def test_tipo_errado_e_erro(repo, line):
     key = line.split(" ")[0]
     base = [ln for ln in u("pjc-1").splitlines() if not ln.startswith(f"{key} ")]
     unidade(repo, "a", "\n".join([*base, line]))
-    assert um(verify(repo), "type", "erro").field_name == key
+    assert um(verify(repo), "type", "error").field_name == key
 
 
 def test_campo_desconhecido_e_erro_em_unit_e_aviso_nos_outros(repo):
     unidade(repo, "a", u("pjc-1") + "\nfoo = 1")
     plan(repo, PLANO + "\nbar = 1")
     rel = verify(repo)
-    assert um(rel, "unknown-field", "erro").path.endswith("ut-a.md")
-    assert um(rel, "unknown-field", "aviso").path.endswith("pjc.md")
+    assert um(rel, "unknown-field", "error").path.endswith("ut-a.md")
+    assert um(rel, "unknown-field", "warning").path.endswith("pjc.md")
 
 
 def test_unit_sem_title_e_erro(repo):
     unidade(repo, "a", 'id = "pjc-1"\nkind = "unit"\nstatus = "draft"')
-    assert um(verify(repo), "missing-field", "erro").field_name == "title"
+    assert um(verify(repo), "missing-field", "error").field_name == "title"
 
 
 def test_area_fora_do_formato_avisa(repo):
     unidade(repo, "a", u("pjc-1") + '\narea = "PJC Calc"')
-    assert um(verify(repo), "area", "aviso")
+    assert um(verify(repo), "area", "warning")
     unidade(repo, "a", u("pjc-1") + '\narea = "pjc-calc"')
     assert findings(verify(repo), "area") == []
 
@@ -297,19 +297,19 @@ def test_area_fora_do_formato_avisa(repo):
 
 def test_apelido_antigo_avisa_depreciacao(repo):
     unidade(repo, "a", 'id = "pjc-1"\ntitulo = "T"\nkind = "unit"\nstatus = "draft"')
-    a = um(verify(repo), "deprecated-alias", "aviso")
+    a = um(verify(repo), "deprecated-alias", "warning")
     assert a.field_name == "titulo" and '"title"' in a.message
 
 
 def test_campo_nas_duas_grafias_e_erro(repo):
     unidade(repo, "a", u("pjc-1") + '\ntitulo = "T"')
-    a = um(verify(repo), "duplicate-field", "erro")
+    a = um(verify(repo), "duplicate-field", "error")
     assert "duplicate field: title and titulo" in a.message
 
 
 def test_erro_cita_a_grafia_escrita(repo):
     unidade(repo, "a", u("pjc-1") + '\ndepende_de = ["zzz"]')
-    a = um(verify(repo), "reference", "erro")
+    a = um(verify(repo), "reference", "error")
     assert a.field_name == "depende_de" and "depende_de" in a.message
 
 
@@ -318,7 +318,7 @@ def test_erro_cita_a_grafia_escrita(repo):
 
 def test_depends_on_e_absorbs_inexistentes_sao_erro(repo):
     unidade(repo, "a", u("pjc-1", 'depends_on = ["pjc-9"]\nabsorbs = ["pjc-8"]'))
-    assert {a.field_name for a in findings(verify(repo), "reference", "erro")} == {
+    assert {a.field_name for a in findings(verify(repo), "reference", "error")} == {
         "depends_on",
         "absorbs",
     }
@@ -335,14 +335,14 @@ def test_plan_deve_apontar_para_um_plano_existente(repo):
     unidade(repo, "a", u("pjc-1", 'plan = "pjc"'))
     unidade(repo, "b", u("pjc-2", 'plan = "nao-existe"'))
     unidade(repo, "c", u("pjc-3", 'plan = "pjc-1"'))  # exists, but is a unit
-    errors = findings(verify(repo), "reference", "erro")
+    errors = findings(verify(repo), "reference", "error")
     assert sorted(Path(a.path).name for a in errors) == ["ut-b.md", "ut-c.md"]
 
 
 def test_ciclo_de_dependencia_e_erro(repo):
     unidade(repo, "a", u("pjc-1", 'depends_on = ["pjc-2"]'))
     unidade(repo, "b", u("pjc-2", 'depends_on = ["pjc-1"]'))
-    assert "pjc-1 -> pjc-2 -> pjc-1" in um(verify(repo), "cycle", "erro").message
+    assert "pjc-1 -> pjc-2 -> pjc-1" in um(verify(repo), "cycle", "error").message
 
 
 def test_dependencia_em_cadeia_sem_ciclo(repo):
@@ -362,7 +362,7 @@ def test_dependencia_em_cadeia_sem_ciclo(repo):
 def test_status_aberto_com_fase_mesclada_avisa(repo, status, avisa):
     unidade(repo, "a", u("pjc-1", status=status))
     rel = verify(repo, merged={"pjc-1"})
-    assert bool(findings(rel, "merged", "aviso")) is avisa
+    assert bool(findings(rel, "merged", "warning")) is avisa
 
 
 def test_fase_que_o_bifrost_nao_conhece_ou_nao_mesclou_nao_avisa(repo):
@@ -373,7 +373,7 @@ def test_fase_que_o_bifrost_nao_conhece_ou_nao_mesclou_nao_avisa(repo):
 
 def test_aviso_de_mesclada_cita_o_status_declarado(repo):
     unidade(repo, "a", u("pjc-1", status="active"))
-    a = um(verify(repo, merged={"pjc-1"}), "merged", "aviso")
+    a = um(verify(repo, merged={"pjc-1"}), "merged", "warning")
     assert a.field_name == "status" and "active" in a.message
 
 
@@ -381,7 +381,7 @@ def test_unit_e_spec_com_o_mesmo_id_avisa_e_nao_e_erro(repo):
     unidade(repo, "a", u("pjc-1"))
     spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
     rel = verify(repo)
-    a = um(rel, "unit-and-spec", "aviso")
+    a = um(rel, "unit-and-spec", "warning")
     assert a.path.endswith("SPEC-a.md") and "ut-a.md" in a.message
     assert rel.errors == 0
 
@@ -389,7 +389,7 @@ def test_unit_e_spec_com_o_mesmo_id_avisa_e_nao_e_erro(repo):
 def test_dois_specs_com_o_mesmo_id_continua_erro(repo):
     spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
     spec(repo, "b", u("pjc-1").replace('"unit"', '"spec"'))
-    assert um(verify(repo), "id", "erro")
+    assert um(verify(repo), "id", "error")
 
 
 # --- warnings: cited paths -----------------------------------------------------------------
@@ -398,7 +398,7 @@ def test_dois_specs_com_o_mesmo_id_continua_erro(repo):
 def test_caminho_citado_que_nao_existe_avisa(repo):
     unidade(repo, "a", u("pjc-1"), "Veja `backend/x.py` e `docs/y.md`.\n")
     rel = verify(repo)
-    assert {a.message.split("'")[1] for a in findings(rel, "path", "aviso")} == {
+    assert {a.message.split("'")[1] for a in findings(rel, "path", "warning")} == {
         "backend/x.py",
         "docs/y.md",
     }
@@ -443,7 +443,7 @@ def test_raizes_vem_da_configuracao(repo):
 ])  # fmt: skip
 def test_sha_em_crase(repo, text, avisa):
     unidade(repo, "a", u("pjc-1"), f"Commit {text}.\n")
-    assert bool(findings(verify(repo), "anchor-sha", "aviso")) is avisa
+    assert bool(findings(verify(repo), "anchor-sha", "warning")) is avisa
 
 
 @pytest.mark.parametrize(("text", "avisa"), [
@@ -452,7 +452,7 @@ def test_sha_em_crase(repo, text, avisa):
 ])  # fmt: skip
 def test_numero_de_linha(repo, text, avisa):
     unidade(repo, "a", u("pjc-1"), f"Veja {text}.\n")
-    assert bool(findings(verify(repo), "anchor-line", "aviso")) is avisa
+    assert bool(findings(verify(repo), "anchor-line", "warning")) is avisa
 
 
 # --- warnings: relative links --------------------------------------------------------------
@@ -460,7 +460,7 @@ def test_numero_de_linha(repo, text, avisa):
 
 def test_link_relativo_que_nao_existe_avisa(repo):
     plan(repo, body="[x](nao-existe.md)\n")
-    a = um(verify(repo), "link", "aviso")
+    a = um(verify(repo), "link", "warning")
     assert "nao-existe.md" in a.message
 
 
@@ -508,20 +508,20 @@ def test_caminhos_dados_limitam_o_relatorio_mas_a_referencia_vale_para_todos(rep
     b = unidade(repo, "b", u("pjc-2", 'depends_on = ["pjc-1"]') + "\nfoo = 1")
     unidade(repo, "c", u("pjc-3", 'depends_on = ["zz"]'))
     rel = verify(repo, paths=[b])
-    assert rel.documentos == {"unit": 1}
+    assert rel.documents == {"unit": 1}
     assert [a.rule for a in rel.findings] == ["unknown-field"]
 
 
 def test_caminho_pode_ser_pasta(repo):
     unidade(repo, "a", u("pjc-1"))
     rel = verify(repo, paths=[repo / "docs/plans/unidades"])
-    assert rel.documentos == {"unit": 1}
+    assert rel.documents == {"unit": 1}
 
 
 def test_arquivo_fora_dos_globs_sem_kind_so_avisa_no_estrito(repo):
     file_path = escrever(repo, "notas/n.md", 'id = "n"')
     assert findings(verify(repo, paths=[file_path]), "kind") == []
-    assert findings(verify(repo, paths=[file_path], strict=True), "kind", "aviso")
+    assert findings(verify(repo, paths=[file_path], strict=True), "kind", "warning")
 
 
 def test_nao_escreve_nada(repo):
@@ -536,13 +536,13 @@ def test_ficha_substituida_por_spec_nao_tem_as_referencias_conferidas(repo):
     unidade(repo, "a", u("pjc-1", 'depends_on = ["fantasma"]'))
     spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
     rel = verify(repo)
-    assert findings(rel, "reference") == [] and findings(rel, "unit-and-spec", "aviso")
+    assert findings(rel, "reference") == [] and findings(rel, "unit-and-spec", "warning")
 
 
 def test_spec_que_substitui_a_ficha_tem_as_referencias_conferidas(repo):
     unidade(repo, "a", u("pjc-1"))
     spec(repo, "a", u("pjc-1", 'depends_on = ["fantasma"]').replace('"unit"', '"spec"'))
-    assert um(verify(repo), "reference", "erro").path.endswith("SPEC-a.md")
+    assert um(verify(repo), "reference", "error").path.endswith("SPEC-a.md")
 
 
 def test_caminho_que_nao_existe_e_erro_claro(repo):
@@ -552,7 +552,7 @@ def test_caminho_que_nao_existe_e_erro_claro(repo):
 
 def test_data_com_hora_do_toml_nao_e_data_valida(repo):
     plan(repo, PLANO + "\ncreated_at = 2026-11-04T10:00:00")
-    assert um(verify(repo), "date", "erro").field_name == "created_at"
+    assert um(verify(repo), "date", "error").field_name == "created_at"
 
 
 def test_terceiro_documento_com_o_mesmo_id_da_dupla_unit_spec_e_erro(repo):
@@ -560,10 +560,10 @@ def test_terceiro_documento_com_o_mesmo_id_da_dupla_unit_spec_e_erro(repo):
     spec(repo, "a", u("pjc-1").replace('"unit"', '"spec"'))
     spec(repo, "b", u("pjc-1").replace('"unit"', '"spec"'))
     rel = verify(repo)
-    assert um(rel, "id", "erro").path.endswith("SPEC-b.md")
-    assert len(findings(rel, "unit-and-spec", "aviso")) == 1
+    assert um(rel, "id", "error").path.endswith("SPEC-b.md")
+    assert len(findings(rel, "unit-and-spec", "warning")) == 1
 
 
 def test_spec_sem_title_e_erro(repo):
     spec(repo, "a", 'id = "pjc-1"\nkind = "spec"\nstatus = "draft"')
-    assert um(verify(repo), "missing-field", "erro").field_name == "title"
+    assert um(verify(repo), "missing-field", "error").field_name == "title"
