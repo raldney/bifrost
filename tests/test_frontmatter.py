@@ -16,7 +16,7 @@ ANTIGAS = {
 
 
 @pytest.mark.parametrize(("old", "new"), ANTIGAS.items())
-def test_apelido_vira_o_nome_canonico_com_aviso(old, new):
+def test_alias_becomes_canonical_name_with_warning(old, new):
     r = frontmatter.normalize({"id": "x", old: "v"})
     assert r.meta == {"id": "x", new: "v"}
     assert r.warnings == ((old, new),)
@@ -25,44 +25,44 @@ def test_apelido_vira_o_nome_canonico_com_aviso(old, new):
 
 
 @pytest.mark.parametrize("new", ANTIGAS.values())
-def test_nome_canonico_passa_sem_aviso(new):
+def test_canonical_name_passes_without_warning(new):
     r = frontmatter.normalize({new: "v"})
     assert r.meta == {new: "v"}
     assert r.warnings == () and r.written == {} and r.duplicates == ()
 
 
-def test_campo_nas_duas_grafias_e_duplicado_e_fica_o_canonico():
+def test_field_in_two_spellings_is_duplicate_and_stays_canonical():
     r = frontmatter.normalize({"title": "novo", "titulo": "velho"})
     assert r.meta == {"title": "novo"}
     assert r.duplicates == (("title", "titulo"),)
     assert r.warnings == ()
 
 
-def test_campo_desconhecido_nao_e_tocado():
+def test_unknown_field_is_not_touched():
     assert frontmatter.normalize({"foo": 1}).meta == {"foo": 1}
 
 
-def test_nao_muda_o_dicionario_de_entrada():
+def test_does_not_change_entry_dict():
     meta = {"titulo": "a"}
     frontmatter.normalize(meta)
     assert meta == {"titulo": "a"}
 
 
-def test_separar_devolve_meta_e_corpo():
+def test_split_returns_meta_and_body():
     meta, error, body = frontmatter.split_front_matter('+++\nid = "a"\n+++\n\nTexto\n')
     assert (meta, error) == ({"id": "a"}, None)
     assert body == "\nTexto\n"
 
 
-def test_separar_sem_front_matter():
+def test_split_without_front_matter():
     assert frontmatter.split_front_matter("# Titulo\n") == (None, None, "# Titulo\n")
 
 
-def test_separar_sem_fechamento():
+def test_split_without_closing_marker():
     text = '+++\nid = "a"\n'
     assert frontmatter.split_front_matter(text) == (None, "no closing '+++' line", text)
 
 
-def test_separar_toml_invalido():
+def test_split_invalid_toml():
     error = frontmatter.split_front_matter("+++\nid = \n+++\n")[1]
     assert error is not None and error.startswith("invalid TOML")

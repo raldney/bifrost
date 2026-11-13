@@ -319,10 +319,10 @@ def test_help_texts_have_no_portuguese_words(capsys):
 
 
 def test_submit_review_stores_the_english_severity_for_an_old_one(con, repo):
-    from tests.test_core import entregar
+    from tests.test_core import deliver
 
     phase(con, "a")
-    _, r = entregar(con, repo, "g1", "a")
+    _, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"])
     core.submit_review(
         con, repo, "c1", r["review"], "changes_requested", findings=[finding(severity="BLOQUEANTE")]
@@ -337,7 +337,7 @@ def test_submit_review_stores_the_english_severity_for_an_old_one(con, repo):
 
 @pytest.mark.parametrize("what", ["queue", "fila"])
 def test_wait_for_accepts_queue_and_the_old_fila(repo, tmp_path, what):
-    from tests.test_server import conversar, data
+    from tests.test_server import data, run_session
     from tests.test_server import phase as seed_phase
 
     db = tmp_path / "s.db"
@@ -348,7 +348,7 @@ def test_wait_for_accepts_queue_and_the_old_fila(repo, tmp_path, what):
     async def script(s):
         return data(await s.call_tool("wait_for", {"what": what, "timeout_s": 1}))
 
-    out = conversar(repo, db, "g1", script)
+    out = run_session(repo, db, "g1", script)
     assert out["found"] is True
     assert [item["phase"] for item in out["data"]] == ["a"]
     assert out["data"][0]["action"] == "start"

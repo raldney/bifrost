@@ -1,5 +1,5 @@
-"""`bifrost merge` nativo: head == review aprovado, checks, merge --no-ff na base DA FASE, push,
-MERGED verificado no git, hooks `depois`. Fase de branch fora do padrão e base `staging`."""
+"""Native `bifrost merge`: head == approved review, checks, merge --no-ff into the PHASE's base,
+push, MERGED verified in git, `depois` hooks. Branch outside the pattern, base `staging`."""
 
 import subprocess
 import sys
@@ -11,16 +11,17 @@ from bifrost import cli, core
 from bifrost.config import Config, MergeCfg
 from bifrost.errors import BifrostError
 from bifrost.merge import merge_phase
-from tests.conftest import commitar, git
-from tests.test_cli import phase, rodar
+from tests.conftest import commit_file, git
+from tests.test_cli import phase, run
 
 T0 = 1_000_000.0
-BRANCH = "feat/cancel-1-1-perfect"  # nem casa com o `pjc-<UT>` que o integrar.sh do extrator supõe
+# does not match the `pjc-<UT>` the extractor's integrar.sh assumes
+BRANCH = "feat/cancel-1-1-perfect"
 
 
 @pytest.fixture
-def montado(repo, tmp_path):
-    """Fase `cancel-1.1` APPROVED na base `staging`, com checkout de integração em worktree."""
+def built(repo, tmp_path):
+    """Phase `cancel-1.1` APPROVED on base `staging`, with an integration checkout in a worktree."""
     git(repo, "branch", "staging", "origin/integ")
     git(repo, "push", "-q", "origin", "staging")
     db = tmp_path / "m.db"
@@ -28,7 +29,7 @@ def montado(repo, tmp_path):
     core.seed(con, repo, [phase("cancel-1.1", base_branch="staging", branch=BRANCH)])
     data = core.start_phase(con, repo, "g1", "cancel-1.1", now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]
-    commitar(wt, "a.txt", "feito\n")
+    commit_file(wt, "a.txt", "feito\n")
     r = core.request_review(con, wt, "g1", "r", "ok", now=T0)
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
@@ -47,8 +48,8 @@ def py(tmp_path, name, body):
     return f"{sys.executable} {p}"
 
 
-def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado, repo, tmp_path):
-    con, _, wt, integration_checkout, review = montado
+def test_native_merge_integrates_into_phase_base_marks_merged_and_runs_hooks(built, repo, tmp_path):
+    con, _, wt, integration_checkout, review = built
     mark = tmp_path / "check-cwd"
     after = tmp_path / "depois"
     checks = py(tmp_path, "c.py", f"import os;open(r'{mark}','w').write(os.getcwd())")
@@ -63,18 +64,18 @@ def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado,
     assert r["merge"] == "ok"
     head = git(wt, "rev-parse", "HEAD")
     git(repo, "fetch", "-q", "origin", "staging")
-    assert git(repo, "merge-base", "--is-ancestor", head, "origin/staging") == ""  # no remoto
+    assert git(repo, "merge-base", "--is-ancestor", head, "origin/staging") == ""  # on the remote
     assert len(git(repo, "log", "-1", "--format=%P", "origin/staging").split()) == 2  # --no-ff
     assert core.phase_status(con, "cancel-1.1") == "MERGED"
     assert con.execute("SELECT merged_sha FROM phases").fetchone()[0] == head
-    assert mark.read_text() == str(wt.resolve())  # checks rodam no worktree DA FASE
+    assert mark.read_text() == str(wt.resolve())  # checks run in the PHASE's worktree
     # the hook gets the new variable name and the old one (hooks written before the rename)
     assert after.read_text() == f"cancel-1.1|cancel-1.1|{BRANCH}|staging|{review}"
 
 
-def test_recusa_se_o_head_da_branch_diverge_do_review_aprovado(montado, repo):
-    con, _, wt, integration_checkout, _ = montado
-    commitar(wt, "b.txt", "depois da aprovação\n")
+def test_refuses_if_branch_head_diverges_from_approved_review(built, repo):
+    con, _, wt, integration_checkout, _ = built
+    commit_file(wt, "b.txt", "depois da aprovação\n")
     with pytest.raises(BifrostError) as e:
         merge_phase(con, repo, cfg(integration_checkout), "cancel-1.1")
     assert e.value.code == "MERGE_HEAD_DIVERGED"
@@ -82,27 +83,27 @@ def test_recusa_se_o_head_da_branch_diverge_do_review_aprovado(montado, repo):
     assert not (integration_checkout / "a.txt").exists()
 
 
-def test_check_que_falha_recusa_e_nao_mescla(montado, repo, tmp_path):
-    con, _, _, integration_checkout, _ = montado
-    ruim = py(tmp_path, "r.py", "print('FALHOU-AQUI');raise SystemExit(3)")
+def test_failing_check_refuses_and_does_not_merge(built, repo, tmp_path):
+    con, _, _, integration_checkout, _ = built
+    bad = py(tmp_path, "r.py", "print('FALHOU-AQUI');raise SystemExit(3)")
     with pytest.raises(BifrostError) as e:
-        merge_phase(con, repo, cfg(integration_checkout, checks=(ruim,)), "cancel-1.1")
+        merge_phase(con, repo, cfg(integration_checkout, checks=(bad,)), "cancel-1.1")
     assert e.value.code == "MERGE_CHECK_FAILED" and "FALHOU-AQUI" in str(e.value)
     assert not (integration_checkout / "a.txt").exists()
 
 
-def test_checkout_de_integracao_em_outra_branch_e_recusado(montado, repo, tmp_path):
-    con, _, _, _, _ = montado
-    errado = tmp_path / "errado"
-    git(repo, "worktree", "add", "-q", str(errado), "-b", "outra", "origin/integ")
+def test_checkout_of_integration_branch_elsewhere_is_refused(built, repo, tmp_path):
+    con, _, _, _, _ = built
+    wrong = tmp_path / "errado"
+    git(repo, "worktree", "add", "-q", str(wrong), "-b", "outra", "origin/integ")
     with pytest.raises(BifrostError) as e:
-        merge_phase(con, repo, cfg(errado), "cancel-1.1")
+        merge_phase(con, repo, cfg(wrong), "cancel-1.1")
     assert e.value.code == "MERGE_WRONG_BASE" and "staging" in str(e.value)
 
 
-def test_conflito_aborta_o_merge_e_deixa_a_base_limpa(montado, repo):
-    con, _, _, integration_checkout, _ = montado
-    commitar(integration_checkout, "a.txt", "outra coisa\n", "conflita")
+def test_conflict_aborts_merge_and_leaves_base_clean(built, repo):
+    con, _, _, integration_checkout, _ = built
+    commit_file(integration_checkout, "a.txt", "outra coisa\n", "conflita")
     git(integration_checkout, "push", "-q", "origin", "staging")
     with pytest.raises(BifrostError) as e:
         merge_phase(con, repo, cfg(integration_checkout), "cancel-1.1")
@@ -111,21 +112,21 @@ def test_conflito_aborta_o_merge_e_deixa_a_base_limpa(montado, repo):
     assert core.phase_status(con, "cancel-1.1") != "MERGED"
 
 
-def test_base_atrasada_e_atualizada_antes_do_merge(montado, repo, tmp_path):
-    con, _, _, integration_checkout, _ = montado
-    outro = tmp_path / "outro"
+def test_base_behind_is_updated_before_merge(built, repo, tmp_path):
+    con, _, _, integration_checkout, _ = built
+    other = tmp_path / "outro"
     source = git(repo, "remote", "get-url", "origin")
-    subprocess.run(["git", "clone", "-q", "-b", "staging", source, str(outro)], check=True)
-    git(outro, "config", "user.email", "t@t")
-    git(outro, "config", "user.name", "t")
-    commitar(outro, "z.txt", "alheio\n")
-    git(outro, "push", "-q", "origin", "staging")
+    subprocess.run(["git", "clone", "-q", "-b", "staging", source, str(other)], check=True)
+    git(other, "config", "user.email", "t@t")
+    git(other, "config", "user.name", "t")
+    commit_file(other, "z.txt", "alheio\n")
+    git(other, "push", "-q", "origin", "staging")
     merge_phase(con, repo, cfg(integration_checkout), "cancel-1.1")
     assert (integration_checkout / "z.txt").exists() and (integration_checkout / "a.txt").exists()
 
 
-def test_cli_sem_script_usa_o_merge_nativo(montado, repo, tmp_path, monkeypatch):
-    con, db, _, integration_checkout, _ = montado
+def test_cli_without_script_uses_merge_native(built, repo, tmp_path, monkeypatch):
+    con, db, _, integration_checkout, _ = built
     con.close()
     (repo / ".bifrost").mkdir(exist_ok=True)
     (repo / ".bifrost" / "config.toml").write_text(
@@ -134,21 +135,21 @@ def test_cli_sem_script_usa_o_merge_nativo(montado, repo, tmp_path, monkeypatch)
     )
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
-    assert rodar(repo, db, "merge", "cancel-1.1") == 0
+    assert run(repo, db, "merge", "cancel-1.1") == 0
     con = core.open_db(db)
     assert core.phase_status(con, "cancel-1.1") == "MERGED"
 
 
-def test_mapa_worktrees_escolhe_o_checkout_pela_base_da_fase(montado, repo, tmp_path):
-    con, _, _, integration_checkout, _ = montado
-    outro = tmp_path / "outro-wt"
-    git(repo, "worktree", "add", "-q", str(outro), "-b", "refactor", "origin/integ")
-    c = Config(merge=MergeCfg(worktree=outro, worktrees={"staging": integration_checkout}))
-    assert merge_phase(con, repo, c, "cancel-1.1")["merge"] == "ok"  # mapa vence `worktree`
-    assert (integration_checkout / "a.txt").exists() and not (outro / "a.txt").exists()
+def test_worktree_map_chooses_checkout_by_phase_base(built, repo, tmp_path):
+    con, _, _, integration_checkout, _ = built
+    other = tmp_path / "outro-wt"
+    git(repo, "worktree", "add", "-q", str(other), "-b", "refactor", "origin/integ")
+    c = Config(merge=MergeCfg(worktree=other, worktrees={"staging": integration_checkout}))
+    assert merge_phase(con, repo, c, "cancel-1.1")["merge"] == "ok"  # map wins over `worktree`
+    assert (integration_checkout / "a.txt").exists() and not (other / "a.txt").exists()
 
 
-def test_config_le_o_mapa_merge_worktrees(tmp_path):
+def test_config_reads_merge_worktrees_map(tmp_path):
     from bifrost import config
 
     (tmp_path / ".bifrost").mkdir()
@@ -159,18 +160,18 @@ def test_config_le_o_mapa_merge_worktrees(tmp_path):
     assert w == {"staging": Path("."), "refactor/x": Path(".claude/worktrees/integ")}
 
 
-def test_push_rejeitado_tenta_de_novo_apos_integrar_o_remoto(montado, repo, tmp_path):
-    con, _, _, integration_checkout, _ = montado
-    gancho = repo.parent / "origem.git" / "hooks" / "pre-receive"
+def test_rejected_push_retries_after_fetching_remote_integrate(built, repo, tmp_path):
+    con, _, _, integration_checkout, _ = built
+    hook = repo.parent / "origem.git" / "hooks" / "pre-receive"
     mark = tmp_path / "ja-recusou"
-    gancho.write_text(f"#!/bin/sh\nif [ ! -e {mark} ]; then touch {mark}; exit 1; fi\n")
-    gancho.chmod(0o755)
+    hook.write_text(f"#!/bin/sh\nif [ ! -e {mark} ]; then touch {mark}; exit 1; fi\n")
+    hook.chmod(0o755)
     assert merge_phase(con, repo, cfg(integration_checkout), "cancel-1.1")["merge"] == "ok"
     assert mark.exists()
 
 
-def test_doctor_reparar_pela_cli_de_ponta_a_ponta(montado, repo, capsys):
-    con, db, _, _, _ = montado
+def test_doctor_repair_end_to_end_via_cli(built, repo, capsys):
+    con, db, _, _, _ = built
     con.execute("DROP INDEX idx_reviews_um_aberto")
     for t in (1, 2):
         con.execute(
@@ -179,9 +180,9 @@ def test_doctor_reparar_pela_cli_de_ponta_a_ponta(montado, repo, capsys):
             (T0 + t,),
         )
     con.close()
-    assert rodar(repo, db, "doctor") == 1
+    assert run(repo, db, "doctor") == 1
     assert "open reviews" in capsys.readouterr().out
-    rodar(repo, db, "doctor", "--repair")
+    run(repo, db, "doctor", "--repair")
     assert "marked SUPERSEDED" in capsys.readouterr().out
     c = core.open_db(db)
     assert core.phases_with_duplicate_review(c) == {}

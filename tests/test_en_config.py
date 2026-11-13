@@ -113,7 +113,7 @@ def test_portuguese_keys_give_exactly_the_same_config(tmp_path):
     assert old == new
 
 
-def test_old_value_recusar_is_refuse(tmp_path):
+def test_old_value_recusar_still_means_refuse(tmp_path):
     write(tmp_path, 'touches_vazio = "recusar"\n')
     assert config.load(tmp_path).empty_touches == "refuse"
 
@@ -137,7 +137,7 @@ def test_new_values_refuse_and_allow(tmp_path):
         ('[review_gate]\ncomandos = ["x {files}"]\ncommands = ["x {files}"]', "comandos"),
     ],
 )
-def test_both_spellings_of_one_key_is_an_error(tmp_path, old, new):
+def test_both_spellings_of_one_key_is_error(tmp_path, old, new):
     write(tmp_path, old + "\n")
     with pytest.raises(BifrostError, match=new) as e:
         config.load(tmp_path)
@@ -149,7 +149,7 @@ def test_default_branch_pattern_uses_the_phase_group():
     assert m is not None and m.group("phase") == "1.4"
 
 
-def test_branch_pattern_needs_a_phase_group_but_fase_still_counts(tmp_path):
+def test_branch_pattern_needs_phase_group_but_old_fase_still_counts(tmp_path):
     write(tmp_path, 'branch_pattern = "wip/(?P<other>.+)"\n')
     with pytest.raises(BifrostError, match="phase"):
         config.load(tmp_path)

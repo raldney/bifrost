@@ -1,4 +1,4 @@
-"""O plano como fonte da fila: fichas com front matter -> fases; estado -> tabela do plano."""
+"""The plan as the queue source: cards with front matter -> phases; state -> plan table."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -22,14 +22,14 @@ def docs(tmp_path: Path) -> Path:
     d = tmp_path / "docs" / "plans" / "unidades"
     d.mkdir(parents=True)
     (d / "_comum.md").write_text("# Regras de execução\n")
-    unit(d, "0-1", id='"pjc-0.1"', titulo='"Base"', raia='"A"', prioridade=1)
-    unit(d, "1-4", id='"pjc-1.4"', titulo='"Pontos"', raia='"C"', depende_de='["pjc-0.1"]',
-          toca='["backend/x.py", "backend/y/**"]')  # fmt: skip
-    unit(d, "9", id='"pjc-9"', titulo='"Depois"', depende_de='["pjc-1.4"]', prioridade=3)
+    unit(d, "0-1", id='"pjc-0.1"', title='"Base"', lane='"A"', priority=1)
+    unit(d, "1-4", id='"pjc-1.4"', title='"Pontos"', lane='"C"', depends_on='["pjc-0.1"]',
+          touches='["backend/x.py", "backend/y/**"]')  # fmt: skip
+    unit(d, "9", id='"pjc-9"', title='"Depois"', depends_on='["pjc-1.4"]', priority=3)
     return d
 
 
-def test_le_a_ficha_com_todos_os_campos(docs):
+def test_reads_card_with_all_fields(docs):
     f = plan.read_unit(docs / "ut-1-4.md")
     assert f is not None
     assert (f.id, f.title, f.lane, f.depends_on, f.touches, f.phase) == (
@@ -38,7 +38,7 @@ def test_le_a_ficha_com_todos_os_campos(docs):
     assert f.priority == 2 and f.critical is False
 
 
-def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
+def test_file_without_front_matter_is_not_a_unit(tmp_path):
     file_path = tmp_path / "ut-x.md"
     file_path.write_text("# só um texto\n")
     assert plan.read_unit(file_path) is None
@@ -53,20 +53,20 @@ def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
         ('+++\nid = "a"\n+++\n', "missing title"),
     ],
 )
-def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, content, msg):
+def test_invalid_front_matter_says_what_is_wrong(tmp_path, content, msg):
     file_path = tmp_path / "ut-z.md"
     file_path.write_text(content)
     with pytest.raises(BifrostError, match=msg):
         plan.read_unit(file_path)
 
 
-def test_id_repetido_e_recusado(docs):
-    unit(docs, "dup", id='"pjc-1.4"', titulo='"Outra"')
+def test_repeated_id_is_refused(docs):
+    unit(docs, "dup", id='"pjc-1.4"', title='"Outra"')
     with pytest.raises(BifrostError, match=r"duplicate id: pjc-1\.4"):
         plan.read_units(docs)
 
 
-def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, docs):
+def test_sync_creates_queue_with_dependencies_scope_and_instruction(con, repo, docs):
     units = plan.read_units(docs)
     r = plan.synchronize(con, repo, units, base_branch="integ", plan="docs/plano.md")
     assert r["phases"] == 3 and sorted(r["new"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"]
@@ -81,7 +81,7 @@ def test_sincronizar_cria_a_fila_com_dependencias_escopo_e_instrucao(con, repo, 
     assert [x["phase"] for x in core.ready_work(con, "g1")["queue"]] == ["pjc-0.1"]
 
 
-def test_sincronizar_e_idempotente_e_nao_toca_no_estado(con, repo, docs):
+def test_sync_is_idempotent_and_does_not_touch_state(con, repo, docs):
     units = plan.read_units(docs)
     plan.synchronize(con, repo, units, base_branch="integ", plan="p.md")
     core.start_phase(con, repo, "g1", "pjc-0.1", now=1_000_000.0, fetch=False)
@@ -89,22 +89,22 @@ def test_sincronizar_e_idempotente_e_nao_toca_no_estado(con, repo, docs):
     assert core.phase_status(con, "pjc-0.1", 1_000_000.0) == "IN_PROGRESS"
 
 
-def test_editar_a_ficha_muda_a_fila(con, repo, docs):
+def test_edit_card_changes_queue(con, repo, docs):
     plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
-    unit(docs, "1-4", id='"pjc-1.4"', titulo='"Pontos v2"', raia='"D"', depende_de="[]")
+    unit(docs, "1-4", id='"pjc-1.4"', title='"Pontos v2"', lane='"D"', depends_on="[]")
     plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     f = con.execute("SELECT title, lane FROM phases WHERE id='pjc-1.4'").fetchone()
     assert (f["title"], f["lane"]) == ("Pontos v2", "D")
     assert core.blockers(con, "pjc-1.4") == []
 
 
-def test_dependencia_fora_das_fichas_e_erro(con, repo, docs):
-    unit(docs, "7", id='"pjc-7"', titulo='"X"', depende_de='["pjc-nao-existe"]')
+def test_dependency_outside_cards_is_error(con, repo, docs):
+    unit(docs, "7", id='"pjc-7"', title='"X"', depends_on='["pjc-nao-existe"]')
     with pytest.raises(BifrostError, match=r"depends on 'pjc-nao-existe'"):
         plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
 
 
-def test_tabela_mostra_o_estado_de_cada_unidade(con, repo, docs):
+def test_table_shows_state_of_each_unit(con, repo, docs):
     units = plan.read_units(docs)
     before = plan.table(con, units)
     assert before.count("? not synced") == 3
@@ -119,11 +119,11 @@ def test_tabela_mostra_o_estado_de_cada_unidade(con, repo, docs):
     assert "docs/plans/unidades/ut-1-4.md" in t and str(docs.parent.parent.parent) not in t
     con.execute("UPDATE phases SET merged_sha='abc' WHERE id='pjc-0.1'")
     t2 = plan.table(con, units)
-    assert "✅ merged" in t2 and "⏳ queued" in t2  # a 1.4 destravou
+    assert "✅ merged" in t2 and "⏳ queued" in t2  # 1.4 unlocked
     assert t2.splitlines()[-1] == "_1 of 3 units merged._"
 
 
-def test_tabela_distingue_andamento_review_e_correcao(con, repo, docs):
+def test_table_distinguishes_progress_review_and_fix(con, repo, docs):
     units = plan.read_units(docs)
     plan.synchronize(con, repo, units, base_branch="integ", plan="p.md")
     core.start_phase(con, repo, "g1", "pjc-0.1", now=1_000_000.0, fetch=False)
@@ -137,7 +137,7 @@ def test_tabela_distingue_andamento_review_e_correcao(con, repo, docs):
     assert "🔁 being fixed" in plan.table(con, units, 1_000_000.0)
 
 
-def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
+def test_save_table_replaces_only_content_between_markers(tmp_path):
     md = tmp_path / "plano.md"
     md.write_text(f"# Plano\n\nantes\n\n{plan.MARKER_START}\nvelho\n{plan.MARKER_END}\n\ndepois\n")
     assert plan.write_table(md, "NOVA TABELA") is True
@@ -145,17 +145,17 @@ def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
         md.read_text()
         == f"# Plano\n\nantes\n\n{plan.MARKER_START}\nNOVA TABELA\n{plan.MARKER_END}\n\ndepois\n"
     )
-    assert plan.write_table(md, "NOVA TABELA") is False  # idempotente
+    assert plan.write_table(md, "NOVA TABELA") is False  # idempotent
 
 
-def test_gravar_tabela_sem_marcadores_diz_o_que_falta(tmp_path):
+def test_save_table_without_markers_says_so(tmp_path):
     md = tmp_path / "plano.md"
     md.write_text("# Plano sem fila\n")
     with pytest.raises(BifrostError, match="are missing"):
         plan.write_table(md, "x")
 
 
-def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
+def test_cli_plan_sync_end_to_end(repo, docs, tmp_path, capsys):
     md = tmp_path / "plano.md"
     md.write_text(f"# Plano\n{plan.MARKER_START}\n{plan.MARKER_END}\n")
     db = tmp_path / "s.db"
@@ -173,12 +173,12 @@ def test_cli_plan_sync_de_ponta_a_ponta(repo, docs, tmp_path, capsys):
         cli.main([*base, "plan", "sync", str(docs), "--plan", str(md), "--base-branch", "integ"])
         == 0
     )
-    assert '"plan_updated": false' in capsys.readouterr().out  # nada mudou
+    assert '"plan_updated": false' in capsys.readouterr().out  # nothing changed
 
 
-def test_fichas_saem_em_ordem_natural_do_id(tmp_path):
+def test_cards_listed_in_natural_id_order(tmp_path):
     for name in ("3-10", "3-2", "3-1", "4-1r", "4-1w", "10"):
-        unit(tmp_path, name, id=f'"pjc-{name.replace("-", ".")}"', titulo='"x"')
+        unit(tmp_path, name, id=f'"pjc-{name.replace("-", ".")}"', title='"x"')
     ids = [f.id for f in plan.read_units(tmp_path)]
     assert ids == ["pjc-3.1", "pjc-3.2", "pjc-3.10", "pjc-4.1r", "pjc-4.1w", "pjc-10"]
 
@@ -190,48 +190,48 @@ def spec(dir_: Path, name: str, **meta) -> Path:
     return file_path
 
 
-def test_spec_absorve_a_ficha_e_herda_as_dependencias(docs, tmp_path):
+def test_spec_absorbs_card_and_inherits_dependencies(docs, tmp_path):
     s = tmp_path / "specs"
     s.mkdir()
     spec(
-        s, "1.4", id='"pjc-1.4"', titulo='"Pontos+9"', absorve='["pjc-9"]', depende_de='["pjc-0.1"]'
+        s, "1.4", id='"pjc-1.4"', title='"Pontos+9"', absorbs='["pjc-9"]', depends_on='["pjc-0.1"]'
     )
     units = plan.read_units(docs, s)
     assert [f.id for f in units] == ["pjc-0.1", "pjc-1.4"]
     assert units[1].file.name == "SPEC-1.4.md" and units[1].absorbs == ("pjc-9",)
 
 
-def test_dependencia_da_absorvida_vira_a_da_dona(docs, tmp_path):
-    unit(docs, "10", id='"pjc-10"', titulo='"Fim"', depende_de='["pjc-9"]')
+def test_dependency_of_absorbed_unit_moves_to_owner(docs, tmp_path):
+    unit(docs, "10", id='"pjc-10"', title='"Fim"', depends_on='["pjc-9"]')
     s = tmp_path / "specs"
     s.mkdir()
-    spec(s, "1.4", id='"pjc-1.4"', titulo='"Pontos"', absorve='["pjc-9"]')
+    spec(s, "1.4", id='"pjc-1.4"', title='"Pontos"', absorbs='["pjc-9"]')
     end = next(f for f in plan.read_units(docs, s) if f.id == "pjc-10")
     assert end.depends_on == ("pjc-1.4",)
 
 
-def test_absorcao_mutua_e_erro(docs, tmp_path):
+def test_mutual_absorption_is_error(docs, tmp_path):
     s = tmp_path / "specs"
     s.mkdir()
-    spec(s, "1.4", id='"pjc-1.4"', titulo='"A"', absorve='["pjc-9"]')
-    spec(s, "9", id='"pjc-9"', titulo='"B"', absorve='["pjc-1.4"]')
+    spec(s, "1.4", id='"pjc-1.4"', title='"A"', absorbs='["pjc-9"]')
+    spec(s, "9", id='"pjc-9"', title='"B"', absorbs='["pjc-1.4"]')
     with pytest.raises(BifrostError, match="absorb each other"):
         plan.read_units(docs, s)
 
 
-def test_tabela_mostra_as_absorvidas_na_dona(docs, tmp_path):
+def test_table_shows_absorbed_unit_under_owner(docs, tmp_path):
     s = tmp_path / "specs"
     s.mkdir()
-    spec(s, "1.4", id='"pjc-1.4"', titulo='"Pontos"', absorve='["pjc-9"]')
+    spec(s, "1.4", id='"pjc-1.4"', title='"Pontos"', absorbs='["pjc-9"]')
     con = core.open_db(tmp_path / "x.db")
     assert "1.4 (+9)" in plan.table(con, plan.read_units(docs, s))
 
 
-def test_varias_pastas_de_specs_e_prefixos_diferentes(docs, tmp_path):
+def test_several_spec_folders_with_different_prefixes(docs, tmp_path):
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir(), b.mkdir()
-    spec(a, "1.4", id='"pjc-1.4"', titulo='"Pontos"')
-    spec(b, "1.1", id='"ocr-1.1"', titulo='"OCR"', depende_de='["pjc-1.4"]')
+    spec(a, "1.4", id='"pjc-1.4"', title='"Pontos"')
+    spec(b, "1.1", id='"ocr-1.1"', title='"OCR"', depends_on='["pjc-1.4"]')
     units = plan.read_units(docs, [a, b])
     assert {f.id for f in units} == {"pjc-0.1", "pjc-1.4", "pjc-9", "ocr-1.1"}
     con = core.open_db(tmp_path / "x.db")
@@ -239,11 +239,11 @@ def test_varias_pastas_de_specs_e_prefixos_diferentes(docs, tmp_path):
     assert "| 1.1 | OCR |" in t and "| 1.4 |" in t
 
 
-def test_indice_lista_as_specs_de_todas_as_areas(tmp_path):
+def test_index_lists_specs_of_all_areas(tmp_path):
     root = tmp_path / "specs"
     for area, id_ in (("pjc", "pjc-1.4"), ("ocr", "ocr-1.1")):
         (root / area).mkdir(parents=True)
-        spec(root / area, id_.split("-")[1], id=f'"{id_}"', titulo=f'"T {area}"')
+        spec(root / area, id_.split("-")[1], id=f'"{id_}"', title=f'"T {area}"')
         (root / area / f"SPEC-{id_.split('-')[1]}.md").write_text(
             f'+++\nid = "{id_}"\ntitulo = "T {area}"\n+++\n\n| **Estado** | aprovada |\n'
         )
@@ -253,7 +253,7 @@ def test_indice_lista_as_specs_de_todas_as_areas(tmp_path):
     assert "| pjc | [SPEC-1.4]" in t and "_2 specs._" in t
 
 
-def test_podar_apaga_so_a_fase_que_saiu_do_plano_e_esta_livre(con, repo, docs):
+def test_prune_deletes_only_free_phases_that_left_plan(con, repo, docs):
     plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     core.upsert_phase(con, "pjc-velha", plan="pjc", phase="velha", slug="v", title="V",
                       instructions="i", base_branch="integ", blocked_by=["pjc-0.1"])  # fmt: skip
@@ -267,7 +267,7 @@ def test_podar_apaga_so_a_fase_que_saiu_do_plano_e_esta_livre(con, repo, docs):
     ).fetchone()
 
 
-def test_podar_preserva_fase_reservada_e_mesclada(con, repo, docs):
+def test_prune_keeps_reserved_and_merged_phases(con, repo, docs):
     plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     for i in ("a", "b"):
         core.upsert_phase(con, f"pjc-{i}", plan="pjc", phase=i, slug=i, title=i,
@@ -277,7 +277,7 @@ def test_podar_preserva_fase_reservada_e_mesclada(con, repo, docs):
     assert plan.prune(con, plan.read_units(docs), now=1_000_000.0) == []
 
 
-def test_descobrir_specs_acha_as_pastas_de_area_ao_lado_do_plano(tmp_path):
+def test_discover_specs_finds_folders_beside_plan(tmp_path):
     units = tmp_path / "docs" / "plans" / "unidades"
     units.mkdir(parents=True)
     (tmp_path / "docs" / "specs" / "pjc").mkdir(parents=True)
@@ -287,22 +287,22 @@ def test_descobrir_specs_acha_as_pastas_de_area_ao_lado_do_plano(tmp_path):
     assert plan.discover_specs(tmp_path / "outro" / "a") == []
 
 
-def test_sync_informa_novas_e_atualizadas(con, repo, docs):
+def test_sync_reports_new_and_updated(con, repo, docs):
     r1 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     assert sorted(r1["new"]) == ["pjc-0.1", "pjc-1.4", "pjc-9"] and r1["updated"] == []
     r2 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     assert r2["new"] == [] and r2["updated"] == []
-    unit(docs, "9", id='"pjc-9"', titulo='"Depois, mudado"', depende_de='["pjc-1.4"]', prioridade=3)
+    unit(docs, "9", id='"pjc-9"', title='"Depois, mudado"', depends_on='["pjc-1.4"]', priority=3)
     r3 = plan.synchronize(con, repo, plan.read_units(docs), base_branch="integ", plan="p.md")
     assert r3["updated"] == ["pjc-9"]
 
 
-def test_tabela_mostra_fase_aprovada_sem_quebrar(con, repo, docs):
-    from tests.test_core import T0, entregar
+def test_table_shows_approved_phase_without_breaking(con, repo, docs):
+    from tests.test_core import T0, deliver
 
     units = plan.read_units(docs)
     plan.synchronize(con, repo, units, base_branch="integ", plan="p.md")
-    _, r = entregar(con, repo, "g1", "pjc-0.1", config=Config(empty_touches="allow"))
+    _, r = deliver(con, repo, "g1", "pjc-0.1", config=Config(empty_touches="allow"))
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
     assert "approved" in plan.table(con, units, T0)
@@ -324,7 +324,7 @@ SPEC_ANTIGA = 'id = "p-s"\ntitulo = "S"\nabsorve = ["p-c"]\ndepende_de = ["p-a"]
 SPEC_NOVA = 'id = "p-s"\ntitle = "S"\nabsorbs = ["p-c"]\ndepends_on = ["p-a"]'
 
 
-def _plano_em(base: Path, unit_files: dict[str, str], spec: str) -> tuple[Path, Path]:
+def _plan_in(base: Path, unit_files: dict[str, str], spec: str) -> tuple[Path, Path]:
     units, specs = base / "docs" / "plans" / "unidades", base / "docs" / "specs" / "x"
     units.mkdir(parents=True)
     specs.mkdir(parents=True)
@@ -334,9 +334,9 @@ def _plano_em(base: Path, unit_files: dict[str, str], spec: str) -> tuple[Path, 
     return units, specs
 
 
-def test_fila_identica_nas_duas_grafias(con, repo, tmp_path):
-    ant, spec_ant = _plano_em(tmp_path / "antigo", ANTIGAS, SPEC_ANTIGA)
-    nov, spec_nov = _plano_em(tmp_path / "novo", NOVAS, SPEC_NOVA)
+def test_queue_identical_in_two_spellings(con, repo, tmp_path):
+    ant, spec_ant = _plan_in(tmp_path / "antigo", ANTIGAS, SPEC_ANTIGA)
+    nov, spec_nov = _plan_in(tmp_path / "novo", NOVAS, SPEC_NOVA)
     f_ant = plan.read_units(ant, spec_ant)
     f_nov = plan.read_units(nov, spec_nov)
     assert [f.id for f in f_ant] == ["p-a", "p-b", "p-s"]
@@ -346,14 +346,14 @@ def test_fila_identica_nas_duas_grafias(con, repo, tmp_path):
     assert r["new"] == [] and r["updated"] == []
 
 
-def test_campo_nas_duas_grafias_e_erro(tmp_path):
+def test_field_in_two_spellings_is_error(tmp_path):
     file_path = tmp_path / "ut-x.md"
     file_path.write_text('+++\nid = "a"\ntitle = "t"\ntitulo = "t"\n+++\n')
     with pytest.raises(BifrostError, match=r"duplicate field: title and titulo"):
         plan.read_unit(file_path)
 
 
-def test_ficha_aceita_os_campos_novos_do_padrao(tmp_path):
+def test_card_accepts_new_fields_by_default(tmp_path):
     file_path = tmp_path / "ut-x.md"
     file_path.write_text(
         '+++\nid = "a"\ntitle = "t"\nkind = "unit"\nstatus = "active"\nowner = "o"\n'

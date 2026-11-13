@@ -7,7 +7,7 @@ import pytest
 from bifrost import cli, core, plan, state_mirror
 from bifrost.core import BifrostError
 from tests.conftest import phase
-from tests.test_core import T0, entregar, ids
+from tests.test_core import T0, deliver, ids
 
 FORA = T0 + core.PHASE_LEASE_S + 1  # the claim of a phase started at T0 has expired by now
 
@@ -22,7 +22,7 @@ def _dropped(con, phase_id):
 
 
 @pytest.mark.parametrize("reason", ["", "   \n\t"])
-def test_motivo_vazio_ou_so_espacos_e_recusado(con, reason):
+def test_abandon_with_empty_or_blank_reason_is_refused(con, reason):
     phase(con, "a")
     with pytest.raises(BifrostError) as e:
         core.abandon(con, "a", reason, now=T0)
@@ -30,7 +30,7 @@ def test_motivo_vazio_ou_so_espacos_e_recusado(con, reason):
     assert _dropped(con, "a")["dropped_at"] is None
 
 
-def test_fase_mesclada_e_recusada(con):
+def test_merged_phase_cannot_be_abandoned(con):
     phase(con, "a")
     con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='a'")
     with pytest.raises(BifrostError) as e:
@@ -38,7 +38,7 @@ def test_fase_mesclada_e_recusada(con):
     assert e.value.code == "PHASE_ALREADY_MERGED"
 
 
-def test_fase_ja_dropped_e_recusada(con):
+def test_already_dropped_phase_is_refused(con):
     phase(con, "a")
     core.abandon(con, "a", "primeiro motivo", now=T0)
     with pytest.raises(BifrostError) as e:
@@ -47,19 +47,19 @@ def test_fase_ja_dropped_e_recusada(con):
     assert _dropped(con, "a")["dropped_reason"] == "primeiro motivo"
 
 
-def test_fase_inexistente_e_recusada(con):
+def test_nonexistent_phase_is_refused(con):
     with pytest.raises(BifrostError) as e:
         core.abandon(con, "nao-existe", "reason", now=T0)
     assert e.value.code == "PHASE_NOT_FOUND"
 
 
 @pytest.mark.parametrize("stage", ["IN_PROGRESS", "IN_REVIEW", "APPROVED"])
-def test_em_andamento_em_revisao_ou_aprovada_e_recusada(con, repo, stage):
+def test_in_progress_in_review_or_approved_phase_is_refused(con, repo, stage):
     phase(con, "a")
     if stage == "IN_PROGRESS":
         core.start_phase(con, repo, "g1", "a", now=T0)
     else:
-        _, r = entregar(con, repo, "g1", "a")  # start, commit and review request
+        _, r = deliver(con, repo, "g1", "a")  # start, commit and review request
         if stage == "APPROVED":
             core.claim_review(con, "c1", r["review"], T0)
             core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
@@ -70,7 +70,7 @@ def test_em_andamento_em_revisao_ou_aprovada_e_recusada(con, repo, stage):
     assert _dropped(con, "a")["dropped_at"] is None
 
 
-def test_dependente_vivo_bloqueia_e_lista_quem(con):
+def test_live_dependent_blocks_and_lists_it(con):
     phase(con, "a")
     phase(con, "b", blocked_by=["a"])
     phase(con, "c", blocked_by=["a"])
@@ -81,11 +81,11 @@ def test_dependente_vivo_bloqueia_e_lista_quem(con):
     assert _dropped(con, "a")["dropped_at"] is None
 
 
-@pytest.mark.parametrize("dependente_sai", ["dropped", "merged"])
-def test_dependente_que_saiu_ou_foi_mesclado_nao_bloqueia(con, dependente_sai):
+@pytest.mark.parametrize("dependent_exits", ["dropped", "merged"])
+def test_dependent_that_left_or_was_merged_does_not_block(con, dependent_exits):
     phase(con, "a")
     phase(con, "b", blocked_by=["a"])
-    if dependente_sai == "dropped":
+    if dependent_exits == "dropped":
         core.abandon(con, "b", "fora do plano", now=T0)
     else:
         con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='b'")
@@ -96,12 +96,12 @@ def test_dependente_que_saiu_ou_foi_mesclado_nao_bloqueia(con, dependente_sai):
 # ── allowed statuses ─────────────────────────────────────────────────────────────────────────
 
 
-def test_open_e_permitido(con):
+def test_open_phase_can_be_abandoned(con):
     phase(con, "a")
     assert core.abandon(con, "a", "fora", now=T0)["status"] == "DROPPED"
 
 
-def test_abandoned_reserva_vencida_e_permitido(con, repo):
+def test_phase_with_expired_lease_can_be_abandoned(con, repo):
     phase(con, "a")
     core.start_phase(con, repo, "g1", "a", now=T0)
     assert core.phase_status(con, "a", FORA) == "ABANDONED"
@@ -109,9 +109,9 @@ def test_abandoned_reserva_vencida_e_permitido(con, repo):
     assert core.phase_status(con, "a", FORA) == "DROPPED"
 
 
-def test_changes_requested_e_permitido(con, repo):
+def test_changes_requested_phase_can_be_abandoned(con, repo):
     phase(con, "a")
-    _, r = entregar(con, repo, "g1", "a")
+    _, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     findings = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
     core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=findings,
@@ -120,9 +120,9 @@ def test_changes_requested_e_permitido(con, repo):
     assert core.phase_status(con, "a", T0) == "DROPPED"
 
 
-def test_blocked_e_permitido(con, repo):
+def test_blocked_phase_can_be_abandoned(con, repo):
     phase(con, "a")
-    _, r = entregar(con, repo, "g1", "a")
+    _, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "blocked", notes="sem acesso", now=T0)
     core.abandon(con, "a", "fora do plano", now=T0)
@@ -132,7 +132,7 @@ def test_blocked_e_permitido(con, repo):
 # ── effects ──────────────────────────────────────────────────────────────────────────────────
 
 
-def test_dropped_some_do_ready_work_e_nao_pode_iniciar(con, repo):
+def test_dropped_phase_leaves_ready_work_and_cannot_start(con, repo):
     phase(con, "a")
     phase(con, "b")
     core.abandon(con, "a", "fora", now=T0)
@@ -142,9 +142,9 @@ def test_dropped_some_do_ready_work_e_nao_pode_iniciar(con, repo):
     assert e.value.code == "PHASE_STATUS_INVALID"
 
 
-def test_dropped_em_correcao_sai_da_fila_do_implementador(con, repo):
+def test_dropped_phase_in_fix_leaves_implementer_queue(con, repo):
     phase(con, "a")
-    _, r = entregar(con, repo, "g1", "a")
+    _, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     findings = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
     core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=findings,
@@ -154,10 +154,10 @@ def test_dropped_em_correcao_sai_da_fila_do_implementador(con, repo):
     assert core.ready_work(con, "g1", T0)["queue"] == []
 
 
-def test_dropped_nao_ocupa_raia_nem_arquivos(con, repo):
+def test_dropped_phase_does_not_occupy_lane_or_files(con, repo):
     phase(con, "a", lane="A", touches=("a.txt",))
     phase(con, "b", lane="A", touches=("a.txt",))
-    _, r = entregar(con, repo, "g1", "a")
+    _, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     findings = [{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}]
     core.submit_review(con, repo, "c1", r["review"], "changes_requested", findings=findings,
@@ -167,7 +167,7 @@ def test_dropped_nao_ocupa_raia_nem_arquivos(con, repo):
     assert ids(core.ready_work(con, "g2", T0)) == ["b"]
 
 
-def test_mescladas_do_status_nao_conta_a_dropped(con):
+def test_merged_status_does_not_count_dropped(con):
     phase(con, "a")
     phase(con, "b")
     phase(con, "c")
@@ -180,26 +180,28 @@ def test_mescladas_do_status_nao_conta_a_dropped(con):
     }  # fmt: skip
 
 
-def test_dependencia_em_dropped_nao_segura_fase_nova(con):
+def test_dependency_on_dropped_phase_is_not_safe_for_new_phase(con):
     phase(con, "a")
     core.abandon(con, "a", "fora", now=T0)
-    phase(con, "b", blocked_by=["a"])  # o plano ainda cita a dropada: quem depende dela anda
+    phase(
+        con, "b", blocked_by=["a"]
+    )  # the plan still cites the dropped one: whoever depends on it moves on
     assert ids(core.ready_work(con, "g1", T0)) == ["b"]
     assert core.blockers(con, "b", T0) == []
 
 
-def test_sync_nao_ressuscita_fase_dropped(con, repo, tmp_path):
-    fichas_dir = tmp_path / "docs" / "plans" / "unidades"
-    fichas_dir.mkdir(parents=True)
+def test_sync_does_not_resurrect_dropped_phase(con, repo, tmp_path):
+    cards_dir = tmp_path / "docs" / "plans" / "unidades"
+    cards_dir.mkdir(parents=True)
     plan_md = tmp_path / "plano.md"
     plan_md.write_text(f"# P\n{plan.MARKER_START}\n{plan.MARKER_END}\n")
-    plano_fichas = [("pjc-1", None), ("pjc-2", "pjc-1")]
-    for phase_id, dep in plano_fichas:
+    plan_cards = [("pjc-1", None), ("pjc-2", "pjc-1")]
+    for phase_id, dep in plan_cards:
         extra = f'depende_de = ["{dep}"]\n' if dep else ""
-        (fichas_dir / f"ut-{phase_id}.md").write_text(
+        (cards_dir / f"ut-{phase_id}.md").write_text(
             f'+++\nid = "{phase_id}"\ntitulo = "{phase_id}"\n{extra}+++\n\ncorpo\n'
         )
-    units = plan.read_units(fichas_dir)
+    units = plan.read_units(cards_dir)
     plan.synchronize(con, repo, units, base_branch="integ", plan=str(plan_md))
     core.abandon(con, "pjc-2", "fora", now=T0)
     plan.synchronize(con, repo, units, base_branch="integ", plan=str(plan_md))
@@ -208,12 +210,12 @@ def test_sync_nao_ressuscita_fase_dropped(con, repo, tmp_path):
     assert "🗑 dropped" in plan.table(con, units, T0)
 
 
-def test_prune_nao_apaga_dropped_mas_apaga_open_fora_do_plano(con, repo, tmp_path):
-    fichas_dir = tmp_path / "docs" / "plans" / "unidades"
-    fichas_dir.mkdir(parents=True)
-    (fichas_dir / "ut-pjc-1.md").write_text('+++\nid = "pjc-1"\ntitulo = "1"\n+++\n\ncorpo\n')
-    (fichas_dir / "ut-pjc-2.md").write_text('+++\nid = "pjc-2"\ntitulo = "2"\n+++\n\ncorpo\n')
-    units = plan.read_units(fichas_dir)
+def test_prune_keeps_dropped_but_deletes_open_phases_outside_plan(con, repo, tmp_path):
+    cards_dir = tmp_path / "docs" / "plans" / "unidades"
+    cards_dir.mkdir(parents=True)
+    (cards_dir / "ut-pjc-1.md").write_text('+++\nid = "pjc-1"\ntitulo = "1"\n+++\n\ncorpo\n')
+    (cards_dir / "ut-pjc-2.md").write_text('+++\nid = "pjc-2"\ntitulo = "2"\n+++\n\ncorpo\n')
+    units = plan.read_units(cards_dir)
     plan.synchronize(con, repo, units, base_branch="integ", plan="p.md")
     core.upsert_phase(con, "pjc-velha", plan="pjc", phase="velha", slug="v", title="V",
                       instructions="i", base_branch="integ")  # fmt: skip
@@ -222,25 +224,25 @@ def test_prune_nao_apaga_dropped_mas_apaga_open_fora_do_plano(con, repo, tmp_pat
     core.abandon(con, "pjc-morta", "saiu do plano", now=T0)
     pruned = plan.prune(con, units, now=T0)
     assert pruned == ["pjc-velha"]
-    ids_no_banco = {r["id"] for r in con.execute("SELECT id FROM phases")}
-    assert "pjc-morta" in ids_no_banco
+    ids_in_db = {r["id"] for r in con.execute("SELECT id FROM phases")}
+    assert "pjc-morta" in ids_in_db
     assert _dropped(con, "pjc-morta")["dropped_reason"] == "saiu do plano"
 
 
-def test_estado_exporta_e_importa_a_fase_dropped_com_o_motivo(con, repo, tmp_path):
+def test_state_export_and_import_keep_dropped_phase_with_reason(con, repo, tmp_path):
     phase(con, "a")
     phase(con, "b")
     core.abandon(con, "a", "fora do plano", now=T0)
     file_path = tmp_path / "estado.jsonl"
     state_mirror.export_jsonl(con, file_path)
-    nova = core.open_db(tmp_path / "outra.db")
-    state_mirror.import_jsonl(nova, file_path)
-    assert core.phase_status(nova, "a", T0) == "DROPPED"
-    assert _dropped(nova, "a")["dropped_reason"] == "fora do plano"
-    assert core.phase_status(nova, "b", T0) == "OPEN"
+    new = core.open_db(tmp_path / "outra.db")
+    state_mirror.import_jsonl(new, file_path)
+    assert core.phase_status(new, "a", T0) == "DROPPED"
+    assert _dropped(new, "a")["dropped_reason"] == "fora do plano"
+    assert core.phase_status(new, "b", T0) == "OPEN"
 
 
-def test_import_de_arquivo_antigo_sem_as_colunas_novas(con, tmp_path):
+def test_import_of_old_file_without_new_columns(con, tmp_path):
     phase(con, "a")
     file_path = tmp_path / "estado.jsonl"
     state_mirror.export_jsonl(con, file_path)
@@ -251,12 +253,12 @@ def test_import_de_arquivo_antigo_sem_as_colunas_novas(con, tmp_path):
         d.pop("dropped_reason", None)
         lines.append(json.dumps(d))
     file_path.write_text("\n".join(lines) + "\n")
-    nova = core.open_db(tmp_path / "outra.db")
-    assert state_mirror.import_jsonl(nova, file_path)["phase"] == 1
-    assert core.phase_status(nova, "a", T0) == "OPEN"
+    new = core.open_db(tmp_path / "outra.db")
+    assert state_mirror.import_jsonl(new, file_path)["phase"] == 1
+    assert core.phase_status(new, "a", T0) == "OPEN"
 
 
-def test_bancos_antigos_ganham_as_colunas_novas(tmp_path):
+def test_old_dbs_gain_new_columns(tmp_path):
     db = tmp_path / "velho.db"
     con = core.open_db(db)
     con.execute("ALTER TABLE phases DROP COLUMN dropped_reason")
@@ -267,14 +269,14 @@ def test_bancos_antigos_ganham_as_colunas_novas(tmp_path):
     assert {"dropped_at", "dropped_reason"} <= columns
 
 
-def test_sem_motivo_a_cli_nem_roda(tmp_path, repo, capsys):
+def test_cli_without_reason_does_not_run(tmp_path, repo, capsys):
     db = tmp_path / "s.db"
     with pytest.raises(SystemExit) as e:
         cli.main(["--repo", str(repo), "--db", str(db), "abandon", "a"])
     assert e.value.code == 2
 
 
-def test_cli_abandon_imprime_json_e_recusa_com_codigo_1(repo, tmp_path, capsys):
+def test_cli_abandon_prints_json_and_refuses_with_code_1(repo, tmp_path, capsys):
     db = tmp_path / "s.db"
     con = core.open_db(db)
     phase(con, "a")
@@ -291,9 +293,9 @@ def test_cli_abandon_imprime_json_e_recusa_com_codigo_1(repo, tmp_path, capsys):
     assert json.loads(capsys.readouterr().out)["phases"][0]["status"] == "DROPPED"
 
 
-def test_request_review_de_fase_dropped_e_recusado(con, repo):
+def test_request_review_on_dropped_phase_is_refused(con, repo):
     phase(con, "a")
-    wt, r = entregar(con, repo, "g1", "a")
+    wt, r = deliver(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(
         con, repo, "c1", r["review"], "changes_requested",

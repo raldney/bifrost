@@ -9,7 +9,7 @@ import pytest
 
 from bifrost import cli, connect, core, migrate, sync
 from bifrost.errors import BifrostError
-from tests.conftest import commitar, git, phase
+from tests.conftest import commit_file, git, phase
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 OLD_LATEST = {
@@ -192,7 +192,7 @@ def test_mirror_files_are_renamed(repo, old, new, step):
 
 
 def test_a_tracked_mirror_file_moves_with_git_mv(repo):
-    commitar(repo, ".bifrost/estado.jsonl", "data\n")
+    commit_file(repo, ".bifrost/estado.jsonl", "data\n")
     p = steps(repo)["state.jsonl"]
     assert p.action == "migrated" and "staged" in p.detail
     assert git(repo, "status", "--short") == "R  .bifrost/estado.jsonl -> .bifrost/state.jsonl"
@@ -210,7 +210,7 @@ def test_mirror_file_with_both_names_is_a_warning_and_nothing_moves(repo):
 @pytest.mark.parametrize("prefix", ["bifrost:fila", "ponte:fila"])
 def test_plan_markers_become_queue_start_and_end(repo, prefix):
     text = f"# P\n<!-- {prefix}:inicio -->\n| a |\n<!-- {prefix}:fim -->\nend\n"
-    commitar(repo, "docs/p.md", text)
+    commit_file(repo, "docs/p.md", text)
     assert steps(repo, simulate=True)["plan markers"].action == "simulated"
     assert (repo / "docs/p.md").read_text() == text
     assert steps(repo)["plan markers"].action == "migrated"
@@ -246,8 +246,8 @@ def test_dry_run_changes_none_of_the_new_steps(repo):
     folder = core.state_path(repo).parent
     folder.mkdir(parents=True)
     (folder / "servidor.log").write_text("x\n")
-    commitar(repo, ".bifrost/estado.jsonl", "x\n")
-    commitar(repo, ".bifrost/memoria.jsonl", "x\n")
+    commit_file(repo, ".bifrost/estado.jsonl", "x\n")
+    commit_file(repo, ".bifrost/memoria.jsonl", "x\n")
     result = steps(repo, simulate=True)
     assert {result[n].action for n in ("state.jsonl", "memory.jsonl", "server log")} == {
         "simulated"
@@ -261,9 +261,9 @@ def test_pending_lists_what_the_new_steps_would_do_and_clears_after(repo):
     folder = core.state_path(repo).parent
     folder.mkdir(parents=True)
     (folder / "servidor.log").write_text("x\n")
-    commitar(repo, ".bifrost/estado.jsonl", "x\n")
-    commitar(repo, ".bifrost/memoria.jsonl", "x\n")
-    commitar(repo, "p.md", "<!-- bifrost:fila:inicio -->\n<!-- bifrost:fila:fim -->\n")
+    commit_file(repo, ".bifrost/estado.jsonl", "x\n")
+    commit_file(repo, ".bifrost/memoria.jsonl", "x\n")
+    commit_file(repo, "p.md", "<!-- bifrost:fila:inicio -->\n<!-- bifrost:fila:fim -->\n")
     found = migrate.pending(repo)
     assert {
         ".bifrost/estado.jsonl",
@@ -276,14 +276,14 @@ def test_pending_lists_what_the_new_steps_would_do_and_clears_after(repo):
 
 
 def test_migrate_does_not_rewrite_config_keys(repo):
-    commitar(repo, ".bifrost/config.toml", "criticos = []\n")
+    commit_file(repo, ".bifrost/config.toml", "criticos = []\n")
     steps(repo)
     assert (repo / ".bifrost/config.toml").read_text() == "criticos = []\n"
 
 
 def test_cli_migrate_prints_the_new_steps(repo, capsys, monkeypatch):
     monkeypatch.setattr(connect, "detect", lambda lookup=None: [])
-    commitar(repo, ".bifrost/estado.jsonl", "x\n")
+    commit_file(repo, ".bifrost/estado.jsonl", "x\n")
     assert cli.main(["--repo", str(repo), "migrate"]) == 0
     out = capsys.readouterr().out
     assert "state.jsonl" in out and "migrated" in out

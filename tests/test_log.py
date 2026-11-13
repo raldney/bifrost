@@ -1,7 +1,7 @@
 from bifrost import log
 
 
-def test_registrar_escreve_no_stderr_e_no_arquivo(monkeypatch, capsys, tmp_path):
+def test_register_writes_to_stderr_and_file(monkeypatch, capsys, tmp_path):
     file_path = tmp_path / "x" / "servidor.log"
     monkeypatch.delenv("BIFROST_QUIET")
     monkeypatch.setenv("BIFROST_LOG_FILE", str(file_path))
@@ -10,6 +10,6 @@ def test_registrar_escreve_no_stderr_e_no_arquivo(monkeypatch, capsys, tmp_path)
     assert "mcp[g1]: olá" in file_path.read_text()
 
 
-def test_silencio_desliga(monkeypatch, capsys):
+def test_silence_disables(monkeypatch, capsys):
     log.log("não aparece")
     assert capsys.readouterr().err == ""

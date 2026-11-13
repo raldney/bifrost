@@ -1,4 +1,4 @@
-"""Glob de caminho com semântica de segmentos: `*` e `?` não cruzam `/`; `**` cruza."""
+"""Path glob with segment semantics: `*` and `?` do not cross `/`; `**` does."""
 
 import pytest
 
@@ -34,5 +34,5 @@ from bifrost.globs import matches
         ("a/b/z/c.py", "a/b**/c.py", False),
     ],
 )
-def test_casa(path, pattern, expected):
+def test_matches(path, pattern, expected):
     assert matches(path, pattern) is expected
