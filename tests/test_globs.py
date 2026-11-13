@@ -2,11 +2,11 @@
 
 import pytest
 
-from bifrost.globs import casa
+from bifrost.globs import matches
 
 
 @pytest.mark.parametrize(
-    ("caminho", "padrao", "esperado"),
+    ("path", "pattern", "expected"),
     [
         ("a/c.py", "a/*.py", True),
         ("a/b/c.py", "a/*.py", False),
@@ -34,5 +34,5 @@ from bifrost.globs import casa
         ("a/b/z/c.py", "a/b**/c.py", False),
     ],
 )
-def test_casa(caminho, padrao, esperado):
-    assert casa(caminho, padrao) is esperado
+def test_casa(path, pattern, expected):
+    assert matches(path, pattern) is expected

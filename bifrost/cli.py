@@ -14,55 +14,55 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from bifrost import config as config_module
 from bifrost import (
-    conectar,
+    connect,
     core,
     docscheck,
-    estado,
-    guarda,
-    memoria,
-    mesclar,
-    migrar,
-    plano,
+    guard,
+    memory,
+    merge,
+    migrate,
+    plan,
     specs,
+    state_mirror,
     sync,
 )
-from bifrost import config as configuracao
-from bifrost import init as inicio
-from bifrost.log import registrar
+from bifrost import init as init_module
+from bifrost.log import log
 
 
-def _terminal_interativo() -> bool:
+def _interactive_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def _confirmar_ok_humano(
+def _confirm_human_ok(
     con: sqlite3.Connection,
     review_id: int,
     *,
-    acao: str = "the critical merge",
-    codigo: str = "BIFROST_ERROR",
+    action: str = "the critical merge",
+    code: str = "BIFROST_ERROR",
 ) -> None:
     """`--user-ok` only counts when answered by a person at a terminal: it requires interactive
     stdin and stdout and a `y` at the prompt. It stops an agent that calls the CLI from a shell
     with no terminal; it is NOT a security boundary against whoever already has the same system
     user (README, §10)."""
-    if not _terminal_interativo():
-        raise core.ErroBifrost(
-            f"{'' if codigo == 'BIFROST_ERROR' else f'[{codigo}] '}"
+    if not _interactive_terminal():
+        raise core.BifrostError(
+            f"{'' if code == 'BIFROST_ERROR' else f'[{code}] '}"
             "the user go-ahead requires an interactive terminal: run this command yourself, in "
             "the owner's terminal",
-            codigo=codigo,
+            code=code,
         )
     r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
-        raise core.ErroBifrost(f"review {review_id} does not exist")
-    resposta = input(f"Authorize {acao} of review {review_id} (phase {r[0]})? [y/N]: ")
-    if resposta.strip().lower() not in ("y", "yes", "s", "sim"):
-        raise core.ErroBifrost("not confirmed; nothing was stored")
+        raise core.BifrostError(f"review {review_id} does not exist")
+    response = input(f"Authorize {action} of review {review_id} (phase {r[0]})? [y/N]: ")
+    if response.strip().lower() not in ("y", "yes", "s", "sim"):
+        raise core.BifrostError("not confirmed; nothing was stored")
 
 
-def _usuario_do_sistema() -> str:
+def _system_user() -> str:
     try:
         return getpass.getuser()
     except KeyError, OSError:
@@ -78,40 +78,40 @@ _AVISAR = {
 }
 
 
-def _frase(e: dict[str, Any]) -> str:
+def _sentence(e: dict[str, Any]) -> str:
     """A readable line for an event, used in the terminal and in the notification."""
-    d, quem, ref = e["data"], e["agent"], e["ref"]
-    textos = {
-        "agent_connected": f"{quem} connected",
-        "agent_disconnected": f"{quem} disconnected",
-        "agent_lost": f"{quem} lost session",
-        "phase_started": f"{quem} started {ref}",
-        "review_requested": f"{quem} requested review of {ref}",
-        "review_claimed": f"{quem} claimed review of {ref}",
-        "review_decided": f"{quem} decided {ref}: {d.get('verdict')}",
-        "merge_confirmed": f"{quem} owner confirmed merge of {ref}",
+    d, who, ref = e["data"], e["agent"], e["ref"]
+    texts = {
+        "agent_connected": f"{who} connected",
+        "agent_disconnected": f"{who} disconnected",
+        "agent_lost": f"{who} lost session",
+        "phase_started": f"{who} started {ref}",
+        "review_requested": f"{who} requested review of {ref}",
+        "review_claimed": f"{who} claimed review of {ref}",
+        "review_decided": f"{who} decided {ref}: {d.get('verdict')}",
+        "merge_confirmed": f"{who} owner confirmed merge of {ref}",
     }
-    return textos.get(e["kind"], f"{e['kind']} {quem or ''} {ref or ''}".strip())
+    return texts.get(e["kind"], f"{e['kind']} {who or ''} {ref or ''}".strip())
 
 
-def _notificar(titulo: str, texto: str) -> None:
+def _notify(title: str, text: str) -> None:
     """Desktop notification (notify-send); without it, does nothing."""
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "-a", "bifrost", titulo, texto], check=False)
+        subprocess.run(["notify-send", "-a", "bifrost", title, text], check=False)
 
 
-def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
-    ultimo = args.desde
-    if ultimo is None:  # default: only what happens from now on
-        linhas = core.eventos_desde(con, 0, 1_000_000)
-        ultimo = linhas[-1]["id"] if linhas else 0
+def _follow(con: sqlite3.Connection, args: argparse.Namespace) -> None:
+    last = args.desde
+    if last is None:  # default: only what happens from now on
+        lines = core.events_since(con, 0, 1_000_000)
+        last = lines[-1]["id"] if lines else 0
     while True:
-        for e in core.eventos_desde(con, ultimo):
-            ultimo = e["id"]
-            hora = time.strftime("%H:%M:%S", time.localtime(e["ts"]))
-            print(f"{hora}  {_frase(e)}", flush=True)  # noqa: T201
+        for e in core.events_since(con, last):
+            last = e["id"]
+            clock = time.strftime("%H:%M:%S", time.localtime(e["ts"]))
+            print(f"{clock}  {_sentence(e)}", flush=True)  # noqa: T201
             if args.notify and e["kind"] in _AVISAR:
-                _notificar("bifrost", _frase(e))
+                _notify("bifrost", _sentence(e))
         if args.uma_vez:
             return
         core.agents_online(
@@ -120,120 +120,118 @@ def _acompanhar(con: sqlite3.Connection, args: argparse.Namespace) -> None:
         time.sleep(args.intervalo)
 
 
-def _esperar(
-    con: sqlite3.Connection, args: argparse.Namespace, cfg: configuracao.Config | None
+def _wait(
+    con: sqlite3.Connection, args: argparse.Namespace, cfg: config_module.Config | None
 ) -> Any:
     """Blocks until there is what the caller waits for and prints the finding (exit 0), or until
     time runs out (exit 2). Meant to run in the background: when it ends, whoever launched it is
     woken up. Read-only; never renews a claim nor takes anything."""
     if not args.reviews and not args.inbox and not args.ready:
-        raise core.ErroBifrost(
+        raise core.BifrostError(
             "say what to wait for: --reviews, --inbox AGENT and/or --ready AGENT"
         )
-    limite = time.time() + args.timeout if args.timeout else None
-    inicio = time.time()
-    quer = [n for n, v in (("reviews", args.reviews), (f"inbox {args.inbox}", args.inbox),
+    limit = time.time() + args.timeout if args.timeout else None
+    start = time.time()
+    wanted = [n for n, v in (("reviews", args.reviews), (f"inbox {args.inbox}", args.inbox),
                            (f"queue of {args.ready}", args.ready)) if v]  # fmt: skip
-    registrar(
-        f"wait: waiting for {', '.join(quer)} (polling every {args.intervalo}s; "
-        f"{'no limit' if limite is None else f'limit {args.timeout}s'})"
+    log(
+        f"wait: waiting for {', '.join(wanted)} (polling every {args.intervalo}s; "
+        f"{'no limit' if limit is None else f'limit {args.timeout}s'})"
     )
-    ultimo_aviso = inicio
+    last_warning = start
     while True:
-        achado: dict[str, Any] = {}
-        if args.reviews and (pendentes := core.list_pending(con)):
-            achado["reviews_pendentes"] = pendentes
-        if args.inbox and (msgs := core.inbox(con, args.inbox, renovar=False)):
-            achado["inbox"] = {args.inbox: msgs}
+        finding: dict[str, Any] = {}
+        if args.reviews and (pending := core.list_pending(con)):
+            finding["reviews_pendentes"] = pending
+        if args.inbox and (msgs := core.inbox(con, args.inbox, renew=False)):
+            finding["inbox"] = {args.inbox: msgs}
         if args.ready and (
-            fila := core.ready_work(con, args.ready, renovar=False, config=cfg)["fila"]
+            queue := core.ready_work(con, args.ready, renew=False, config=cfg)["fila"]
         ):
-            achado["fila"] = {args.ready: fila}
-        if achado:
-            registrar(f"wait: found {', '.join(achado)} after {int(time.time() - inicio)}s")
-            return achado
-        if limite is not None and time.time() >= limite:
-            registrar(f"wait: timed out ({int(time.time() - inicio)}s) with nothing new")
-            raise _TempoEsgotado
-        if time.time() - ultimo_aviso >= 60:
-            ultimo_aviso = time.time()
-            registrar(f"wait: nothing yet ({int(ultimo_aviso - inicio)}s of waiting)")
+            finding["fila"] = {args.ready: queue}
+        if finding:
+            log(f"wait: found {', '.join(finding)} after {int(time.time() - start)}s")
+            return finding
+        if limit is not None and time.time() >= limit:
+            log(f"wait: timed out ({int(time.time() - start)}s) with nothing new")
+            raise _TimedOut
+        if time.time() - last_warning >= 60:
+            last_warning = time.time()
+            log(f"wait: nothing yet ({int(last_warning - start)}s of waiting)")
         time.sleep(args.intervalo)
 
 
-class _TempoEsgotado(Exception):
+class _TimedOut(Exception):
     """`wait` reached the end of the time without finding anything (exit 2, not an error)."""
 
 
-_CABECALHO_INDICE = "# Specs index\n\nGenerated by `bifrost plan index`; do not edit by hand.\n\n"
+_INDEX_HEADER = "# Specs index\n\nGenerated by `bifrost plan index`; do not edit by hand.\n\n"
 
 
-def _plano(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    """`plan sync`: the plan's fichas become the queue and the state goes back to the plan table."""
-    cfg = configuracao.carregar(repo)
+def _plan_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`plan sync`: the plan's units become the queue and the state goes back to the plan table."""
+    cfg = config_module.load(repo)
     if args.acao == "index":
-        texto = plano.indice(con, Path(args.dir), config=cfg)
+        text = plan.index(con, Path(args.dir), config=cfg)
         if args.out:
-            Path(args.out).write_text(_CABECALHO_INDICE + texto + "\n", encoding="utf-8")
+            Path(args.out).write_text(_INDEX_HEADER + text + "\n", encoding="utf-8")
             return {"indice": args.out}
-        print(texto)  # noqa: T201
+        print(text)  # noqa: T201
         return None
-    specs = [Path(d) for d in args.specs or ()] or plano.descobrir_specs(Path(args.dir), cfg)
-    registrar(
+    specs = [Path(d) for d in args.specs or ()] or plan.discover_specs(Path(args.dir), cfg)
+    log(
         f"plan {args.acao}: fichas from {args.dir}; specs from "
         f"{', '.join(str(s) for s in specs) if specs else '(no specs folder)'}"
     )
-    fichas = plano.ler_fichas(Path(args.dir), specs, config=cfg)
-    registrar(f"plan {args.acao}: {len(fichas)} units in the plan")
+    units = plan.read_units(Path(args.dir), specs, config=cfg)
+    log(f"plan {args.acao}: {len(units)} units in the plan")
     if args.acao == "sync":
         ref = str(Path(args.plan)) if args.plan else "plano"
-        apagadas: list[str] | None = None
+        pruned: list[str] | None = None
         if args.prune:  # before the sync: the sync recreates the dependencies of what is left
-            apagadas = plano.podar(con, fichas)
-            registrar(f"plan sync: pruned {len(apagadas)} phases outside the plan {apagadas or ''}")
-        resumo = plano.sincronizar(
+            pruned = plan.prune(con, units)
+            log(f"plan sync: pruned {len(pruned)} phases outside the plan {pruned or ''}")
+        summary = plan.synchronize(
             con,
             repo,
-            fichas,
+            units,
             base_branch=args.base_branch,
-            plano=ref,
-            comum=Path(args.dir) / cfg.comum,
+            plan=ref,
+            common_rules=Path(args.dir) / cfg.comum,
             config=cfg,
         )
-        if apagadas is not None:
-            resumo["podadas"] = apagadas
+        if pruned is not None:
+            summary["podadas"] = pruned
         if args.plan:
-            resumo["plano_atualizado"] = plano.gravar_tabela(
-                Path(args.plan), plano.tabela(con, fichas)
-            )
-            registrar(
+            summary["plano_atualizado"] = plan.write_table(Path(args.plan), plan.table(con, units))
+            log(
                 f"plan sync: plan table {args.plan} "
-                f"{'UPDATED' if resumo['plano_atualizado'] else 'unchanged'}"
+                f"{'UPDATED' if summary['plano_atualizado'] else 'unchanged'}"
             )
-        return resumo
-    texto: str = plano.tabela(con, fichas)
-    print(texto)  # noqa: T201
+        return summary
+    text: str = plan.table(con, units)
+    print(text)  # noqa: T201
     return None
 
 
-def _memoria(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+def _memory_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`remember`/`forget`/`prime`: the durable memory, mirrored in `.bifrost/memoria.jsonl`."""
-    registrar(f"{args.comando}: syncing {repo / memoria.ARQUIVO} with the database")
-    memoria.sincronizar(con, repo)
+    log(f"{args.comando}: syncing {repo / memory.FILE} with the database")
+    memory.synchronize(con, repo)
     if args.comando == "prime":
-        print(memoria.prime(con, repo))  # noqa: T201
+        print(memory.prime(con, repo))  # noqa: T201
         return None
     if args.comando == "remember":
-        mid = memoria.lembrar(con, args.texto, tag=args.tag, autor=os.environ.get("BIFROST_AGENT"))
+        mid = memory.remember(con, args.texto, tag=args.tag, author=os.environ.get("BIFROST_AGENT"))
     else:
-        memoria.esquecer(con, args.id)
+        memory.forget(con, args.id)
         mid = args.id
-    memoria.sincronizar(con, repo)
-    registrar(f"{args.comando}: fact {mid} stored and mirrored in {memoria.ARQUIVO}")
-    return {"id": mid, "arquivo": str(memoria.ARQUIVO)}
+    memory.synchronize(con, repo)
+    log(f"{args.comando}: fact {mid} stored and mirrored in {memory.FILE}")
+    return {"id": mid, "arquivo": str(memory.FILE)}
 
 
-def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+def _read_commands(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     match args.comando:
         case "status":
             return core.status(con)
@@ -242,7 +240,7 @@ def _leitura(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
         case "agents":
             return core.agents_online(con)
         case _:
-            _acompanhar(con, args)
+            _follow(con, args)
             return None
 
 
@@ -251,54 +249,54 @@ def _repo(args: argparse.Namespace) -> Path:
     repo = args.repo or os.environ.get("BIFROST_REPO")
     if repo:
         return Path(repo).resolve()
-    raiz = conectar.raiz_do_repo(Path.cwd())
-    if raiz is None:
-        raise core.ErroBifrost(
+    root = connect.repo_root(Path.cwd())
+    if root is None:
+        raise core.BifrostError(
             "could not find the repository: run inside it, use --repo or set BIFROST_REPO"
         )
-    return raiz.resolve()
+    return root.resolve()
 
 
-def _imprimir(dado: Any) -> None:
-    print(json.dumps(dado, ensure_ascii=False, indent=2))  # noqa: T201
+def _print(parsed: Any) -> None:
+    print(json.dumps(parsed, ensure_ascii=False, indent=2))  # noqa: T201
 
 
 def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     match args.comando:
         case "liberar-rodada":
-            return core.liberar_rodada(con, args.fase, args.n, config=configuracao.carregar(repo))
+            return core.grant_round(con, args.fase, args.n, config=config_module.load(repo))
         case "abandon":
-            return core.abandonar(con, args.fase, args.reason)
+            return core.abandon(con, args.fase, args.reason)
         case "stats":
             return _stats(con)
         case "merge":
-            return _mesclar(con, repo, args)
+            return _merge_command(con, repo, args)
         case _:
-            return _estado(con, repo, args)
+            return _state(con, repo, args)
 
 
 def _stats(con: sqlite3.Connection) -> Any:
     s = core.stats(con)
-    cab = (
+    header = (
         f"{'agent':14} {'phases':>5} {'merged':>6} {'reviews':>7} {'returned':>8} {'ret/phase':>9}"
         "  BLOQ IMPORT MENOR"
     )
-    print(cab)  # noqa: T201
-    for nome, a in s.items():
+    print(header)  # noqa: T201
+    for name, a in s.items():
         x = a["achados"]
         print(  # noqa: T201
-            f"{nome:14} {a['fases']:>5} {a['mescladas']:>6} {a['reviews']:>7} {a['devolvidos']:>8} "
+            f"{name:14} {a['fases']:>5} {a['mescladas']:>6} {a['reviews']:>7} {a['devolvidos']:>8} "
             f"{a['devolucoes_por_fase']:>9}  "
             f"{x['BLOQUEANTE']:>4} {x['IMPORTANTE']:>6} {x['MENOR']:>5}"
         )
     return None
 
 
-def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`bifrost merge FASE`: runs the integration script of the APPROVED phase with the right
     review.
 
-    Native (default, when neither `integrar` nor `--script` is set): see `bifrost/mesclar.py` and
+    Native (default, when neither `integrar` nor `--script` is set): see `bifrost/merge.py` and
     the `[merge]` table (checks, worktree, depois). Legacy script (config `integrar` or `--script`;
     the script does the whole merge itself; runs with cwd in the repo): three positional
     arguments, `$1` = phase suffix (the `fase` group of `branch_padrao`), `$2` = approved review
@@ -308,55 +306,55 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
     database), `BIFROST_BASE_BRANCH` (stored in the database), `BIFROST_MERGE_CONFIRMADO`."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (args.fase,)).fetchone()
     if f is None:
-        raise core.ErroBifrost(f"phase '{args.fase}' does not exist")
-    st = core.status_da_fase(con, args.fase)
+        raise core.BifrostError(f"phase '{args.fase}' does not exist")
+    st = core.phase_status(con, args.fase)
     if st != "APPROVED":
-        raise core.ErroBifrost(f"phase {args.fase} is {st}; only APPROVED can be merged")
+        raise core.BifrostError(f"phase {args.fase} is {st}; only APPROVED can be merged")
     r = con.execute(
         "SELECT id, criticality FROM reviews WHERE phase_id=? AND verdict='approved'"
         " ORDER BY id DESC LIMIT 1",
         (args.fase,),
     ).fetchone()
     if (f["critical"] or r["criticality"] == "critica") and not args.user_ok:
-        raise core.ErroBifrost(
+        raise core.BifrostError(
             "critical phase: the merge requires --user-ok (the owner's go-ahead)"
         )
-    cfg = configuracao.carregar(repo)
-    nativo = not args.script and cfg.integrar is None
-    if nativo:
-        mesclar.preparar(con, repo, args.fase)  # head == approved review, before asking the owner
-        _confirmar_ok_humano(con, r["id"], acao="the merge", codigo="MERGE_NEEDS_OWNER")
-        core._evento(  # pyright: ignore[reportPrivateUsage]
-            con, "merge_confirmed", _usuario_do_sistema(), args.fase,
-            review=r["id"], tty=_terminal_interativo(),
+    cfg = config_module.load(repo)
+    native = not args.script and cfg.integrar is None
+    if native:
+        merge.prepare(con, repo, args.fase)  # head == approved review, before asking the owner
+        _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
+        core._event(  # pyright: ignore[reportPrivateUsage]
+            con, "merge_confirmed", _system_user(), args.fase,
+            review=r["id"], tty=_interactive_terminal(),
         )  # fmt: skip
-        registrar(f"merge {args.fase}: native")
-        return mesclar.mesclar_fase(con, repo, cfg, args.fase, mensagem=args.mensagem or "")
+        log(f"merge {args.fase}: native")
+        return merge.merge_phase(con, repo, cfg, args.fase, message=args.mensagem or "")
     m = re.fullmatch(cfg.branch_padrao, f["branch"])
     if m is None:
-        raise core.ErroBifrost(
+        raise core.BifrostError(
             f"branch {f['branch']!r} does not match branch_padrao = {cfg.branch_padrao!r}"
         )
     if args.script:
         script = Path(args.script)
     else:
-        assert cfg.integrar is not None  # `nativo` is False without --script, so it is set
+        assert cfg.integrar is not None  # `native` is False without --script, so it is set
         script = repo / cfg.integrar
         if not script.resolve().is_relative_to(repo.resolve()):
-            raise core.ErroBifrost(
-                f"`integrar = {str(cfg.integrar)!r}` in {repo / configuracao.ARQUIVO} resolves to "
+            raise core.BifrostError(
+                f"`integrar = {str(cfg.integrar)!r}` in {repo / config_module.FILE} resolves to "
                 f"{script.resolve()}, outside the repository; use a script inside the repo or "
                 "--script"
             )
     msg = args.mensagem or f"merge: UT {f['phase']} {f['title']}"
-    fase = m.group("fase")
+    phase = m.group("fase")
     # Nobody merges but the owner: any phase needs a person answering `y` at a terminal.
-    _confirmar_ok_humano(con, r["id"], acao="the merge", codigo="MERGE_NEEDS_OWNER")
-    core._evento(  # pyright: ignore[reportPrivateUsage]
-        con, "merge_confirmed", _usuario_do_sistema(), args.fase,
-        review=r["id"], tty=_terminal_interativo(),
+    _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
+    core._event(  # pyright: ignore[reportPrivateUsage]
+        con, "merge_confirmed", _system_user(), args.fase,
+        review=r["id"], tty=_interactive_terminal(),
     )  # fmt: skip
-    registrar(f"merge {args.fase}: {script.name} {fase} {r['id']}")
+    log(f"merge {args.fase}: {script.name} {phase} {r['id']}")
     env = {
         **os.environ,
         "BIFROST_MERGE_CONFIRMADO": f"{args.fase}:{r['id']}",
@@ -365,30 +363,30 @@ def _mesclar(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> A
         "BIFROST_BASE_BRANCH": f["base_branch"],
     }
     rc = subprocess.run(
-        [str(script), fase, str(r["id"]), msg], cwd=repo, check=False, env=env
+        [str(script), phase, str(r["id"]), msg], cwd=repo, check=False, env=env
     ).returncode
     if rc != 0:
-        raise core.ErroBifrost(f"the integration script {script.name} exited with code {rc}")
+        raise core.BifrostError(f"the integration script {script.name} exited with code {rc}")
     return {"fase": args.fase, "review": r["id"], "merge": "ok"}
 
 
-def _estado(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    arquivo = Path(args.arquivo) if args.arquivo else repo / estado.ARQUIVO
+def _state(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    file = Path(args.arquivo) if args.arquivo else repo / state_mirror.FILE
     if args.acao == "export":
-        n = estado.exportar(con, arquivo)
-        registrar(f"state: {n} rows written to {arquivo}")
-        return {"linhas": n, "arquivo": str(arquivo)}
-    novos = estado.importar(con, arquivo)
-    registrar(f"state: imported from {arquivo}: {novos}")
-    return novos
+        n = state_mirror.export_jsonl(con, file)
+        log(f"state: {n} rows written to {file}")
+        return {"linhas": n, "arquivo": str(file)}
+    added = state_mirror.import_jsonl(con, file)
+    log(f"state: imported from {file}: {added}")
+    return added
 
 
-def _mescladas(args: argparse.Namespace, repo: Path) -> set[str]:
-    """Ids das fases já mescladas no estado do bifrost; sem banco, nenhuma (não cria o banco)."""
-    banco = Path(args.db or os.environ.get("BIFROST_DB") or core.caminho_estado(repo))
-    if not banco.exists():
+def _merged(args: argparse.Namespace, repo: Path) -> set[str]:
+    """Ids of the phases already merged in the bifrost state (no database: none, not created)."""
+    db = Path(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
+    if not db.exists():
         return set()
-    con = core.abrir(banco)
+    con = core.open_db(db)
     try:
         return {r[0] for r in con.execute("SELECT id FROM phases WHERE merged_sha IS NOT NULL")}
     finally:
@@ -396,60 +394,62 @@ def _mescladas(args: argparse.Namespace, repo: Path) -> set[str]:
 
 
 def _specs(args: argparse.Namespace) -> int:
-    """`specs check`: checks fichas and specs; exit 1 if there is an error."""
-    pastas = [Path(s) for s in args.specs] if args.specs else None
+    """`specs check`: checks units and specs; exit 1 if there is an error."""
+    folders = [Path(s) for s in args.specs] if args.specs else None
     repo = _repo(args)
-    rel = specs.verificar(repo, Path(args.dir), pastas, _mescladas(args, repo))
+    rel = specs.verify(repo, Path(args.dir), folders, _merged(args, repo))
     if args.json:
-        _imprimir(specs.para_json(rel))
+        _print(specs.to_json(rel))
     else:
-        for p in rel.problemas:
-            rotulo = {"erro": "error", "aviso": "warning"}[p.nivel]
-            print(f"{rotulo}: {p.mensagem}")  # noqa: T201
-        print(f"{rel.unidades} specs, {rel.erros} errors, {rel.avisos} warnings")  # noqa: T201
-    return rel.codigo()
+        for p in rel.problems:
+            label = {"erro": "error", "aviso": "warning"}[p.level]
+            print(f"{label}: {p.message}")  # noqa: T201
+        print(f"{rel.units} specs, {rel.errors} errors, {rel.warnings} warnings")  # noqa: T201
+    return rel.code()
 
 
 def _docs(args: argparse.Namespace) -> int:
     """`docs check`: validates the plan documents by kind; read-only. Exit 1 on an error (or on a
     warning with --strict)."""
     repo = _repo(args)
-    caminhos = [Path(c) for c in args.caminhos]
-    rel = docscheck.verificar(repo, caminhos, estrito=args.strict, mescladas=_mescladas(args, repo))
+    paths = [Path(c) for c in args.caminhos]
+    rel = docscheck.verify(repo, paths, strict=args.strict, merged=_merged(args, repo))
     if args.json:
-        _imprimir(docscheck.para_json(rel))
+        _print(docscheck.to_json(rel))
     else:
-        for linha in docscheck.linhas(rel):
-            print(linha)  # noqa: T201
-    return rel.codigo(estrito=args.strict)
+        for line in docscheck.lines(rel):
+            print(line)  # noqa: T201
+    return rel.code(strict=args.strict)
 
 
-def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
+def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
     repo = _repo(args)
-    con = core.abrir(args.db or os.environ.get("BIFROST_DB") or core.caminho_estado(repo))
+    con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
         match args.comando:
             case "status" | "pending" | "agents" | "watch":
-                return _leitura(con, args)
+                return _read_commands(con, args)
             case "guard":
-                guarda.verificar(con, Path.cwd(), configuracao.carregar(repo))
+                guard.verify(con, Path.cwd(), config_module.load(repo))
                 return None
             case "wait":
-                return _esperar(con, args, configuracao.carregar(repo) if args.ready else None)
+                return _wait(con, args, config_module.load(repo) if args.ready else None)
             case "plan" | "remember" | "forget" | "prime":
-                return (_plano if args.comando == "plan" else _memoria)(con, repo, args)
+                return (_plan_command if args.comando == "plan" else _memory_command)(
+                    con, repo, args
+                )
             case "liberar-rodada" | "abandon" | "stats" | "merge" | "state":
                 return _extras(con, repo, args)
             case "seed":
-                fases = json.loads(Path(args.arquivo).read_text())["fases"]
-                return core.semear(con, repo, fases, fetch=not args.sem_fetch)
+                phases = json.loads(Path(args.arquivo).read_text())["fases"]
+                return core.seed(con, repo, phases, fetch=not args.sem_fetch)
             case "export":
-                linhas = core.exportar(con)
-                texto = "\n".join(json.dumps(x, ensure_ascii=False) for x in linhas) + "\n"
+                lines = core.export_jsonl(con)
+                text = "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n"
                 if args.out:
-                    Path(args.out).write_text(texto)
-                    return {"exportadas": len(linhas), "arquivo": args.out}
-                sys.stdout.write(texto)
+                    Path(args.out).write_text(text)
+                    return {"exportadas": len(lines), "arquivo": args.out}
+                sys.stdout.write(text)
                 return None
             case "claim":
                 core.claim_review(con, args.agent, args.review)
@@ -457,134 +457,134 @@ def _executar(args: argparse.Namespace) -> Any:  # noqa: C901
             case "submit":
                 findings = json.loads(args.findings) if args.findings else None
                 if args.user_ok:
-                    _confirmar_ok_humano(con, args.review)
+                    _confirm_human_ok(con, args.review)
                 return core.submit_review(
                     con, repo, args.agent, args.review, args.verdict, notes=args.notes,
                     findings=findings, user_ok=args.user_ok, fetch=not args.sem_fetch,
                 )  # fmt: skip
             case _:
-                raise core.ErroBifrost(f"unknown command: {args.comando}")
+                raise core.BifrostError(f"unknown command: {args.comando}")
     finally:
         con.close()
 
 
-_MARCA = {"conectado": "ok ", "ja_conectado": "ok ", "simulado": "-> ", "removido": "ok "}
+_MARK = {"connected": "ok ", "already_connected": "ok ", "simulated": "-> ", "removed": "ok "}
 
 
-def _repo_ou_git(args: argparse.Namespace) -> Path:
+def _repo_or_git(args: argparse.Namespace) -> Path:
     return _repo(args)
 
 
-def _clientes(args: argparse.Namespace) -> list[str]:
-    return args.client or conectar.detectar()
+def _clients(args: argparse.Namespace) -> list[str]:
+    return args.client or connect.detect()
 
 
-def _imprimir_resultados(resultados: list[conectar.Resultado]) -> int:
-    texto = {
-        "conectado": "connected", "ja_conectado": "already connected", "simulado": "simulated",
-        "removido": "removed", "sem_registro": "was not registered", "ausente": "not installed",
-        "falhou": "FAILED",
+def _print_results(results: list[connect.Result]) -> int:
+    text = {
+        "connected": "connected", "already_connected": "already connected",
+        "simulated": "simulated", "removed": "removed", "not_registered": "was not registered",
+        "missing": "not installed", "failed": "FAILED",
     }  # fmt: skip
-    for r in resultados:
-        marca = _MARCA.get(r.acao, "-- " if r.acao != "falhou" else "XX ")
-        print(f"{marca}{r.cliente:7} {texto[r.acao]}  {r.detalhe}".rstrip())  # noqa: T201
-        for cmd in r.comandos:
+    for r in results:
+        mark = _MARK.get(r.action, "-- " if r.action != "failed" else "XX ")
+        print(f"{mark}{r.client:7} {text[r.action]}  {r.detail}".rstrip())  # noqa: T201
+        for cmd in r.commands:
             print(f"      {cmd}")  # noqa: T201
-    return 1 if any(r.acao == "falhou" for r in resultados) else 0
+    return 1 if any(r.action == "failed" for r in results) else 0
 
 
-def _gerenciar(args: argparse.Namespace) -> int:
+def _manage(args: argparse.Namespace) -> int:
     """connect, disconnect and doctor: they talk to the clients, not to the database."""
-    repo = _repo_ou_git(args)
+    repo = _repo_or_git(args)
     if args.comando == "disconnect":
-        return _imprimir_resultados(conectar.desconectar(repo, _clientes(args)))
+        return _print_results(connect.disconnect(repo, _clients(args)))
     if args.comando == "connect":
-        clientes = _clientes(args)
-        if not clientes:
-            raise core.ErroBifrost("no MCP client found (claude, agy, gemini, codex)")
+        clients = _clients(args)
+        if not clients:
+            raise core.BifrostError("no MCP client found (claude, agy, gemini, codex)")
         try:
-            resultados = conectar.conectar(
-                repo, clientes, agente=args.agent, simular=args.dry_run, forcar=args.force
+            results = connect.connect(
+                repo, clients, agent=args.agent, simulate=args.dry_run, force=args.force
             )
         except ValueError as e:
-            raise core.ErroBifrost(str(e)) from e
-        return _imprimir_resultados(resultados)
-    banco = Path(args.db or os.environ.get("BIFROST_DB") or core.caminho_estado(repo))
-    if args.reparar and banco.exists():
-        con = core.abrir(banco)
+            raise core.BifrostError(str(e)) from e
+        return _print_results(results)
+    db = Path(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
+    if args.reparar and db.exists():
+        con = core.open_db(db)
         try:
-            for fid, ids in core.reparar_reviews_abertos(con).items():
-                print(f"repaired {fid}: reviews {ids} marked SUPERSEDED")  # noqa: T201
+            for phase_id, ids in core.repair_open_reviews(con).items():
+                print(f"repaired {phase_id}: reviews {ids} marked SUPERSEDED")  # noqa: T201
         finally:
             con.close()
-    verificacoes = conectar.diagnosticar(repo, caminho_db=banco)
-    verificacoes += _verificar_sync(repo, banco)
-    verificacoes += _verificar_legado(repo)
+    checks = connect.diagnose(repo, db_path=db)
+    checks += _verify_sync(repo, db)
+    checks += _check_legacy(repo)
     if args.sondar:
-        verificacoes.append(conectar.sondar_servidor(repo, banco=banco))
-    for v in verificacoes:
-        marca = "!!" if v.ok and v.aviso else "ok" if v.ok else "XX"
-        print(f"{marca}  {v.nome:22} {v.detalhe}")  # noqa: T201
-        if not v.ok and v.dica:
-            print(f"      -> {v.dica}")  # noqa: T201
-    return 0 if all(v.ok for v in verificacoes) else 1
+        checks.append(connect.probe_server(repo, db=db))
+    for v in checks:
+        mark = "!!" if v.ok and v.warning else "ok" if v.ok else "XX"
+        print(f"{mark}  {v.name:22} {v.detail}")  # noqa: T201
+        if not v.ok and v.hint:
+            print(f"      -> {v.hint}")  # noqa: T201
+    return 0 if all(v.ok for v in checks) else 1
 
 
-def _destino_sync(
-    repo: Path, cfg: configuracao.Config
-) -> tuple[configuracao.SyncCfg, sync.Destino]:
+def _sync_destination(
+    repo: Path, cfg: config_module.Config
+) -> tuple[config_module.SyncCfg, sync.Destination]:
     if cfg.sync is None:
-        raise core.ErroBifrost(
+        raise core.BifrostError(
             "no [sync] table in .bifrost/config.toml (add `[sync]` with a `destino`)",
-            codigo="SYNC_NOT_CONFIGURED",
+            code="SYNC_NOT_CONFIGURED",
         )
-    return cfg.sync, sync.abrir_destino(cfg.sync, sync.chave_do_repo(repo, cfg.sync))
+    return cfg.sync, sync.open_destination(cfg.sync, sync.repo_key(repo, cfg.sync))
 
 
-def _banco_de(args: argparse.Namespace, repo: Path) -> Path:
-    return Path(args.db or os.environ.get("BIFROST_DB") or core.caminho_estado(repo))
+def _db_of(args: argparse.Namespace, repo: Path) -> Path:
+    return Path(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
 
 
-def _sincronizar(args: argparse.Namespace) -> Any:
-    """`sync status|push|pull`: no `core.abrir` here, because `pull` replaces the database file."""
+def _synchronize(args: argparse.Namespace) -> Any:
+    """`sync status|push|pull`: no `core.open_db` here: `pull` replaces the database file."""
     repo = _repo(args)
-    cfg, destino = _destino_sync(repo, configuracao.carregar(repo))
-    banco = _banco_de(args, repo)
+    cfg, destination = _sync_destination(repo, config_module.load(repo))
+    db = _db_of(args, repo)
     match args.acao:
         case "status":
-            return sync.status(banco, destino)
+            return sync.status(db, destination)
         case "push":
-            return sync.push(banco, destino, reter=cfg.reter, forcar=args.forcar)
+            return sync.push(db, destination, keep=cfg.reter, force=args.forcar)
         case _:
-            return sync.pull(banco, destino, forcar=args.forcar)
+            return sync.pull(db, destination, force=args.forcar)
 
 
-def _verificar_sync(repo: Path, banco: Path) -> list[conectar.Verificacao]:
+def _verify_sync(repo: Path, db: Path) -> list[connect.Check]:
     """Doctor's `sync` check: only when `[sync]` is configured; never raises."""
     try:
-        cfg = configuracao.carregar(repo)
+        cfg = config_module.load(repo)
         if cfg.sync is None:
             return []
-        sincronia, destino = _destino_sync(repo, cfg)
-        if not banco.is_file():
-            return [conectar.Verificacao("sync", True, "no local database yet", "bifrost sync pull",
-                                         aviso=True)]  # fmt: skip
-        return [sync.verificar(banco, destino, sincronia)]
-    except core.ErroBifrost as e:
-        return [conectar.Verificacao("sync", False, str(e)[:200])]
+        sync_cfg, destination = _sync_destination(repo, cfg)
+        if not db.is_file():
+            return [connect.Check("sync", True, "no local database yet", "bifrost sync pull",
+                                         warning=True)]  # fmt: skip
+        return [sync.verify(db, destination, sync_cfg)]
+    except core.BifrostError as e:
+        return [connect.Check("sync", False, str(e)[:200])]
 
 
-def _iniciar(args: argparse.Namespace) -> int:
+def _start(args: argparse.Namespace) -> int:
     """init: only writes inside the target repository (`--repo`, default the current directory)."""
-    resultado = inicio.iniciar(
-        Path(args.repo or os.environ.get("BIFROST_REPO") or ".").resolve(), forcar=args.force
+    result = init_module.start(
+        Path(args.repo or os.environ.get("BIFROST_REPO") or ".").resolve(), force=args.force
     )
-    for aviso in resultado.avisos:
-        print(f"warning: {aviso}", file=sys.stderr)  # noqa: T201
-    situacao = "created" if resultado.config_criada else "already exists (use --force to redo it)"
-    print(f"{situacao}: {configuracao.ARQUIVO}")  # noqa: T201
-    if resultado.gitignore_alterado:
-        print(f".gitignore: added {inicio.LINHA_IGNORADA}")  # noqa: T201
+    for warning in result.warnings:
+        print(f"warning: {warning}", file=sys.stderr)  # noqa: T201
+    status_text = "created" if result.config_created else "already exists (use --force to redo it)"
+    print(f"{status_text}: {config_module.FILE}")  # noqa: T201
+    if result.gitignore_changed:
+        print(f".gitignore: added {init_module.IGNORED_LINE}")  # noqa: T201
     print(  # noqa: T201
         "\nNext steps:\n"
         "  1. bifrost connect                  # registers bifrost in the installed MCP clients\n"
@@ -595,38 +595,47 @@ def _iniciar(args: argparse.Namespace) -> int:
     return 0
 
 
-def _migrar(args: argparse.Namespace) -> int:
-    """migrate: no `core.abrir` here, because opening would create the new, empty database."""
+def _migrate(args: argparse.Namespace) -> int:
+    """migrate: no `core.open_db` here, because opening would create the new, empty database."""
     repo = _repo(args)
-    passos = migrar.migrar(repo, simular=args.dry_run)
-    marca = {"migrado": "ok ", "simulado": "-> ", "nada": "-- ", "aviso": "!! ", "falhou": "XX "}
-    texto = {"migrado": "migrated", "simulado": "would migrate", "nada": "nothing to do",
-             "aviso": "WARNING", "falhou": "FAILED"}  # fmt: skip
-    for p in passos:
-        print(f"{marca[p.acao]}{p.nome:22} {texto[p.acao]}  {p.detalhe}".rstrip())  # noqa: T201
-    return 1 if any(p.acao == "falhou" for p in passos) else 0
+    steps = migrate.migrate(repo, simulate=args.dry_run)
+    mark = {
+        "migrated": "ok ",
+        "simulated": "-> ",
+        "nothing": "-- ",
+        "warning": "!! ",
+        "failed": "XX ",
+    }
+    text = {"migrated": "migrated", "simulated": "would migrate", "nothing": "nothing to do",
+             "warning": "WARNING", "failed": "FAILED"}  # fmt: skip
+    for p in steps:
+        print(f"{mark[p.action]}{p.name:22} {text[p.action]}  {p.detail}".rstrip())  # noqa: T201
+    return 1 if any(p.action == "failed" for p in steps) else 0
 
 
-def _verificar_legado(repo: Path) -> list[conectar.Verificacao]:
+def _check_legacy(repo: Path) -> list[connect.Check]:
     """Doctor's check for what is still under the tool's old name; silent when there is none."""
-    sobras = migrar.pendente(repo)
-    if not sobras:
+    leftovers = migrate.pending(repo)
+    if not leftovers:
         return []
     return [
-        conectar.Verificacao(
-            "old name (ponte)", False, f"not migrated: {', '.join(sobras)}"[:200], "bifrost migrate"
+        connect.Check(
+            "old name (ponte)",
+            False,
+            f"not migrated: {', '.join(leftovers)}"[:200],
+            "bifrost migrate",
         )
     ]
 
 
-def _instalar_hook(args: argparse.Namespace) -> int:
+def _install_hook(args: argparse.Namespace) -> int:
     repo = Path(args.repo or os.environ.get("BIFROST_REPO") or ".").resolve()
-    hook, mudou = guarda.instalar_hook(repo)
-    print(f"{'installed' if mudou else 'already installed'}: {hook}")  # noqa: T201
+    hook, changed = guard.install_hook(repo)
+    print(f"{'installed' if changed else 'already installed'}: {hook}")  # noqa: T201
     return 0
 
 
-def montar_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="bifrost", description=__doc__)
     p.add_argument("--repo", help="target repository (or BIFROST_REPO)")
     p.add_argument("--db", help="SQLite database (or BIFROST_DB)")
@@ -635,122 +644,146 @@ def montar_parser() -> argparse.ArgumentParser:
         "init", help="prepares the repository: .bifrost/config.toml and .gitignore"
     )
     ini.add_argument("--force", action="store_true", help="redoes the existing config.toml")
-    mg = sub.add_parser(
+    migrate_cmd = sub.add_parser(
         "migrate", help="carries the repository over from the tool's old name (ponte)"
     )
-    mg.add_argument("--dry-run", action="store_true", help="only shows what would be migrated")
+    migrate_cmd.add_argument(
+        "--dry-run", action="store_true", help="only shows what would be migrated"
+    )
     sub.add_parser("guard", help="pre-commit: refuses a staged file outside the phase's `touches`")
     sub.add_parser("install-hook", help="writes .git/hooks/pre-commit calling `bifrost guard`")
     sub.add_parser("status", help="phases and derived status")
     sub.add_parser("pending", help="reviews waiting for a reviewer")
     sub.add_parser("agents", help="agents connected right now")
-    pl = sub.add_parser(
+    plan_cmd = sub.add_parser(
         "plan",
         help="the plan as the source of the queue (fichas with front matter; default fichas_glob)",
     )
-    pl.add_argument(
+    plan_cmd.add_argument(
         "acao",
         choices=("sync", "show", "index"),
         help="sync: fichas -> queue and state -> plan; index: index of all the specs",
     )
-    pl.add_argument("dir", help="fichas directory (`fichas_glob`); for `index`, the specs root")
-    pl.add_argument(
+    plan_cmd.add_argument(
+        "dir", help="fichas directory (`fichas_glob`); for `index`, the specs root"
+    )
+    plan_cmd.add_argument(
         "--specs",
         action="append",
         help="specs folder (`specs_glob`), repeatable: they override the ficha",
     )
-    pl.add_argument(
+    plan_cmd.add_argument(
         "--prune", action="store_true",
         help="`sync` only: deletes the phases that left the plan (no merge, review or claim)",
     )  # fmt: skip
-    pl.add_argument("--out", help="`index` only: file to write the index to")
-    pl.add_argument("--plan", help="plan file with the queue markers (writes the table)")
-    pl.add_argument("--base-branch", default="main", help="integration branch of the phases")
+    plan_cmd.add_argument("--out", help="`index` only: file to write the index to")
+    plan_cmd.add_argument("--plan", help="plan file with the queue markers (writes the table)")
+    plan_cmd.add_argument("--base-branch", default="main", help="integration branch of the phases")
     sp = sub.add_parser("specs", help="checks fichas and specs (fields, graph, project rules)")
     sp_sub = sp.add_subparsers(dest="acao_specs", required=True)
-    ck = sp_sub.add_parser("check", help="lists the problems; exit 1 if there is an error")
-    ck.add_argument("dir", nargs="?", default=".", help="directory of the fichas (ut-*.md)")
-    ck.add_argument("--specs", action="append", help="specs folder (SPEC-*.md), repeatable")
-    ck.add_argument("--json", action="store_true", help="prints the result as JSON")
-    dc = sub.add_parser(
+    check_cmd = sp_sub.add_parser("check", help="lists the problems; exit 1 if there is an error")
+    check_cmd.add_argument("dir", nargs="?", default=".", help="directory of the fichas (ut-*.md)")
+    check_cmd.add_argument("--specs", action="append", help="specs folder (SPEC-*.md), repeatable")
+    check_cmd.add_argument("--json", action="store_true", help="prints the result as JSON")
+    docs_cmd = sub.add_parser(
         "docs", help="checks plans, units, specs, decisions and runbooks (front matter, links)"
     )
-    dc_sub = dc.add_subparsers(dest="acao_docs", required=True)
-    dk = dc_sub.add_parser("check", help="lists the findings; exit 1 on an error (read-only)")
-    dk.add_argument("caminhos", nargs="*", help="files or folders; default: the [docs] globs")
-    dk.add_argument("--strict", action="store_true", help="warnings also fail (exit 1)")
-    dk.add_argument("--json", action="store_true", help="prints the result as JSON")
-    lr = sub.add_parser("liberar-rodada", help="allows more returns on a phase that hit the limit")
-    lr.add_argument("fase")
-    lr.add_argument("--n", type=int, default=1)
-    ab = sub.add_parser(
+    docs_sub = docs_cmd.add_subparsers(dest="acao_docs", required=True)
+    docs_check_cmd = docs_sub.add_parser(
+        "check", help="lists the findings; exit 1 on an error (read-only)"
+    )
+    docs_check_cmd.add_argument(
+        "caminhos", nargs="*", help="files or folders; default: the [docs] globs"
+    )
+    docs_check_cmd.add_argument("--strict", action="store_true", help="warnings also fail (exit 1)")
+    docs_check_cmd.add_argument("--json", action="store_true", help="prints the result as JSON")
+    grant_cmd = sub.add_parser(
+        "liberar-rodada", help="allows more returns on a phase that hit the limit"
+    )
+    grant_cmd.add_argument("fase")
+    grant_cmd.add_argument("--n", type=int, default=1)
+    abandon_cmd = sub.add_parser(
         "abandon", help="takes a phase out of the plan for good (DROPPED): no review, no merge"
     )
-    ab.add_argument("fase")
-    ab.add_argument("--reason", required=True, help="why the phase leaves the plan")
+    abandon_cmd.add_argument("fase")
+    abandon_cmd.add_argument("--reason", required=True, help="why the phase leaves the plan")
     sub.add_parser("stats", help="numbers per agent: phases, returns, findings by severity")
-    mg = sub.add_parser(
+    migrate_cmd = sub.add_parser(
         "merge",
         help="merges the APPROVED phase (native; `integrar`/--script = legacy script)",
     )
-    mg.add_argument("fase")
-    mg.add_argument(
+    migrate_cmd.add_argument("fase")
+    migrate_cmd.add_argument(
         "--script",
         help="LEGACY integration script (replaces the native merge; also the `integrar` key)",
     )
-    mg.add_argument("--mensagem")
-    mg.add_argument("--user-ok", action="store_true", help="owner's go-ahead for a critical phase")
-    stt = sub.add_parser(
+    migrate_cmd.add_argument("--mensagem")
+    migrate_cmd.add_argument(
+        "--user-ok", action="store_true", help="owner's go-ahead for a critical phase"
+    )
+    state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/estado.jsonl (to resume on another PC)"
     )
-    stt.add_argument("acao", choices=("export", "import"))
-    stt.add_argument("--arquivo")
-    sy = sub.add_parser(
+    state_cmd.add_argument("acao", choices=("export", "import"))
+    state_cmd.add_argument("--arquivo")
+    sync_cmd = sub.add_parser(
         "sync", help="backup/sync of the state database (needs [sync] in the config)"
     )
-    sy.add_argument("acao", choices=("status", "push", "pull"))
-    sy.add_argument(
+    sync_cmd.add_argument("acao", choices=("status", "push", "pull"))
+    sync_cmd.add_argument(
         "--forcar", action="store_true", help="ignore the divergence guard (single-writer rule)"
     )
     rm = sub.add_parser("remember", help="stores a durable project fact")
     rm.add_argument("texto")
     rm.add_argument("--tag", help="groups the fact in `prime` (e.g. decisao, preferencia)")
-    fg = sub.add_parser("forget", help="deletes a fact (the id shows in `prime`)")
-    fg.add_argument("id")
+    forget_cmd = sub.add_parser("forget", help="deletes a fact (the id shows in `prime`)")
+    forget_cmd.add_argument("id")
     sub.add_parser("prime", help="prints the memory and the queue state to open a session")
-    cx = sub.add_parser("connect", help="registers bifrost in the installed MCP clients")
-    cx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repeatable")
-    cx.add_argument("--agent", help="agent id (only with a single --client; default per client)")
-    cx.add_argument(
+    connect_cmd = sub.add_parser("connect", help="registers bifrost in the installed MCP clients")
+    connect_cmd.add_argument(
+        "--client", action="append", choices=connect.CLIENTS, help="repeatable"
+    )
+    connect_cmd.add_argument(
+        "--agent", help="agent id (only with a single --client; default per client)"
+    )
+    connect_cmd.add_argument(
         "--dry-run", action="store_true", help="shows the commands without running them"
     )
-    cx.add_argument(
+    connect_cmd.add_argument(
         "--force",
         action="store_true",
         help="redoes the registration even if it is already identical",
     )
-    dx = sub.add_parser("disconnect", help="removes bifrost's registration from the clients")
-    dx.add_argument("--client", action="append", choices=conectar.CLIENTES, help="repeatable")
-    dg = sub.add_parser("doctor", help="diagnoses the installation and the registrations")
-    dg.add_argument(
+    disconnect_cmd = sub.add_parser(
+        "disconnect", help="removes bifrost's registration from the clients"
+    )
+    disconnect_cmd.add_argument(
+        "--client", action="append", choices=connect.CLIENTS, help="repeatable"
+    )
+    doctor_cmd = sub.add_parser("doctor", help="diagnoses the installation and the registrations")
+    doctor_cmd.add_argument(
         "--reparar",
         action="store_true",
         help="phases with more than 1 open review: marks the older ones SUPERSEDED (keeps history)",
     )
-    dg.add_argument(
+    doctor_cmd.add_argument(
         "--sondar", action="store_true", help="starts the server and does the MCP handshake"
     )
-    esp = sub.add_parser(
+    wait_cmd = sub.add_parser(
         "wait",
         help="waits for a pending review and/or a verdict in the inbox; exit 0 found, 2 timed out",
     )
-    esp.add_argument(
+    wait_cmd.add_argument(
         "--reviews", action="store_true", help="waits for a pending review needing a reviewer"
     )
-    esp.add_argument("--inbox", metavar="AGENT", help="waits for a verdict in that agent's inbox")
-    esp.add_argument("--ready", metavar="AGENT", help="waits for new work in that agent's queue")
-    esp.add_argument("--timeout", type=float, default=0, help="seconds (0 = no limit)")
-    esp.add_argument("--intervalo", type=float, default=2.0, help="seconds between polls")
+    wait_cmd.add_argument(
+        "--inbox", metavar="AGENT", help="waits for a verdict in that agent's inbox"
+    )
+    wait_cmd.add_argument(
+        "--ready", metavar="AGENT", help="waits for new work in that agent's queue"
+    )
+    wait_cmd.add_argument("--timeout", type=float, default=0, help="seconds (0 = no limit)")
+    wait_cmd.add_argument("--intervalo", type=float, default=2.0, help="seconds between polls")
     w = sub.add_parser("watch", help="follows events (connections, reviews); Ctrl+C exits")
     w.add_argument("--notify", action="store_true", help="notifies through notify-send")
     w.add_argument(
@@ -786,34 +819,34 @@ def montar_parser() -> argparse.ArgumentParser:
 
 
 # Commands that never open the state database.
-_SEM_BANCO = {
-    "install-hook": _instalar_hook,
-    "init": _iniciar,
-    "migrate": _migrar,
+_NO_DB = {
+    "install-hook": _install_hook,
+    "init": _start,
+    "migrate": _migrate,
     "specs": _specs,
     "docs": _docs,
 }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = montar_parser().parse_args(argv)
+    args = build_parser().parse_args(argv)
     try:
-        if args.comando in _SEM_BANCO:
-            return _SEM_BANCO[args.comando](args)
+        if args.comando in _NO_DB:
+            return _NO_DB[args.comando](args)
         if args.comando == "sync":
-            _imprimir(_sincronizar(args))
+            _print(_synchronize(args))
             return 0
         if args.comando in ("connect", "disconnect", "doctor"):
-            return _gerenciar(args)
-        resultado = _executar(args)
-    except _TempoEsgotado:
+            return _manage(args)
+        result = _execute(args)
+    except _TimedOut:
         print("bifrost: timed out with nothing new", file=sys.stderr)  # noqa: T201
         return 2
-    except core.ErroBifrost as e:
+    except core.BifrostError as e:
         print(f"bifrost: {e}", file=sys.stderr)  # noqa: T201
         return 1
-    if resultado is not None:
-        _imprimir(resultado)
+    if result is not None:
+        _print(result)
     return 0
 
 

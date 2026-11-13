@@ -25,96 +25,96 @@ from pathlib import Path
 from typing import Any
 
 from bifrost import core
-from bifrost.conectar import Verificacao
 from bifrost.config import SyncCfg
-from bifrost.erros import ErroBifrost
-from bifrost.log import registrar
+from bifrost.connect import Check
+from bifrost.errors import BifrostError
+from bifrost.log import log
 
 LATEST = "LATEST.json"
-VERSAO = 1
-PADRAO_SNAPSHOT = re.compile(r"state-\d{8}T\d{6}Z\.db\.gz")
-PAGINAS_POR_ETAPA = 16
+VERSION = 1
+SNAPSHOT_PATTERN = re.compile(r"state-\d{8}T\d{6}Z\.db\.gz")
+PAGES_PER_STAGE = 16
 TIMEOUT_AWS_S = 300
 
 
-def _objeto_json(texto: str) -> dict[str, Any]:
+def _json_object(text: str) -> dict[str, Any]:
     """Parses a JSON object (ValueError for anything else)."""
-    dado: dict[str, Any] = json.loads(texto)
-    if type(dado) is not dict:
+    parsed: dict[str, Any] = json.loads(text)
+    if type(parsed) is not dict:
         raise ValueError("not a JSON object")
-    return dado
+    return parsed
 
 
-class ErroSync(ErroBifrost):
-    def __init__(self, mensagem: str, *, codigo: str = "SYNC_FAILED") -> None:
-        super().__init__(mensagem, codigo=codigo)
+class SyncError(BifrostError):
+    def __init__(self, message: str, *, code: str = "SYNC_FAILED") -> None:
+        super().__init__(message, code=code)
 
 
 # ── destinations ────────────────────────────────────────────────────────────────────────────
 
 
-class Destino(ABC):
+class Destination(ABC):
     @abstractmethod
-    def enviar(self, origem: Path, nome: str) -> None: ...
+    def send(self, source: Path, name: str) -> None: ...
 
     @abstractmethod
-    def baixar(self, nome: str, destino: Path) -> None: ...
+    def download(self, name: str, destination: Path) -> None: ...
 
     @abstractmethod
-    def listar(self) -> list[str]: ...
+    def list_names(self) -> list[str]: ...
 
     @abstractmethod
-    def apagar(self, nome: str) -> None: ...
+    def delete(self, name: str) -> None: ...
 
-    def ler_latest(self) -> dict[str, Any] | None:
-        if LATEST not in self.listar():
+    def read_latest(self) -> dict[str, Any] | None:
+        if LATEST not in self.list_names():
             return None
         with tempfile.TemporaryDirectory() as t:
-            arq = Path(t) / LATEST
-            self.baixar(LATEST, arq)
+            file_path = Path(t) / LATEST
+            self.download(LATEST, file_path)
             try:
-                meta = _objeto_json(arq.read_text(encoding="utf-8"))
+                meta = _json_object(file_path.read_text(encoding="utf-8"))
             except ValueError as e:
-                raise ErroSync(
+                raise SyncError(
                     f"{LATEST} at the destination is not a valid JSON object ({e})"
                 ) from e
         if not {"seq", "sha256", "arquivo"} <= set(meta):
-            raise ErroSync(f"{LATEST} at the destination is missing fields (seq, sha256, arquivo)")
+            raise SyncError(f"{LATEST} at the destination is missing fields (seq, sha256, arquivo)")
         return meta
 
 
-class DestinoDir(Destino):
-    def __init__(self, pasta: Path) -> None:
-        self.pasta = pasta
+class DirDestination(Destination):
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
 
-    def enviar(self, origem: Path, nome: str) -> None:
+    def send(self, source: Path, name: str) -> None:
         try:
-            self.pasta.mkdir(parents=True, exist_ok=True)
-            tmp = self.pasta / f".{nome}.parcial"
-            shutil.copyfile(origem, tmp)
-            os.replace(tmp, self.pasta / nome)  # the file appears whole or not at all
+            self.folder.mkdir(parents=True, exist_ok=True)
+            tmp = self.folder / f".{name}.parcial"
+            shutil.copyfile(source, tmp)
+            os.replace(tmp, self.folder / name)  # the file appears whole or not at all
         except OSError as e:
-            raise ErroSync(f"could not write {nome} to {self.pasta}: {e}") from e
+            raise SyncError(f"could not write {name} to {self.folder}: {e}") from e
 
-    def baixar(self, nome: str, destino: Path) -> None:
+    def download(self, name: str, destination: Path) -> None:
         try:
-            shutil.copyfile(self.pasta / nome, destino)
+            shutil.copyfile(self.folder / name, destination)
         except OSError as e:
-            raise ErroSync(f"could not read {nome} from {self.pasta}: {e}") from e
+            raise SyncError(f"could not read {name} from {self.folder}: {e}") from e
 
-    def listar(self) -> list[str]:
-        if not self.pasta.is_dir():
+    def list_names(self) -> list[str]:
+        if not self.folder.is_dir():
             return []
-        return sorted(p.name for p in self.pasta.iterdir() if p.is_file() and p.name[0] != ".")
+        return sorted(p.name for p in self.folder.iterdir() if p.is_file() and p.name[0] != ".")
 
-    def apagar(self, nome: str) -> None:
+    def delete(self, name: str) -> None:
         try:
-            (self.pasta / nome).unlink(missing_ok=True)
+            (self.folder / name).unlink(missing_ok=True)
         except OSError as e:
-            raise ErroSync(f"could not delete {nome} from {self.pasta}: {e}") from e
+            raise SyncError(f"could not delete {name} from {self.folder}: {e}") from e
 
 
-class DestinoS3(Destino):
+class S3Destination(Destination):
     """`aws s3` as a subprocess: argument list, never a shell; the prefix is passed as data."""
 
     def __init__(self, uri: str) -> None:
@@ -127,40 +127,40 @@ class DestinoS3(Destino):
                 timeout=TIMEOUT_AWS_S,
             )  # fmt: skip
         except FileNotFoundError as e:
-            raise ErroSync(
+            raise SyncError(
                 "the `aws` CLI was not found in PATH: install it (or use a `dir:` destination)"
             ) from e
         except subprocess.TimeoutExpired as e:
-            raise ErroSync(f"`aws s3 {args[0]}` timed out after {TIMEOUT_AWS_S}s") from e
+            raise SyncError(f"`aws s3 {args[0]}` timed out after {TIMEOUT_AWS_S}s") from e
 
-    def _exigir(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _require(self, *args: str) -> subprocess.CompletedProcess[str]:
         r = self._aws(*args)
         if r.returncode != 0:
-            detalhe = (r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}")[-300:]
-            raise ErroSync(f"`aws s3 {args[0]}` failed: {detalhe}")
+            detail = (r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}")[-300:]
+            raise SyncError(f"`aws s3 {args[0]}` failed: {detail}")
         return r
 
-    def enviar(self, origem: Path, nome: str) -> None:
-        self._exigir("cp", "--only-show-errors", str(origem), f"{self.base}/{nome}")
+    def send(self, source: Path, name: str) -> None:
+        self._require("cp", "--only-show-errors", str(source), f"{self.base}/{name}")
 
-    def baixar(self, nome: str, destino: Path) -> None:
-        self._exigir("cp", "--only-show-errors", f"{self.base}/{nome}", str(destino))
+    def download(self, name: str, destination: Path) -> None:
+        self._require("cp", "--only-show-errors", f"{self.base}/{name}", str(destination))
 
-    def listar(self) -> list[str]:
+    def list_names(self) -> list[str]:
         r = self._aws("ls", f"{self.base}/")
         if r.returncode == 1 and not r.stdout.strip() and not r.stderr.strip():
             return []  # `aws s3 ls` on an empty prefix: exit 1 with no output
         if r.returncode != 0:
-            raise ErroSync(f"`aws s3 ls` failed: {(r.stderr.strip() or r.stdout.strip())[-300:]}")
+            raise SyncError(f"`aws s3 ls` failed: {(r.stderr.strip() or r.stdout.strip())[-300:]}")
         return sorted(
-            partes[-1] for x in r.stdout.splitlines() if len(partes := x.split(maxsplit=3)) == 4
+            parts[-1] for x in r.stdout.splitlines() if len(parts := x.split(maxsplit=3)) == 4
         )
 
-    def apagar(self, nome: str) -> None:
-        self._exigir("rm", "--only-show-errors", f"{self.base}/{nome}")
+    def delete(self, name: str) -> None:
+        self._require("rm", "--only-show-errors", f"{self.base}/{name}")
 
 
-def chave_do_repo(repo: Path, cfg: SyncCfg) -> str:
+def repo_key(repo: Path, cfg: SyncCfg) -> str:
     """Stable repository key at the destination: `nome`, else the slug of the `origin` URL, else
     the folder name. Not the state path's hash: it must be the same on every machine."""
     if cfg.nome:
@@ -170,374 +170,374 @@ def chave_do_repo(repo: Path, cfg: SyncCfg) -> str:
         capture_output=True, text=True, check=False,
     )  # fmt: skip
     url = r.stdout.strip().rstrip("/").removesuffix(".git") if r.returncode == 0 else ""
-    ultimo = re.split(r"[/:]", url)[-1] if url else ""
-    slug = re.sub(r"[^a-z0-9._-]+", "-", ultimo.lower()).strip("-.")
-    return slug or core.nome_do_repo(repo)
+    last = re.split(r"[/:]", url)[-1] if url else ""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", last.lower()).strip("-.")
+    return slug or core.repo_name(repo)
 
 
-def abrir_destino(cfg: SyncCfg, chave: str) -> Destino:
+def open_destination(cfg: SyncCfg, key: str) -> Destination:
     if cfg.destino.startswith("s3://"):
-        return DestinoS3(f"{cfg.destino.rstrip('/')}/{chave}")
-    return DestinoDir(Path(cfg.destino[len("dir:") :]) / chave)
+        return S3Destination(f"{cfg.destino.rstrip('/')}/{key}")
+    return DirDestination(Path(cfg.destino[len("dir:") :]) / key)
 
 
 # ── local state ─────────────────────────────────────────────────────────────────────────────
 
 
-def _agora(agora: datetime | None) -> datetime:
-    return agora or datetime.now(UTC)
+def _now(now: datetime | None) -> datetime:
+    return now or datetime.now(UTC)
 
 
 def _iso(t: datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _exigir_banco(banco: Path) -> None:
-    if not banco.is_file():
-        raise ErroSync(f"no local state at {banco}", codigo="SYNC_NO_STATE")
+def _require_db(db: Path) -> None:
+    if not db.is_file():
+        raise SyncError(f"no local state at {db}", code="SYNC_NO_STATE")
 
 
-def seq_local(banco: Path) -> int:
+def read_local_seq(db: Path) -> int:
     """Highest id of the `events` table: the write position of this database."""
-    _exigir_banco(banco)
-    con = sqlite3.connect(banco, timeout=10)
+    _require_db(db)
+    con = sqlite3.connect(db, timeout=10)
     try:
         return int(con.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0])
     finally:
         con.close()
 
 
-def _fases(banco: Path) -> int:
-    con = sqlite3.connect(banco, timeout=10)
+def _phases(db: Path) -> int:
+    con = sqlite3.connect(db, timeout=10)
     try:
         return int(con.execute("SELECT count(*) FROM phases").fetchone()[0])
     finally:
         con.close()
 
 
-def _arquivo_marcador(banco: Path) -> Path:
-    return banco.with_name("sync.json")
+def _marker_file(db: Path) -> Path:
+    return db.with_name("sync.json")
 
 
-def _ler_marcador(banco: Path) -> dict[str, Any]:
+def _read_marker(db: Path) -> dict[str, Any]:
     try:
-        return _objeto_json(_arquivo_marcador(banco).read_text(encoding="utf-8"))
+        return _json_object(_marker_file(db).read_text(encoding="utf-8"))
     except OSError, ValueError:
         return {}
 
 
-def _sub(dado: dict[str, Any], chave: str) -> dict[str, Any]:
-    sub: dict[str, Any] = dado.get(chave) or {}
+def _sub(parsed: dict[str, Any], key: str) -> dict[str, Any]:
+    sub: dict[str, Any] = parsed.get(key) or {}
     return sub
 
 
-def _gravar_marcador(banco: Path, **campos: Any) -> None:
-    dado = _ler_marcador(banco) | campos
-    tmp = _arquivo_marcador(banco).with_suffix(".tmp")
-    tmp.write_text(json.dumps(dado, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, _arquivo_marcador(banco))
+def _write_marker(db: Path, fields: dict[str, Any]) -> None:
+    parsed = _read_marker(db) | fields
+    tmp = _marker_file(db).with_suffix(".tmp")
+    tmp.write_text(json.dumps(parsed, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, _marker_file(db))
 
 
-def registrar_tentativa(banco: Path, *, ok: bool, erro: str, agora: datetime | None = None) -> None:
+def record_attempt(db: Path, *, ok: bool, error: str, now: datetime | None = None) -> None:
     """Outcome of the last automatic send, read by `bifrost doctor`."""
-    t = _iso(_agora(agora))
+    t = _iso(_now(now))
     extra = {"ultimo_ok": t} if ok else {}
-    _gravar_marcador(banco, tentativa={"quando": t, "ok": ok, "erro": erro}, **extra)
+    _write_marker(db, {"tentativa": {"quando": t, "ok": ok, "erro": error}, **extra})
 
 
-def _maquina() -> str:
+def _machine() -> str:
     return socket.gethostname()
 
 
 # ── snapshot ────────────────────────────────────────────────────────────────────────────────
 
 
-def criar_snapshot(
-    banco: Path,
-    pasta: Path,
+def create_snapshot(
+    db: Path,
+    folder: Path,
     *,
-    agora: datetime | None = None,
-    durante_backup: Callable[[], None] | None = None,
+    now: datetime | None = None,
+    during_backup: Callable[[], None] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Consistent copy (backup API: safe with WAL and with writers running), gzipped. Returns the
-    file and the `LATEST.json` content that describes it. `durante_backup` runs between backup
+    file and the `LATEST.json` content that describes it. `during_backup` runs between backup
     steps (tests write to the database there)."""
-    _exigir_banco(banco)
-    t = _agora(agora)
-    pasta.mkdir(parents=True, exist_ok=True)
-    cru = pasta / "snapshot.db"
-    origem = sqlite3.connect(banco, timeout=10)
-    copia = sqlite3.connect(cru)
+    _require_db(db)
+    t = _now(now)
+    folder.mkdir(parents=True, exist_ok=True)
+    raw_db = folder / "snapshot.db"
+    source = sqlite3.connect(db, timeout=10)
+    copy = sqlite3.connect(raw_db)
 
-    def passo(_estado: int, _restam: int, _total: int) -> None:
-        if durante_backup:
-            durante_backup()
+    def step(_state: int, _remaining: int, _total: int) -> None:
+        if during_backup:
+            during_backup()
 
     try:
-        origem.backup(copia, pages=PAGINAS_POR_ETAPA, progress=passo if durante_backup else None)
-        seq = int(copia.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0])
+        source.backup(copy, pages=PAGES_PER_STAGE, progress=step if during_backup else None)
+        seq = int(copy.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0])
     finally:
-        copia.close()
-        origem.close()
-    nome = f"state-{t.strftime('%Y%m%dT%H%M%SZ')}.db.gz"
-    arquivo = pasta / nome
-    with cru.open("rb") as f, gzip.open(arquivo, "wb") as g:
+        copy.close()
+        source.close()
+    name = f"state-{t.strftime('%Y%m%dT%H%M%SZ')}.db.gz"
+    file = folder / name
+    with raw_db.open("rb") as f, gzip.open(file, "wb") as g:
         shutil.copyfileobj(f, g)
-    cru.unlink()
+    raw_db.unlink()
     meta = {
-        "versao": VERSAO, "quando": _iso(t), "maquina": _maquina(),
+        "versao": VERSION, "quando": _iso(t), "maquina": _machine(),
         "escritor": os.environ.get("BIFROST_AGENT") or f"pid:{os.getpid()}",
-        "seq": seq, "sha256": hashlib.sha256(arquivo.read_bytes()).hexdigest(), "arquivo": nome,
+        "seq": seq, "sha256": hashlib.sha256(file.read_bytes()).hexdigest(), "arquivo": name,
     }  # fmt: skip
-    return arquivo, meta
+    return file, meta
 
 
 # ── divergence rules ────────────────────────────────────────────────────────────────────────
 
 
-def _de_outra_maquina_depois_do_sync(remoto: dict[str, Any], marcador: dict[str, Any]) -> bool:
-    visto = _sub(marcador, "remoto").get("sha256")
-    return remoto.get("sha256") != visto and remoto.get("maquina") != _maquina()
+def _from_other_machine_after_sync(remote: dict[str, Any], marker: dict[str, Any]) -> bool:
+    seen = _sub(marker, "remoto").get("sha256")
+    return remote.get("sha256") != seen and remote.get("maquina") != _machine()
 
 
-def _classificar(local_seq: int, remoto: dict[str, Any] | None, marcador: dict[str, Any]) -> str:
-    if remoto is None:
+def _classify(local_seq: int, remote: dict[str, Any] | None, marker: dict[str, Any]) -> str:
+    if remote is None:
         return "sem_remoto"
-    if remoto["seq"] > local_seq:
+    if remote["seq"] > local_seq:
         return "remoto_mais_novo"
-    if _de_outra_maquina_depois_do_sync(remoto, marcador):
+    if _from_other_machine_after_sync(remote, marker):
         return "outra_maquina"
-    return "local_mais_novo" if remoto["seq"] < local_seq else "iguais"
+    return "local_mais_novo" if remote["seq"] < local_seq else "iguais"
 
 
 # ── push / pull / status ────────────────────────────────────────────────────────────────────
 
 
 def push(
-    banco: Path,
-    destino: Destino,
+    db: Path,
+    destination: Destination,
     *,
-    reter: int,
-    forcar: bool = False,
-    agora: datetime | None = None,
+    keep: int,
+    force: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    local_seq = seq_local(banco)
-    remoto = destino.ler_latest()
-    marcador = _ler_marcador(banco)
-    if remoto is not None and not forcar:
-        estado = _classificar(local_seq, remoto, marcador)
-        if estado == "remoto_mais_novo":
-            raise ErroSync(
-                f"push refused: the remote snapshot is newer (seq {remoto['seq']} > local "
+    local_seq = read_local_seq(db)
+    remote = destination.read_latest()
+    marker = _read_marker(db)
+    if remote is not None and not force:
+        state = _classify(local_seq, remote, marker)
+        if state == "remoto_mais_novo":
+            raise SyncError(
+                f"push refused: the remote snapshot is newer (seq {remote['seq']} > local "
                 f"{local_seq}). Run `bifrost sync pull` first, or `bifrost sync push --forcar` to "
                 "overwrite it",
-                codigo="SYNC_DIVERGED",
+                code="SYNC_DIVERGED",
             )
-        if estado == "outra_maquina":
-            raise ErroSync(
+        if state == "outra_maquina":
+            raise SyncError(
                 f"push refused: the remote was written by another machine "
-                f"({remoto.get('maquina')}) after this one's last pull/push. "
+                f"({remote.get('maquina')}) after this one's last pull/push. "
                 "Run `bifrost sync pull` (or `bifrost sync push --forcar` to overwrite it)",
-                codigo="SYNC_DIVERGED",
+                code="SYNC_DIVERGED",
             )
     with tempfile.TemporaryDirectory() as t:
-        arquivo, meta = criar_snapshot(banco, Path(t), agora=agora)
-        destino.enviar(arquivo, arquivo.name)  # the snapshot first, LATEST.json last
+        file, meta = create_snapshot(db, Path(t), now=now)
+        destination.send(file, file.name)  # the snapshot first, LATEST.json last
         latest = Path(t) / LATEST
         latest.write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
-        destino.enviar(latest, LATEST)
+        destination.send(latest, LATEST)
     ts = meta["quando"]
-    _gravar_marcador(banco, seq=meta["seq"], remoto=meta, ultimo_ok=ts)
-    resultado = {k: meta[k] for k in ("arquivo", "seq", "sha256", "quando")}
-    resultado["apagados"], resultado["aviso"] = _reter(destino, reter)
-    return resultado
+    _write_marker(db, {"seq": meta["seq"], "remoto": meta, "ultimo_ok": ts})
+    result = {k: meta[k] for k in ("arquivo", "seq", "sha256", "quando")}
+    result["apagados"], result["aviso"] = _retain(destination, keep)
+    return result
 
 
-def _reter(destino: Destino, reter: int) -> tuple[list[str], str | None]:
+def _retain(destination: Destination, keep: int) -> tuple[list[str], str | None]:
     """Deletes the oldest snapshots beyond `reter`. A failure here does not undo the push."""
     try:
-        nomes = sorted(n for n in destino.listar() if PADRAO_SNAPSHOT.fullmatch(n))
-        velhos = nomes[: max(0, len(nomes) - reter)]
-        for n in velhos:
-            destino.apagar(n)
-    except ErroBifrost as e:
+        names = sorted(n for n in destination.list_names() if SNAPSHOT_PATTERN.fullmatch(n))
+        old = names[: max(0, len(names) - keep)]
+        for n in old:
+            destination.delete(n)
+    except BifrostError as e:
         return [], f"retention failed: {e}"
-    return velhos, None
+    return old, None
 
 
 def pull(
-    banco: Path, destino: Destino, *, forcar: bool = False, agora: datetime | None = None
+    db: Path, destination: Destination, *, force: bool = False, now: datetime | None = None
 ) -> dict[str, Any]:
-    remoto = destino.ler_latest()
-    if remoto is None:
-        raise ErroSync("nothing to pull: the destination has no snapshot yet")
-    nome = str(remoto["arquivo"])
-    if not PADRAO_SNAPSHOT.fullmatch(nome):
-        raise ErroSync(f"{LATEST} names an unexpected file ({nome!r}); refusing to download it")
-    local_seq = seq_local(banco) if banco.is_file() else 0
-    if not forcar and local_seq > remoto["seq"]:
-        raise ErroSync(
+    remote = destination.read_latest()
+    if remote is None:
+        raise SyncError("nothing to pull: the destination has no snapshot yet")
+    name = str(remote["arquivo"])
+    if not SNAPSHOT_PATTERN.fullmatch(name):
+        raise SyncError(f"{LATEST} names an unexpected file ({name!r}); refusing to download it")
+    local_seq = read_local_seq(db) if db.is_file() else 0
+    if not force and local_seq > remote["seq"]:
+        raise SyncError(
             f"pull refused: the local database has work the snapshot does not (seq {local_seq} > "
-            f"{remoto['seq']}). Run `bifrost sync push` first, or `bifrost sync pull --forcar` to "
+            f"{remote['seq']}). Run `bifrost sync push` first, or `bifrost sync pull --forcar` to "
             "replace it (the current one is kept as state.db.antes-pull-*)",
-            codigo="SYNC_DIVERGED",
+            code="SYNC_DIVERGED",
         )
-    banco.parent.mkdir(parents=True, exist_ok=True)
-    novo = banco.with_name(f".{banco.name}.novo-{os.getpid()}")
+    db.parent.mkdir(parents=True, exist_ok=True)
+    new = db.with_name(f".{db.name}.novo-{os.getpid()}")
     try:
         with tempfile.TemporaryDirectory() as t:
-            baixado = Path(t) / nome
-            destino.baixar(nome, baixado)
-            if hashlib.sha256(baixado.read_bytes()).hexdigest() != remoto["sha256"]:
-                raise ErroSync(
-                    f"{nome}: sha256 does not match {LATEST}; nothing was replaced",
-                    codigo="SYNC_CHECKSUM",
+            downloaded = Path(t) / name
+            destination.download(name, downloaded)
+            if hashlib.sha256(downloaded.read_bytes()).hexdigest() != remote["sha256"]:
+                raise SyncError(
+                    f"{name}: sha256 does not match {LATEST}; nothing was replaced",
+                    code="SYNC_CHECKSUM",
                 )
-            _descompactar(baixado, novo)
-        backup = _guardar_atual(banco, _agora(agora))
-        os.replace(novo, banco)
-        for sufixo in ("-wal", "-shm"):  # stale WAL of the old database must not meet the new one
-            banco.with_name(banco.name + sufixo).unlink(missing_ok=True)
+            _decompress(downloaded, new)
+        backup = _store_current(db, _now(now))
+        os.replace(new, db)
+        for suffix in ("-wal", "-shm"):  # stale WAL of the old database must not meet the new one
+            db.with_name(db.name + suffix).unlink(missing_ok=True)
     finally:
-        novo.unlink(missing_ok=True)
-    _gravar_marcador(banco, seq=remoto["seq"], remoto=remoto)
-    return {"arquivo": nome, "seq": remoto["seq"], "sha256": remoto["sha256"],
+        new.unlink(missing_ok=True)
+    _write_marker(db, {"seq": remote["seq"], "remoto": remote})
+    return {"arquivo": name, "seq": remote["seq"], "sha256": remote["sha256"],
             "backup": str(backup) if backup else None}  # fmt: skip
 
 
-def _descompactar(origem: Path, destino: Path) -> None:
+def _decompress(source: Path, destination: Path) -> None:
     try:
-        with gzip.open(origem, "rb") as g, destino.open("wb") as f:
+        with gzip.open(source, "rb") as g, destination.open("wb") as f:
             shutil.copyfileobj(g, f)
-        con = sqlite3.connect(destino)
+        con = sqlite3.connect(destination)
         try:
             ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         finally:
             con.close()
     except (OSError, EOFError, sqlite3.Error) as e:
-        raise ErroSync(f"the snapshot could not be restored: {e}", codigo="SYNC_CHECKSUM") from e
+        raise SyncError(f"the snapshot could not be restored: {e}", code="SYNC_CHECKSUM") from e
     if not ok:
-        raise ErroSync("the snapshot failed the integrity check", codigo="SYNC_CHECKSUM")
+        raise SyncError("the snapshot failed the integrity check", code="SYNC_CHECKSUM")
 
 
-def _guardar_atual(banco: Path, t: datetime) -> Path | None:
-    if not banco.is_file():
+def _store_current(db: Path, t: datetime) -> Path | None:
+    if not db.is_file():
         return None
-    copia = banco.with_name(f"{banco.name}.antes-pull-{t.strftime('%Y%m%dT%H%M%S')}")
-    origem = sqlite3.connect(banco, timeout=10)
-    destino = sqlite3.connect(copia)
+    copy = db.with_name(f"{db.name}.antes-pull-{t.strftime('%Y%m%dT%H%M%S')}")
+    source = sqlite3.connect(db, timeout=10)
+    destination = sqlite3.connect(copy)
     try:
-        origem.backup(destino)
+        source.backup(destination)
     finally:
-        destino.close()
-        origem.close()
-    return copia
+        destination.close()
+        source.close()
+    return copy
 
 
-def status(banco: Path, destino: Destino) -> dict[str, Any]:
+def status(db: Path, destination: Destination) -> dict[str, Any]:
     """Local x remote. Never raises on a remote failure: it reports it."""
-    existe = banco.is_file()
-    local = {"existe": existe, "seq": seq_local(banco) if existe else 0,
-             "fases": _fases(banco) if existe else 0}  # fmt: skip
+    exists = db.is_file()
+    local = {"existe": exists, "seq": read_local_seq(db) if exists else 0,
+             "fases": _phases(db) if exists else 0}  # fmt: skip
     try:
-        remoto = destino.ler_latest()
-    except ErroBifrost as e:
+        remote = destination.read_latest()
+    except BifrostError as e:
         return {"local": local, "remoto": None, "divergencia": "remoto_inacessivel", "erro": str(e)}
-    marcador = _ler_marcador(banco)
+    marker = _read_marker(db)
     return {
         "local": local,
-        "remoto": {k: remoto.get(k) for k in ("seq", "quando", "maquina", "escritor", "arquivo")}
-        if remoto else None,
-        "divergencia": _classificar(local["seq"], remoto, marcador),
-        "ultimo_envio_automatico": marcador.get("tentativa"),
+        "remoto": {k: remote.get(k) for k in ("seq", "quando", "maquina", "escritor", "arquivo")}
+        if remote else None,
+        "divergencia": _classify(local["seq"], remote, marker),
+        "ultimo_envio_automatico": marker.get("tentativa"),
     }  # fmt: skip
 
 
 # ── doctor ──────────────────────────────────────────────────────────────────────────────────
 
 
-def verificar(
-    banco: Path, destino: Destino, cfg: SyncCfg, *, agora: datetime | None = None
-) -> Verificacao:
-    nome = "sync"
-    s = status(banco, destino)
-    local, div = _sub(s, "local"), str(s["divergencia"])
-    remoto = _sub(s, "remoto")  # empty = no snapshot at the destination
-    marcador = _ler_marcador(banco)
-    tentativa = _sub(marcador, "tentativa")
+def verify(
+    db: Path, destination: Destination, cfg: SyncCfg, *, now: datetime | None = None
+) -> Check:
+    name = "sync"
+    s = status(db, destination)
+    local, divergence = _sub(s, "local"), str(s["divergencia"])
+    remote = _sub(s, "remoto")  # empty = no snapshot at the destination
+    marker = _read_marker(db)
+    attempt = _sub(marker, "tentativa")
 
-    def aviso(detalhe: str, dica: str) -> Verificacao:
-        return Verificacao(nome, True, detalhe, dica, aviso=True)
+    def warning(detail: str, hint: str) -> Check:
+        return Check(name, True, detail, hint, warning=True)
 
-    if div == "remoto_inacessivel":
-        return aviso(f"remote unreachable: {s['erro']}"[:200], "check the destination and `aws`")
-    if tentativa and not tentativa.get("ok"):
-        return aviso(
-            f"last automatic push failed: {tentativa.get('erro')}"[:200], "bifrost sync push"
+    if divergence == "remoto_inacessivel":
+        return warning(f"remote unreachable: {s['erro']}"[:200], "check the destination and `aws`")
+    if attempt and not attempt.get("ok"):
+        return warning(
+            f"last automatic push failed: {attempt.get('erro')}"[:200], "bifrost sync push"
         )
-    if local["fases"] == 0 and remoto:
-        return aviso(
+    if local["fases"] == 0 and remote:
+        return warning(
             "the local database is empty but a remote snapshot exists", "bifrost sync pull"
         )
-    if div == "remoto_mais_novo":
-        return aviso(f"remote is newer (seq {remoto['seq']} > local {local['seq']})",
+    if divergence == "remoto_mais_novo":
+        return warning(f"remote is newer (seq {remote['seq']} > local {local['seq']})",
                      "bifrost sync pull")  # fmt: skip
-    if div == "outra_maquina":
-        return aviso(f"remote was written by another machine ({remoto['maquina']}) since "
+    if divergence == "outra_maquina":
+        return warning(f"remote was written by another machine ({remote['maquina']}) since "
                      "the last sync", "bifrost sync pull")  # fmt: skip
-    if div == "sem_remoto":
-        return aviso("no snapshot at the destination yet", "bifrost sync push")
-    if div == "local_mais_novo" and cfg.intervalo > 0 and marcador.get("ultimo_ok"):
-        ultimo = datetime.strptime(marcador["ultimo_ok"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-        if (_agora(agora) - ultimo).total_seconds() > 3 * cfg.intervalo:
-            return aviso("unsent changes for more than 3 intervals", "bifrost sync push")
-    detalhe = (
+    if divergence == "sem_remoto":
+        return warning("no snapshot at the destination yet", "bifrost sync push")
+    if divergence == "local_mais_novo" and cfg.intervalo > 0 and marker.get("ultimo_ok"):
+        last = datetime.strptime(marker["ultimo_ok"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        if (_now(now) - last).total_seconds() > 3 * cfg.intervalo:
+            return warning("unsent changes for more than 3 intervals", "bifrost sync push")
+    detail = (
         f"local and remote match (seq {local['seq']})"
-        if div == "iguais"
-        else (f"local is ahead (seq {local['seq']} > {remoto['seq']}): next push is due")
+        if divergence == "iguais"
+        else (f"local is ahead (seq {local['seq']} > {remote['seq']}): next push is due")
     )
-    return Verificacao(nome, True, detalhe)
+    return Check(name, True, detail)
 
 
 # ── automatic sender ────────────────────────────────────────────────────────────────────────
 
 
-class EnvioAutomatico:
+class AutoPusher:
     """Daemon thread: every `intervalo` seconds, pushes if the write position changed. One more
     push when it stops. It never raises: a failure is logged and recorded for `bifrost doctor`."""
 
-    def __init__(self, banco: Path, destino: Destino, *, reter: int, intervalo: float) -> None:
-        self.banco, self.destino, self.reter, self.intervalo = banco, destino, reter, intervalo
-        self._parar = threading.Event()
-        self._trava = threading.Lock()
+    def __init__(self, db: Path, destination: Destination, *, keep: int, interval: float) -> None:
+        self.db, self.destination, self.keep, self.interval = db, destination, keep, interval
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     def tick(self) -> bool:
         """True when a push happened."""
-        with self._trava:
+        with self._lock:
             try:
-                seq = seq_local(self.banco)
-                if seq == 0 or seq == _ler_marcador(self.banco).get("seq"):
+                seq = read_local_seq(self.db)
+                if seq == 0 or seq == _read_marker(self.db).get("seq"):
                     return False  # nothing to back up / nothing changed since the last sync
-                push(self.banco, self.destino, reter=self.reter)
-                registrar_tentativa(self.banco, ok=True, erro="")
+                push(self.db, self.destination, keep=self.keep)
+                record_attempt(self.db, ok=True, error="")
                 return True
             except Exception as e:  # best effort: the sync must never take bifrost down
-                registrar(f"sync: automatic push failed: {e}")
+                log(f"sync: automatic push failed: {e}")
                 with contextlib.suppress(OSError):
-                    registrar_tentativa(self.banco, ok=False, erro=str(e)[:300])
+                    record_attempt(self.db, ok=False, error=str(e)[:300])
                 return False
 
-    def _laco(self) -> None:
-        while not self._parar.wait(self.intervalo):
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
             self.tick()
 
-    def iniciar(self) -> None:
-        self._thread = threading.Thread(target=self._laco, name="bifrost-sync", daemon=True)
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="bifrost-sync", daemon=True)
         self._thread.start()
 
-    def parar(self) -> None:
-        self._parar.set()
+    def stop(self) -> None:
+        self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=30)
         self.tick()

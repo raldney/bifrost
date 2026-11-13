@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 # alias -> canonical name
-APELIDOS = {
+ALIASES = {
     "titulo": "title",
     "depende_de": "depends_on",
     "absorve": "absorbs",
@@ -21,41 +21,41 @@ APELIDOS = {
 
 
 @dataclass(frozen=True, slots=True)
-class Normalizado:
+class Normalized:
     meta: dict[str, Any]  # canonical keys only (aliases renamed)
-    escrito: dict[str, str]  # canonical -> the alias the author wrote (only when an alias was used)
-    avisos: tuple[tuple[str, str], ...]  # deprecations: (alias, canonical)
-    duplicados: tuple[tuple[str, str], ...]  # (canonical, alias) written together; canonical wins
+    written: dict[str, str]  # canonical -> the alias the author wrote (only when an alias was used)
+    warnings: tuple[tuple[str, str], ...]  # deprecations: (alias, canonical)
+    duplicates: tuple[tuple[str, str], ...]  # (canonical, alias) written together; canonical wins
 
 
-def normalizar(meta: dict[str, Any]) -> Normalizado:
+def normalize(meta: dict[str, Any]) -> Normalized:
     """Pure: renames the aliases to the canonical keys. A field written in both spellings keeps
-    the canonical value and is reported in `duplicados`."""
-    saida: dict[str, Any] = {k: v for k, v in meta.items() if k not in APELIDOS}
-    escrito: dict[str, str] = {}
-    avisos: list[tuple[str, str]] = []
-    duplicados: list[tuple[str, str]] = []
-    for antigo, novo in APELIDOS.items():
-        if antigo not in meta:
+    the canonical value and is reported in `duplicates`."""
+    output: dict[str, Any] = {k: v for k, v in meta.items() if k not in ALIASES}
+    written: dict[str, str] = {}
+    warnings: list[tuple[str, str]] = []
+    duplicates: list[tuple[str, str]] = []
+    for old, new in ALIASES.items():
+        if old not in meta:
             continue
-        if novo in meta:
-            duplicados.append((novo, antigo))
+        if new in meta:
+            duplicates.append((new, old))
             continue
-        saida[novo] = meta[antigo]
-        escrito[novo] = antigo
-        avisos.append((antigo, novo))
-    return Normalizado(saida, escrito, tuple(avisos), tuple(duplicados))
+        output[new] = meta[old]
+        written[new] = old
+        warnings.append((old, new))
+    return Normalized(output, written, tuple(warnings), tuple(duplicates))
 
 
-def separar(texto: str) -> tuple[dict[str, Any] | None, str | None, str]:
+def split_front_matter(text: str) -> tuple[dict[str, Any] | None, str | None, str]:
     """(meta, error, body). Without front matter: (None, None, text), the file is not tracked."""
-    if not texto.startswith("+++\n"):
-        return None, None, texto
-    fim = texto.find("\n+++\n", 4)
-    if fim < 0:
-        return None, "no closing '+++' line", texto
-    corpo = texto[fim + 5 :]
+    if not text.startswith("+++\n"):
+        return None, None, text
+    end = text.find("\n+++\n", 4)
+    if end < 0:
+        return None, "no closing '+++' line", text
+    body = text[end + 5 :]
     try:
-        return tomllib.loads(texto[4:fim]), None, corpo
+        return tomllib.loads(text[4:end]), None, body
     except tomllib.TOMLDecodeError as e:
-        return None, f"invalid TOML ({e})", corpo
+        return None, f"invalid TOML ({e})", body

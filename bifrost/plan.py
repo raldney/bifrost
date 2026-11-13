@@ -1,0 +1,345 @@
+"""The plan is the source of the queue: each unit is a file with TOML front matter metadata.
+The default file name pattern is `ut-*.md`, configurable in `fichas_glob` (`.bifrost/config.toml`).
+
+`synchronize` reads the units and registers/updates the phases in the database (the queue);
+`table` returns each unit's state to go back into a section of the plan, between markers. There
+is no separate seed: editing the unit is editing the queue.
+
+Front matter format (TOML between `+++` lines; the field names are a stable contract):
+
+    +++
+    id = "pjc-1.4"
+    title = "Optional days off of the template"
+    lane = "C"
+    priority = 1
+    depends_on = ["pjc-0.6"]
+    touches = ["src/pacote/modulo.py"]
+    +++
+
+The keys are canonical in English; `titulo`, `depende_de`, `absorve`, `toca`, `raia`, `prioridade`
+and `dono` are still read as aliases (see `bifrost.frontmatter`).
+"""
+
+import json
+import re
+import sqlite3
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from bifrost import core, frontmatter
+from bifrost.config import Config
+from bifrost.log import log
+
+MARKER_START = "<!-- bifrost:fila:inicio -->"
+MARKER_END = "<!-- bifrost:fila:fim -->"
+FIELDS = {
+    "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critica", "plano",
+    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
+}  # fmt: skip
+REQUIRED = {"id", "title"}
+
+_SEAL = {
+    "MERGED": "✅ merged",
+    "IN_PROGRESS": "🔄 in progress",
+    "IN_REVIEW": "👀 in review",
+    "APPROVED": "☑️ approved (awaiting merge)",
+    "CHANGES_REQUESTED": "🔁 being fixed",
+    "BLOCKED": "⛔ blocked",
+    "ABANDONED": "♻️ abandoned",
+    "DROPPED": "🗑 dropped",
+}
+
+
+def _short(id_: str) -> str:
+    """The id without the plan prefix (`pjc-1.4` -> `1.4`), whatever the plan."""
+    return id_.split("-", 1)[-1]
+
+
+@dataclass(frozen=True, slots=True)
+class Unit:
+    file: Path
+    id: str
+    title: str
+    lane: str | None
+    priority: int
+    depends_on: tuple[str, ...]
+    touches: tuple[str, ...]
+    branch: str | None
+    critical: bool
+    plan: str | None
+    absorbs: tuple[str, ...] = ()
+
+    @property
+    def phase(self) -> str:
+        return _short(self.id)
+
+
+def _front_matter_message(error: str) -> str:
+    if error.startswith("invalid TOML ("):
+        return f"invalid front matter ({error.removeprefix('invalid TOML (')}"
+    return "front matter without the closing '+++' line"
+
+
+def read_unit(file: Path) -> Unit | None:
+    """The unit of a file, or None if it has no front matter (it is not a plan unit)."""
+    meta, error, _ = frontmatter.split_front_matter(file.read_text(encoding="utf-8"))
+    if error is not None:
+        raise core.BifrostError(f"{file.name}: {_front_matter_message(error)}")
+    if meta is None:
+        return None
+    norm = frontmatter.normalize(meta)
+    if norm.duplicates:
+        new, old = norm.duplicates[0]
+        raise core.BifrostError(f"{file.name}: duplicate field: {new} and {old}")
+    meta = norm.meta
+    unknown = set(meta) - FIELDS
+    if unknown:
+        raise core.BifrostError(f"{file.name}: unknown field: {', '.join(sorted(unknown))}")
+    missing = REQUIRED - set(meta)
+    if missing:
+        raise core.BifrostError(f"{file.name}: missing {', '.join(sorted(missing))}")
+    return Unit(
+        file=file, id=str(meta["id"]), title=str(meta["title"]), lane=meta.get("lane"),
+        priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
+        touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
+        critical=bool(meta.get("critica", False)), plan=meta.get("plano"),
+        absorbs=tuple(meta.get("absorbs", ())),
+    )  # fmt: skip
+
+
+def _natural(text: str) -> list[tuple[int, str]]:
+    """Natural order: 3.2 before 3.10 and 4.1r after 4.1."""
+    return [(int(p), "") if p.isdigit() else (-1, p) for p in re.split(r"(\d+)", text) if p]
+
+
+def discover_specs(directory: Path, config: Config | None = None) -> list[Path]:
+    """The specs folders next to the plan, by convention: `<x>/plans/<dir>` -> `<x>/specs/<area>/`
+    (e.g. `docs/plans/units` -> `docs/specs/<area>/`).
+
+    Without this, a `plan sync docs/plans/units` with no `--specs` would bring the old units
+    (already absorbed) back as phases of the queue."""
+    glob = (config or Config()).specs_glob
+    root = directory.resolve().parent.parent / "specs"
+    if not root.is_dir():
+        return []
+    return sorted(p for p in root.iterdir() if p.is_dir() and any(p.glob(glob)))
+
+
+def _read_files(files: list[Path]) -> list[Unit]:
+    units = [f for a in files if (f := read_unit(a)) is not None]
+    seen: dict[str, Path] = {}
+    for f in units:
+        if f.id in seen:
+            raise core.BifrostError(f"duplicate id: {f.id} in {seen[f.id].name} and {f.file.name}")
+        seen[f.id] = f.file
+    return units
+
+
+def read_units(
+    directory: Path, specs: Path | Sequence[Path] | None = None, *, config: Config | None = None
+) -> list[Unit]:
+    """The plan's units in natural order: `fichas_glob` and, if any, `specs_glob`.
+
+    A spec overrides the unit with the same id and **absorbs** other units: the absorbed ones
+    leave the queue (the owning spec covers them) and whoever depended on them now depends on the
+    owner. A duplicate id in the same directory is an error.
+    """
+    cfg = config or Config()
+    all_units = {f.id: f for f in _read_files(sorted(directory.glob(cfg.fichas_glob)))}
+    for folder in [specs] if isinstance(specs, Path) else (specs or ()):
+        all_units.update({f.id: f for f in _read_files(sorted(folder.glob(cfg.specs_glob)))})
+    owner_of = {a: f.id for f in all_units.values() for a in f.absorbs}
+    for a, d in owner_of.items():
+        if d in owner_of or a == d:
+            raise core.BifrostError(f"{a} and {d} absorb each other (mutually or in a chain)")
+    for a, d in sorted(owner_of.items(), key=lambda kv: _natural(kv[0])):
+        log(f"plan: {a} absorbed by {d} (leaves the queue)")
+    units = [f for f in all_units.values() if f.id not in owner_of]
+    for i, f in enumerate(units):
+        deps = dict.fromkeys(owner_of.get(d, d) for d in f.depends_on if owner_of.get(d, d) != f.id)
+        units[i] = replace(f, depends_on=tuple(deps))
+    units.sort(key=lambda f: _natural(f.id))
+    return units
+
+
+def _instruction(unit: Unit, common_rules: Path) -> str:
+    doc = "spec" if unit.file.name.startswith("SPEC-") else "ficha"
+    extra = f" It absorbs {', '.join(unit.absorbs)}: deliver everything on a single branch."
+    extra = extra if unit.absorbs else ""
+    return (
+        f"Execute the unit described in the {doc} {unit.file}.{extra} First, read the "
+        f"execution rules in {common_rules}. The {doc} and the rules are part of the plan and "
+        "live in the fixed worktree of the integration branch: read them through that absolute "
+        "path, even if "
+        "your own worktree is older and does not have them."
+    )
+
+
+def synchronize(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    repo: Path,
+    units: list[Unit],
+    *,
+    base_branch: str,
+    plan: str,
+    common_rules: Path | None = None,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Registers/updates the units' phases (the queue) in the DB; phase state is untouched."""
+    cfg = config or Config()
+    if not units:
+        raise core.BifrostError(f"no {cfg.fichas_glob} ficha with front matter in the directory")
+    common_rules = common_rules or units[0].file.parent / cfg.comum
+    data: list[dict[str, Any]] = []
+    for f in units:
+        prefix, _, phase = f.id.partition("-")
+        data.append(
+            {"id": f.id, "plan": prefix, "phase": phase or f.id, "slug": f.file.stem,
+             "title": f.title, "instructions": _instruction(f, common_rules),
+             "base_branch": base_branch,
+             "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
+             "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
+             **({"branch": f.branch} if f.branch else {})}
+        )  # fmt: skip
+    before = {
+        r["id"]: (
+            r["title"],
+            r["lane"],
+            r["base_branch"],
+            sorted(json.loads(r["touches"])),
+            r["priority"],
+        )
+        for r in con.execute("SELECT id, title, lane, base_branch, touches, priority FROM phases")
+    }
+    deps_before = {
+        r["to_id"]: sorted(x["from_id"] for x in con.execute(
+            "SELECT from_id FROM edges WHERE to_id=?", (r["to_id"],)))
+        for r in con.execute("SELECT DISTINCT to_id FROM edges")
+    }  # fmt: skip
+    summary = core.seed(con, repo, data, fetch=False)
+    new_ids: list[str] = []
+    updated: list[str] = []
+    for d in data:
+        existing = before.get(d["id"])
+        if existing is None:
+            new_ids.append(d["id"])
+            continue
+        current = (d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"])
+        if existing != current or deps_before.get(d["id"], []) != sorted(d["blocked_by"]):
+            updated.append(d["id"])
+    log(
+        f"sync: {len(data)} phases | new {len(new_ids)} {new_ids or ''} | "
+        f"updated {len(updated)} {updated or ''} | "
+        f"unchanged {len(data) - len(new_ids) - len(updated)}"
+    )
+    return {"fases": summary["fases"], "novas": new_ids, "atualizadas": updated}
+
+
+def prune(con: sqlite3.Connection, units: list[Unit], now: float | None = None) -> list[str]:
+    """Deletes from the database the phases that left the plan (absorbed, discarded), in the plans
+    the units cover. Never deletes a merged phase, one with a review or one in progress: those
+    stay in the database."""
+    t = time.time() if now is None else now
+    in_plan = {f.id for f in units}
+    prefixes = {f.id.partition("-")[0] for f in units}
+    pruned: list[str] = []
+    with core.transaction(con):
+        for r in con.execute("SELECT id, plan, merged_sha FROM phases").fetchall():
+            if r["plan"] not in prefixes or r["id"] in in_plan or r["merged_sha"]:
+                continue
+            if con.execute("SELECT 1 FROM reviews WHERE phase_id=?", (r["id"],)).fetchone():
+                continue
+            if core.phase_status(con, r["id"], t) != "OPEN":
+                continue
+            con.execute("DELETE FROM edges WHERE from_id=? OR to_id=?", (r["id"], r["id"]))
+            con.execute("DELETE FROM phases WHERE id=?", (r["id"],))
+            pruned.append(r["id"])
+    return sorted(pruned, key=_natural)
+
+
+def _relative(file: Path) -> Path:
+    """The path from `docs/` on, so the table does not carry the machine's path."""
+    parts = file.parts
+    return Path(*parts[parts.index("docs") :]) if "docs" in parts else Path(file.name)
+
+
+def _state(con: sqlite3.Connection, unit: Unit, now: float) -> str:
+    exists = con.execute("SELECT 1 FROM phases WHERE id=?", (unit.id,)).fetchone()
+    if exists is None:
+        return "? not synced"
+    st = core.phase_status(con, unit.id, now)
+    if st != "OPEN":
+        return _SEAL[st]
+    pending = core.blockers(con, unit.id, now)
+    if pending:
+        return "🔒 waits for " + ", ".join(_short(p) for p in pending)
+    return "⏳ queued"
+
+
+def table(con: sqlite3.Connection, units: list[Unit], now: float | None = None) -> str:
+    """The state table, to sit between the plan's markers."""
+    t = time.time() if now is None else now
+    lines = ["| State | UT | Title | Lane | Depends on | Ficha |", "|---|---|---|---|---|---|"]
+    for f in units:
+        deps = ", ".join(_short(d) for d in f.depends_on) or "-"
+        rel = _relative(f.file)
+        phase = f.phase + "".join(f" (+{_short(a)})" for a in f.absorbs)
+        lines.append(
+            f"| {_state(con, f, t)} | {phase} | {f.title} | {f.lane or '-'} | {deps} | `{rel}` |"
+        )
+    merged = sum(1 for f in units if _state(con, f, t) == _SEAL["MERGED"])
+    lines.append("")
+    lines.append(f"_{merged} of {len(units)} units merged._")
+    return "\n".join(lines)
+
+
+def write_table(plan_md: Path, content: str) -> bool:
+    """Replaces what sits between the plan's markers. Returns True if the file changed."""
+    text = plan_md.read_text(encoding="utf-8")
+    i, j = text.find(MARKER_START), text.find(MARKER_END)
+    if i < 0 or j < 0 or j < i:
+        raise core.BifrostError(
+            f"{plan_md.name}: the queue markers {MARKER_START} and {MARKER_END} are missing"
+        )
+    new = text[: i + len(MARKER_START)] + "\n" + content + "\n" + text[j:]
+    if new == text:
+        return False
+    plan_md.write_text(new, encoding="utf-8")
+    return True
+
+
+# The row label of the spec files is a contract with the repositories that own them.
+_SPEC_STATE = re.compile(r"^\|\s*\*\*Estado\*\*\s*\|\s*([^|]+?)\s*\|", re.MULTILINE)
+
+
+def index(
+    con: sqlite3.Connection, root: Path, now: float | None = None, *, config: Config | None = None
+) -> str:
+    """The index of all the specs in `root/<area>/SPEC-*.md`: area, spec state and phase state."""
+    t = time.time() if now is None else now
+    lines = [
+        "| Area | Spec | Title | Spec state | Phase in bifrost | Absorbs |",
+        "|---|---|---|---|---|---|",
+    ]
+    total = 0
+    for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+        for file_path in sorted(
+            folder.glob((config or Config()).specs_glob), key=lambda a: _natural(a.stem)
+        ):
+            f = read_unit(file_path)
+            if f is None:
+                continue
+            m = _SPEC_STATE.search(file_path.read_text(encoding="utf-8"))
+            unit = replace(f, file=file_path)
+            lines.append(
+                f"| {folder.name} | [{file_path.stem}]({folder.name}/{file_path.name}) | "
+                f"{f.title} | "
+                f"{m.group(1) if m else '-'} | {_state(con, unit, t)} | "
+                f"{', '.join(_short(a) for a in f.absorbs) or '-'} |"
+            )
+            total += 1
+    lines += ["", f"_{total} specs._"]
+    return "\n".join(lines)

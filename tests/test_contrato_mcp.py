@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 
 from bifrost import core
-from bifrost.erros import ErroBifrost
+from bifrost.errors import BifrostError
 from tests.conftest import commitar
 from tests.test_server import conversar
-from tests.test_server import fase as fase_dict
+from tests.test_server import phase as fase_dict
 
 # (readOnly, destructive, idempotent, openWorld) por ferramenta. destructive só é definido quando a
 # ferramenta não é somente leitura (na especificação o hint não se aplica a readOnly).
@@ -45,10 +45,10 @@ def test_toda_ferramenta_declara_annotations(repo, tmp_path):
     tools = _tools(repo, tmp_path)
     assert set(tools) == set(ESPERADO)
     obtido = {}
-    for nome, t in tools.items():
+    for name, t in tools.items():
         a = t.annotations
-        assert a is not None, nome
-        obtido[nome] = (a.read_only_hint, a.destructive_hint, a.idempotent_hint, a.open_world_hint)
+        assert a is not None, name
+        obtido[name] = (a.read_only_hint, a.destructive_hint, a.idempotent_hint, a.open_world_hint)
     assert obtido == ESPERADO
 
 
@@ -78,22 +78,22 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
 
 
 def test_erro_bifrost_tem_codigo_e_a_mensagem_continua_igual():
-    assert str(ErroBifrost("x")) == "x" and ErroBifrost("x").codigo == "BIFROST_ERROR"
-    e = ErroBifrost("y", codigo="PHASE_BLOCKED")
-    assert str(e) == "y" and e.codigo == "PHASE_BLOCKED"
+    assert str(BifrostError("x")) == "x" and BifrostError("x").code == "BIFROST_ERROR"
+    e = BifrostError("y", code="PHASE_BLOCKED")
+    assert str(e) == "y" and e.code == "PHASE_BLOCKED"
 
 
-def _banco(repo, tmp_path, *fases):
+def _db(repo, tmp_path, *phases):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, list(fases))
+    con = core.open_db(db)
+    core.seed(con, repo, list(phases))
     con.close()
     return db
 
 
-def _config(repo: Path, texto: str) -> None:
+def _config(repo: Path, text: str) -> None:
     (repo / ".bifrost").mkdir(exist_ok=True)
-    (repo / ".bifrost" / "config.toml").write_text(texto)
+    (repo / ".bifrost" / "config.toml").write_text(text)
 
 
 def _chamar(repo, db, agent, ferramenta, args):
@@ -103,37 +103,37 @@ def _chamar(repo, db, agent, ferramenta, args):
     return conversar(repo, db, agent, roteiro)
 
 
-def _recusou(res, codigo, trecho):
-    texto = res.content[0].text
+def _recusou(res, code, trecho):
+    text = res.content[0].text
     assert res.is_error is True
     # o SDK antepõe "Error executing tool <nome>: " a qualquer ToolError; o código vem logo depois
-    assert re.match(rf"Error executing tool \w+: \[{codigo}\] ", texto), texto
-    assert trecho in texto.split("] ", 1)[1], texto
+    assert re.match(rf"Error executing tool \w+: \[{code}\] ", text), text
+    assert trecho in text.split("] ", 1)[1], text
 
 
-def _iniciar_e_commitar(repo, db, agent, fid, arquivo):
+def _iniciar_e_commitar(repo, db, agent, phase_id, file):
     async def roteiro(s):
-        ini = (await s.call_tool("start_phase", {"phase_id": fid})).structured_content
-        commitar(Path(ini["worktree"]), arquivo)
+        ini = (await s.call_tool("start_phase", {"phase_id": phase_id})).structured_content
+        commitar(Path(ini["worktree"]), file)
         return ini["worktree"]
 
     return conversar(repo, db, agent, roteiro)
 
 
 def test_codigo_fase_inexistente(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "zzz"})
     _recusou(r, "PHASE_NOT_FOUND", "phase 'zzz' does not exist")
 
 
 def test_codigo_fase_bloqueada(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"), fase_dict("b", blocked_by=["a"]))
+    db = _db(repo, tmp_path, fase_dict("a"), fase_dict("b", blocked_by=["a"]))
     r = _chamar(repo, db, "g1", "start_phase", {"phase_id": "b"})
     _recusou(r, "PHASE_BLOCKED", "is not unblocked: waits for a")
 
 
 def test_codigo_limite_de_agentes(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=["a/**"]), fase_dict("b", touches=["b/**"]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=["a/**"]), fase_dict("b", touches=["b/**"]))
     _config(repo, "limite_agentes = 1\n")
     _chamar(repo, db, "g1", "start_phase", {"phase_id": "a"})
     r = _chamar(repo, db, "g2", "start_phase", {"phase_id": "b"})
@@ -141,21 +141,21 @@ def test_codigo_limite_de_agentes(repo, tmp_path):
 
 
 def test_codigo_fase_reservada_para_outro_agente(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "a.txt")
     r = _chamar(repo, db, "g2", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
     _recusou(r, "PHASE_RESERVED_BY_OTHER_AGENT", "is reserved for g1, not for g2")
 
 
 def test_codigo_escopo_violado(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "fora.txt")
     r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
     _recusou(r, "SCOPE_VIOLATION", "files outside the phase's scope (touches): fora.txt")
 
 
 def test_codigo_touches_vazio(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=[]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=[]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "x.txt")
     r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
     _recusou(r, "TOUCHES_EMPTY", "does not declare `touches`")
@@ -163,7 +163,7 @@ def test_codigo_touches_vazio(repo, tmp_path):
 
 @pytest.fixture
 def review_pendente(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=["a.txt"]))
     wt = _iniciar_e_commitar(repo, db, "g1", "a", "a.txt")
     r = _chamar(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
     return db, r.structured_content["review"]
@@ -184,7 +184,7 @@ def test_codigo_review_nao_assumido(repo, tmp_path, review_pendente):
 
 
 def test_codigo_veredito_invalido_e_review_inexistente(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
     v = _chamar(repo, db, "c1", "submit_review", {"review_id": 1, "verdict": "talvez"})
     _recusou(v, "VERDICT_INVALID", "invalid verdict 'talvez'")
     n = _chamar(repo, db, "c1", "claim_review", {"review_id": 99})
@@ -198,14 +198,14 @@ def test_codigo_ack_sem_veredito(repo, tmp_path, review_pendente):
 
 
 def test_codigo_config_invalida(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
     _config(repo, "limite_agentes = 0\n")
     r = _chamar(repo, db, "g1", "ready_work", {})
     _recusou(r, "CONFIG_INVALID", "limite_agentes")
 
 
 def test_codigo_wait_for_parametro_invalido(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
     r = _chamar(repo, db, "g1", "wait_for", {"what": "nada"})
     _recusou(r, "PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
 
@@ -235,7 +235,7 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
 
 
 def test_prime_tambem_e_prompt_com_o_mesmo_texto_da_ferramenta(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
 
     async def roteiro(s):
         prompts = (await s.list_prompts()).prompts
@@ -250,7 +250,7 @@ def test_prime_tambem_e_prompt_com_o_mesmo_texto_da_ferramenta(repo, tmp_path):
 
 
 def test_status_fila_e_ficha_como_resources(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a", touches=["a.txt"]), fase_dict("b", blocked_by=["a"]))
+    db = _db(repo, tmp_path, fase_dict("a", touches=["a.txt"]), fase_dict("b", blocked_by=["a"]))
 
     async def roteiro(s):
         uris = {str(r.uri) for r in (await s.list_resources()).resources}
@@ -272,20 +272,20 @@ def test_status_fila_e_ficha_como_resources(repo, tmp_path):
 
 
 def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path):
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
 
     async def roteiro(s):
         try:
             await s.read_resource("bifrost://phase/zzz")
         except Exception as e:
-            erro = str(e)
+            error = str(e)
         else:
-            erro = ""
-        inicio = (await s.call_tool("ready_work", {})).structured_content["fila"]
-        return erro, inicio
+            error = ""
+        start = (await s.call_tool("ready_work", {})).structured_content["fila"]
+        return error, start
 
-    erro, fila = conversar(repo, db, "g1", roteiro)
-    assert "phase 'zzz' does not exist" in erro and [x["fase"] for x in fila] == ["a"]
+    error, queue = conversar(repo, db, "g1", roteiro)
+    assert "phase 'zzz' does not exist" in error and [x["fase"] for x in queue] == ["a"]
 
 
 # ── outputSchema nas ferramentas de retorno estável ───────────────────────────────────────
@@ -304,10 +304,10 @@ SAIDAS = {
 
 def test_ferramentas_de_retorno_estavel_declaram_output_schema(repo, tmp_path):
     tools = _tools(repo, tmp_path)
-    for nome, chaves in SAIDAS.items():
-        esquema = tools[nome].output_schema
-        assert esquema is not None and set(esquema["properties"]) == chaves, nome
-        assert set(esquema["required"]) == chaves, nome
+    for name, chaves in SAIDAS.items():
+        esquema = tools[name].output_schema
+        assert esquema is not None and set(esquema["properties"]) == chaves, name
+        assert set(esquema["required"]) == chaves, name
     # as de forma variável seguem com o esquema genérico (objeto aberto)
     assert "properties" not in tools["ready_work"].output_schema
 
@@ -319,12 +319,12 @@ def test_chave_extra_do_aviso_de_servidor_desatualizado_continua_no_retorno(
 
     from bifrost import server
 
-    db = _banco(repo, tmp_path, fase_dict("a"))
+    db = _db(repo, tmp_path, fase_dict("a"))
     monkeypatch.setenv("BIFROST_REPO", str(repo))
     monkeypatch.setenv("BIFROST_DB", str(db))
     monkeypatch.setenv("BIFROST_AGENT", "g1")
-    monkeypatch.setattr(server, "_codigo_mudou", lambda: True)
-    r = asyncio.run(server.criar_servidor().call_tool("status", {}))
+    monkeypatch.setattr(server, "_code_changed", lambda: True)
+    r = asyncio.run(server.create_server().call_tool("status", {}))
     assert r.structured_content is not None
     assert "restart the client session" in r.structured_content["aviso"]
     assert r.structured_content["mescladas"] == "0/1"

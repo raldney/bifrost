@@ -24,45 +24,45 @@ def ambiente(repo, tmp_path, monkeypatch):
     return tmp_path / "remoto" / "r" / "LATEST.json"
 
 
-def ciclo(durante=lambda: None) -> None:
-    async def corpo() -> None:
-        async with server._ciclo_de_vida(None):
+def cycle(durante=lambda: None) -> None:
+    async def body() -> None:
+        async with server._lifespan(None):
             durante()
 
-    asyncio.run(corpo())
+    asyncio.run(body())
 
 
 def test_com_sync_o_encerramento_envia_o_estado_e_a_thread_some(repo, tmp_path, ambiente):
     escrever(repo, f'[sync]\ndestino = "dir:{tmp_path / "remoto"}"\nnome = "r"\n')
-    vistos: list[bool] = []
-    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
-    assert vistos == [True]
+    seen: list[bool] = []
+    cycle(lambda: seen.append("bifrost-sync" in nomes_de_threads()))
+    assert seen == [True]
     assert json.loads(ambiente.read_text())["seq"] >= 2  # conectou e desconectou
     assert "bifrost-sync" not in nomes_de_threads()
 
 
 def test_sem_sync_nao_existe_thread_nem_envio(repo, tmp_path, ambiente):
-    vistos: list[bool] = []
-    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
-    assert vistos == [False]
+    seen: list[bool] = []
+    cycle(lambda: seen.append("bifrost-sync" in nomes_de_threads()))
+    assert seen == [False]
     assert not (tmp_path / "remoto").exists()
 
 
 def test_intervalo_zero_e_so_manual_sem_thread_nem_envio_ao_sair(repo, tmp_path, ambiente):
     escrever(repo, f'[sync]\ndestino = "dir:{tmp_path / "remoto"}"\nnome = "r"\nintervalo = 0\n')
-    vistos: list[bool] = []
-    ciclo(lambda: vistos.append("bifrost-sync" in nomes_de_threads()))
-    assert vistos == [False] and not (tmp_path / "remoto").exists()
+    seen: list[bool] = []
+    cycle(lambda: seen.append("bifrost-sync" in nomes_de_threads()))
+    assert seen == [False] and not (tmp_path / "remoto").exists()
 
 
 def test_config_invalida_nao_derruba_o_servidor(repo, tmp_path, ambiente):
     escrever(repo, '[sync]\ndestino = "ftp://x"\n')
-    ciclo()  # não levanta
+    cycle()  # não levanta
 
 
 def test_falha_do_destino_nao_derruba_o_encerramento(repo, tmp_path, ambiente):
-    arquivo = tmp_path / "e-um-arquivo"
-    arquivo.write_text("x")
-    escrever(repo, f'[sync]\ndestino = "dir:{arquivo / "dentro"}"\nnome = "r"\n')
-    ciclo()  # o destino é impossível: o erro é registrado, nada sobe
-    assert Path(arquivo).read_text() == "x"
+    file = tmp_path / "e-um-arquivo"
+    file.write_text("x")
+    escrever(repo, f'[sync]\ndestino = "dir:{file / "dentro"}"\nnome = "r"\n')
+    cycle()  # o destino é impossível: o erro é registrado, nada sobe
+    assert Path(file).read_text() == "x"

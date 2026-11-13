@@ -14,11 +14,11 @@ def git(cwd: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
-def commitar(cwd: Path, nome: str, conteudo: str = "x\n", msg: str = "mudança") -> None:
-    arquivo = cwd / nome
-    arquivo.parent.mkdir(parents=True, exist_ok=True)
-    arquivo.write_text(conteudo)
-    git(cwd, "add", nome)
+def commitar(cwd: Path, name: str, content: str = "x\n", msg: str = "mudança") -> None:
+    file = cwd / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content)
+    git(cwd, "add", name)
     git(cwd, "commit", "-q", "-m", msg)
 
 
@@ -29,26 +29,26 @@ def _casa_isolada(tmp_path_factory, monkeypatch):
     Já aconteceu: `bifrost connect` rodado por um teste gravou um caminho de /tmp no
     registro real."""
     real = Path.home()
-    casa = tmp_path_factory.mktemp("casa")
+    matches = tmp_path_factory.mktemp("casa")
     # o `uv` precisa achar o cache e os Pythons de verdade para subir o servidor MCP
     monkeypatch.setenv("UV_CACHE_DIR", os.environ.get("UV_CACHE_DIR", str(real / ".cache" / "uv")))
     monkeypatch.setenv(
         "UV_PYTHON_INSTALL_DIR",
         os.environ.get("UV_PYTHON_INSTALL_DIR", str(real / ".local" / "share" / "uv" / "python")),
     )
-    monkeypatch.setenv("HOME", str(casa))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(casa / ".config"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(casa / ".local" / "state"))
+    monkeypatch.setenv("HOME", str(matches))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(matches / ".config"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(matches / ".local" / "state"))
     monkeypatch.setenv("BIFROST_SILENCIO", "1")
-    monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(casa / "opencode.json"))
+    monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(matches / "opencode.json"))
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    origem = tmp_path / "origem.git"
-    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origem)], check=True)
+    source = tmp_path / "origem.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(source)], check=True)
     clone = tmp_path / "projeto"
-    subprocess.run(["git", "clone", "-q", str(origem), str(clone)], check=True)
+    subprocess.run(["git", "clone", "-q", str(source), str(clone)], check=True)
     git(clone, "config", "user.email", "t@t")
     git(clone, "config", "user.name", "t")
     git(clone, "checkout", "-q", "-b", "main")
@@ -61,24 +61,24 @@ def repo(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def con(tmp_path: Path):
-    c = core.abrir(tmp_path / "estado" / "state.db")
+    c = core.open_db(tmp_path / "estado" / "state.db")
     yield c
     c.close()
 
 
-def fase(  # noqa: PLR0913
-    con, fid: str, *, blocked_by=(), lane=None, touches=None, critical=False, priority=2
+def phase(  # noqa: PLR0913
+    con, phase_id: str, *, blocked_by=(), lane=None, touches=None, critical=False, priority=2
 ):
     # sem `touches` o review é recusado (padrão seguro): os testes usam escopo aberto, salvo `()`
     touches = ("**",) if touches is None else touches
     core.upsert_phase(
-        con, fid, plan="t", phase=fid, slug=fid, title=f"Fase {fid}",
+        con, phase_id, plan="t", phase=phase_id, slug=phase_id, title=f"Fase {phase_id}",
         instructions="faça", base_branch="integ", lane=lane, touches=touches,
         blocked_by=blocked_by, critical=critical, priority=priority,
     )  # fmt: skip
 
 
-def mesclar(repo: Path, branch: str) -> None:
+def merge_(repo: Path, branch: str) -> None:
     """Simula o merge do dono do projeto na branch de integração (--no-ff) e o push."""
     git(repo, "checkout", "-q", "integ")
     git(repo, "merge", "--no-ff", "-q", "-m", "merge", branch)

@@ -15,8 +15,8 @@ from typing import Any
 
 from bifrost import core
 
-ARQUIVO = Path(".bifrost") / "memoria.jsonl"
-_ESQUEMA = """
+FILE = Path(".bifrost") / "memoria.jsonl"
+_SCHEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, text TEXT NOT NULL, tag TEXT, author TEXT,
     updated_at REAL NOT NULL, deleted INTEGER NOT NULL DEFAULT 0
@@ -24,46 +24,46 @@ CREATE TABLE IF NOT EXISTS memories (
 """
 
 
-def _id(texto: str) -> str:
-    return hashlib.sha1(" ".join(texto.split()).lower().encode()).hexdigest()[:8]
+def _id(text: str) -> str:
+    return hashlib.sha1(" ".join(text.split()).lower().encode()).hexdigest()[:8]
 
 
-def _abrir(con: sqlite3.Connection) -> None:
-    con.executescript(_ESQUEMA)
+def _ensure_schema(con: sqlite3.Connection) -> None:
+    con.executescript(_SCHEMA)
 
 
-def lembrar(
-    con: sqlite3.Connection, texto: str, *, tag: str | None = None, autor: str | None = None,
-    agora: float | None = None,
+def remember(
+    con: sqlite3.Connection, text: str, *, tag: str | None = None, author: str | None = None,
+    now: float | None = None,
 ) -> str:  # fmt: skip
     """Stores a fact (or reactivates the same deleted fact). Returns the id."""
-    texto = texto.strip()
-    if not texto:
-        raise core.ErroBifrost("the fact is empty")
-    _abrir(con)
-    mid = _id(texto)
-    t = time.time() if agora is None else agora
+    text = text.strip()
+    if not text:
+        raise core.BifrostError("the fact is empty")
+    _ensure_schema(con)
+    mid = _id(text)
+    t = time.time() if now is None else now
     con.execute(
         "INSERT INTO memories(id, text, tag, author, updated_at, deleted) VALUES(?,?,?,?,?,0) "
         "ON CONFLICT(id) DO UPDATE SET text=excluded.text, tag=excluded.tag, "
         "author=excluded.author, updated_at=excluded.updated_at, deleted=0",
-        (mid, texto, tag, autor, t),
+        (mid, text, tag, author, t),
     )
     return mid
 
 
-def esquecer(con: sqlite3.Connection, mid: str, agora: float | None = None) -> None:
-    _abrir(con)
-    t = time.time() if agora is None else agora
+def forget(con: sqlite3.Connection, mid: str, now: float | None = None) -> None:
+    _ensure_schema(con)
+    t = time.time() if now is None else now
     n = con.execute(
         "UPDATE memories SET deleted=1, updated_at=? WHERE id=? AND deleted=0", (t, mid)
     ).rowcount
     if not n:
-        raise core.ErroBifrost(f"there is no fact '{mid}'")
+        raise core.BifrostError(f"there is no fact '{mid}'")
 
 
-def fatos(con: sqlite3.Connection) -> list[dict[str, Any]]:
-    _abrir(con)
+def facts(con: sqlite3.Connection) -> list[dict[str, Any]]:
+    _ensure_schema(con)
     rows = con.execute(
         "SELECT id, text, tag, author, updated_at FROM memories WHERE deleted=0 "
         "ORDER BY COALESCE(tag, ''), updated_at"
@@ -71,32 +71,32 @@ def fatos(con: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def exportar(con: sqlite3.Connection, arquivo: Path) -> int:
+def export_jsonl(con: sqlite3.Connection, file: Path) -> int:
     """Writes the JSONL (sorted by id, tombstones included: the git diff stays stable)."""
-    _abrir(con)
+    _ensure_schema(con)
     rows = con.execute("SELECT * FROM memories ORDER BY id").fetchall()
-    arquivo.parent.mkdir(parents=True, exist_ok=True)
-    arquivo.write_text(
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(
         "".join(json.dumps(dict(r), ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
     )
     return len(rows)
 
 
-def importar(con: sqlite3.Connection, arquivo: Path) -> int:
+def import_jsonl(con: sqlite3.Connection, file: Path) -> int:
     """Merges the JSONL into the database: per id, the larger `updated_at` wins. Returns changes."""
-    _abrir(con)
-    if not arquivo.exists():
+    _ensure_schema(con)
+    if not file.exists():
         return 0
-    mudou = 0
-    for n, linha in enumerate(arquivo.read_text(encoding="utf-8").splitlines(), 1):
-        if not linha.strip():
+    changed = 0
+    for n, line in enumerate(file.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
             continue
         try:
-            d = json.loads(linha)
+            d = json.loads(line)
             args = (d["id"], d["text"], d.get("tag"), d.get("author"),
                     float(d["updated_at"]), int(bool(d.get("deleted"))))  # fmt: skip
         except (ValueError, KeyError, TypeError) as e:
-            raise core.ErroBifrost(f"{arquivo.name}:{n}: invalid line ({e})") from e
+            raise core.BifrostError(f"{file.name}:{n}: invalid line ({e})") from e
         cur = con.execute(
             "INSERT INTO memories(id, text, tag, author, updated_at, deleted) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET text=excluded.text, tag=excluded.tag, "
@@ -104,29 +104,29 @@ def importar(con: sqlite3.Connection, arquivo: Path) -> int:
             "WHERE excluded.updated_at > memories.updated_at",
             args,
         )
-        mudou += cur.rowcount
-    return mudou
+        changed += cur.rowcount
+    return changed
 
 
-def sincronizar(con: sqlite3.Connection, repo: Path) -> None:
+def synchronize(con: sqlite3.Connection, repo: Path) -> None:
     """Brings in what came via git and sends back what is local (before/after each write)."""
-    arq = repo / ARQUIVO
-    importar(con, arq)
-    exportar(con, arq)
+    file_path = repo / FILE
+    import_jsonl(con, file_path)
+    export_jsonl(con, file_path)
 
 
 def prime(con: sqlite3.Connection, repo: Path) -> str:
     """The context for opening a session: the facts by tag and the queue state."""
-    sincronizar(con, repo)
-    linhas = ["# Project memory", ""]
-    atual: str | None = "\0"
-    for f in fatos(con):
-        if f["tag"] != atual:
-            atual = f["tag"]
-            linhas += ["", f"## {atual or 'general'}"]
-        linhas.append(f"- {f['text']} (`{f['id']}`)")
-    if len(linhas) == 2:
-        linhas.append('_No facts stored yet (`bifrost remember "..."`)._')
+    synchronize(con, repo)
+    lines = ["# Project memory", ""]
+    current: str | None = "\0"
+    for f in facts(con):
+        if f["tag"] != current:
+            current = f["tag"]
+            lines += ["", f"## {current or 'general'}"]
+        lines.append(f"- {f['text']} (`{f['id']}`)")
+    if len(lines) == 2:
+        lines.append('_No facts stored yet (`bifrost remember "..."`)._')
     st = core.status(con)
-    linhas += ["", "## Queue", f"- merged: {st['mescladas']}"]
-    return "\n".join(linhas)
+    lines += ["", "## Queue", f"- merged: {st['mescladas']}"]
+    return "\n".join(lines)

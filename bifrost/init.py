@@ -12,12 +12,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from bifrost import config
-from bifrost.erros import ErroBifrost
+from bifrost.errors import BifrostError
 
-LINHA_IGNORADA = ".claude/worktrees/"
+IGNORED_LINE = ".claude/worktrees/"
 
 # One description per Config key; the test requires every dataclass key to be here.
-_DESCRICOES: dict[str, str] = {
+_DESCRIPTIONS: dict[str, str] = {
     "criticos": (
         "Paths that make a review critical (the merge requires --user-ok). An item with a trailing "
         '"/" = directory prefix; without a trailing "/" = exact file.'
@@ -60,7 +60,7 @@ _DESCRICOES: dict[str, str] = {
         "automatic pushes, 0 = manual), `reter` (snapshots kept). Absent = off."
     ),
 }
-_EXEMPLOS = {
+_EXAMPLES = {
     "integrar": "tools/integrar.sh",
     "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
     "sync": '{ destino = "dir:/mnt/backup/bifrost", intervalo = 60, reter = 30 }',
@@ -72,12 +72,12 @@ _EXEMPLOS = {
     ),
     "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
 }
-_BRUTOS = frozenset(
+_RAW = frozenset(
     {"review_gate", "merge", "sync", "docs"}
 )  # TOML tables: the example is already TOML text
 
 
-def _valor(v: Any) -> str:
+def _value(v: Any) -> str:
     if isinstance(v, frozenset):
         return json.dumps(sorted(cast(frozenset[str], v)))
     if isinstance(v, tuple):
@@ -85,33 +85,33 @@ def _valor(v: Any) -> str:
     return json.dumps(str(v)) if isinstance(v, Path) else json.dumps(v)
 
 
-def modelo_config() -> str:
+def config_template() -> str:
     """config.toml text: every key, commented out, with the default (or an example)."""
-    padroes = config.Config()
-    linhas = [
+    defaults = config.Config()
+    lines = [
         "# bifrost configuration for this repository.",
         "# Everything below is commented out and shows the defaults; uncomment what to change.",
         "# An unknown key or an invalid value is an error (bifrost does not ignore it silently).",
         "",
     ]
-    for campo in dataclasses.fields(config.Config):
-        atual = getattr(padroes, campo.name)
-        exemplo = _EXEMPLOS.get(campo.name)
-        valor = (
-            exemplo
-            if campo.name in _BRUTOS
-            else _valor(_EXEMPLOS[campo.name] if atual is None else atual)
+    for field_name in dataclasses.fields(config.Config):
+        current = getattr(defaults, field_name.name)
+        example = _EXAMPLES.get(field_name.name)
+        value = (
+            example
+            if field_name.name in _RAW
+            else _value(_EXAMPLES[field_name.name] if current is None else current)
         )
-        linhas += [f"# {_DESCRICOES[campo.name]}", f"# {campo.name} = {valor}", ""]
-    return "\n".join(linhas)
+        lines += [f"# {_DESCRIPTIONS[field_name.name]}", f"# {field_name.name} = {value}", ""]
+    return "\n".join(lines)
 
 
 @dataclass
-class Resultado:
+class Result:
     repo: Path
-    config_criada: bool = False
-    gitignore_alterado: bool = False
-    avisos: list[str] = field(default_factory=list[str])
+    config_created: bool = False
+    gitignore_changed: bool = False
+    warnings: list[str] = field(default_factory=list[str])
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -120,32 +120,32 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _acrescentar_gitignore(repo: Path) -> bool:
-    arquivo = repo / ".gitignore"
-    texto = arquivo.read_text(encoding="utf-8") if arquivo.is_file() else ""
-    if any(x.strip().strip("/") == LINHA_IGNORADA.strip("/") for x in texto.splitlines()):
+def _append_gitignore(repo: Path) -> bool:
+    file = repo / ".gitignore"
+    text = file.read_text(encoding="utf-8") if file.is_file() else ""
+    if any(x.strip().strip("/") == IGNORED_LINE.strip("/") for x in text.splitlines()):
         return False
-    separador = "" if not texto or texto.endswith("\n") else "\n"
-    arquivo.write_text(f"{texto}{separador}{LINHA_IGNORADA}\n", encoding="utf-8")
+    separator = "" if not text or text.endswith("\n") else "\n"
+    file.write_text(f"{text}{separator}{IGNORED_LINE}\n", encoding="utf-8")
     return True
 
 
-def iniciar(repo: Path, *, forcar: bool = False) -> Resultado:
+def start(repo: Path, *, force: bool = False) -> Result:
     """Prepares `repo`. Idempotent: does not overwrite the existing config without `forcar`."""
     if not repo.is_dir() or _git(repo, "rev-parse", "--git-dir").returncode != 0:
-        raise ErroBifrost(f"{repo} is not a git repository (run `git init` first)")
-    topo = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
-    raiz = Path(topo) if topo else repo
-    r = Resultado(repo=raiz)
-    if _git(raiz, "remote", "get-url", "origin").returncode != 0:
-        r.avisos.append(
+        raise BifrostError(f"{repo} is not a git repository (run `git init` first)")
+    toplevel = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
+    root = Path(toplevel) if toplevel else repo
+    r = Result(repo=root)
+    if _git(root, "remote", "get-url", "origin").returncode != 0:
+        r.warnings.append(
             "the repository has no `origin`: bifrost needs a published integration branch "
             "(base_branch); set it up with `git remote add origin <url>`"
         )
-    arquivo = raiz / config.ARQUIVO
-    if forcar or not arquivo.exists():
-        arquivo.parent.mkdir(parents=True, exist_ok=True)
-        arquivo.write_text(modelo_config(), encoding="utf-8")
-        r.config_criada = True
-    r.gitignore_alterado = _acrescentar_gitignore(raiz)
+    file = root / config.FILE
+    if force or not file.exists():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(config_template(), encoding="utf-8")
+        r.config_created = True
+    r.gitignore_changed = _append_gitignore(root)
     return r

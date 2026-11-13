@@ -10,442 +10,469 @@ import fnmatch
 import re
 from collections import Counter
 from collections.abc import Collection, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from bifrost import config as configuracao
-from bifrost import frontmatter, plano
-from bifrost.erros import ErroBifrost
-from bifrost.specs import ciclos, lista_de_textos
+from bifrost import config as config_module
+from bifrost import frontmatter, plan
+from bifrost.errors import BifrostError
+from bifrost.specs import cycles, is_string_list
 
 KINDS = ("plan", "unit", "spec", "decision", "runbook", "session")
-_CICLO_DE_VIDA = ("draft", "active", "done", "abandoned", "archived")
+_LIFECYCLE = ("draft", "active", "done", "abandoned", "archived")
 STATUS: dict[str, tuple[str, ...]] = {
-    "plan": _CICLO_DE_VIDA,
-    "unit": _CICLO_DE_VIDA,
-    "spec": _CICLO_DE_VIDA,
+    "plan": _LIFECYCLE,
+    "unit": _LIFECYCLE,
+    "spec": _LIFECYCLE,
     "decision": ("proposed", "accepted", "superseded", "rejected"),
     "runbook": (),
     "session": (),
 }
-_ABERTOS = ("draft", "active")
-_TEXTOS = ("id", "title", "kind", "status", "owner", "area", "lane", "plan", "branch", "plano")
-_LISTAS = ("depends_on", "absorbs", "touches")
-_DATAS = ("created_at", "updated_at")
+_OPEN_STATUSES = ("draft", "active")
+_TEXTS = ("id", "title", "kind", "status", "owner", "area", "lane", "plan", "branch", "plano")
+_LISTS = ("depends_on", "absorbs", "touches")
+_DATES = ("created_at", "updated_at")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}")
 _AREA = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 _SHA = re.compile(r"`[0-9a-f]{7,40}`")
-_LINHA = re.compile(r"[\w./-]*\.(?:py|tsx?|java|md|toml|json|xml)(?:`)?:\d+")
+_LINE = re.compile(r"[\w./-]*\.(?:py|tsx?|java|md|toml|json|xml)(?:`)?:\d+")
 _LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
-_CERCA = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.MULTILINE | re.DOTALL)
-_ESQUEMA = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
-_ORDEM_DE_INFERENCIA = ("unit", "spec", "decision", "runbook", "plan")  # plans last: widest glob
+_FENCE = re.compile(r"^(```|~~~).*?^\1[^\n]*$", re.MULTILINE | re.DOTALL)
+_SCHEMA = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
+_INFERENCE_ORDER = ("unit", "spec", "decision", "runbook", "plan")  # plans last: widest glob
 
 
 @dataclass(frozen=True, slots=True)
-class Achado:
-    nivel: str  # "erro" or "aviso"
-    caminho: str
-    campo: str
-    regra: str
-    mensagem: str
+class Finding:
+    level: str  # "erro" or "aviso"
+    path: str
+    field_name: str
+    rule: str
+    message: str
 
 
 @dataclass(frozen=True, slots=True)
-class Relatorio:
+class Report:
     documentos: dict[str, int]
-    achados: tuple[Achado, ...]
+    findings: tuple[Finding, ...]
 
     @property
-    def erros(self) -> int:
-        return sum(a.nivel == "erro" for a in self.achados)
+    def errors(self) -> int:
+        return sum(a.level == "erro" for a in self.findings)
 
     @property
-    def avisos(self) -> int:
-        return sum(a.nivel == "aviso" for a in self.achados)
+    def warnings(self) -> int:
+        return sum(a.level == "aviso" for a in self.findings)
 
-    def codigo(self, *, estrito: bool = False) -> int:
-        return 1 if self.erros or (estrito and self.avisos) else 0
+    def code(self, *, strict: bool = False) -> int:
+        return 1 if self.errors or (strict and self.warnings) else 0
 
 
 @dataclass(slots=True)
 class _Doc:
-    arquivo: Path
+    file: Path
     rel: str
-    corpo: str
+    body: str
     meta: dict[str, Any] | None
-    escrito: dict[str, str] = field(default_factory=dict[str, str])
-    inferido: str | None = None
+    written: dict[str, str] = field(default_factory=dict[str, str])
+    inferred: str | None = None
     kind: str | None = None  # effective: declared when valid, else inferred
 
-    def nome(self, campo: str) -> str:
+    def name(self, field_name: str) -> str:
         """The spelling of the field as the author wrote it."""
-        return self.escrito.get(campo, campo)
+        return self.written.get(field_name, field_name)
 
     @property
     def id(self) -> str | None:
-        valor = (self.meta or {}).get("id")
-        return valor if isinstance(valor, str) and valor else None
+        value = (self.meta or {}).get("id")
+        return value if isinstance(value, str) and value else None
 
 
-class _Achados:
+class _Findings:
     def __init__(self) -> None:
-        self.itens: list[Achado] = []
+        self.items: list[Finding] = []
 
-    def erro(self, d: _Doc, campo: str, regra: str, msg: str) -> None:
-        self.itens.append(Achado("erro", d.rel, campo, regra, msg))
+    def error(self, d: _Doc, field_name: str, rule: str, msg: str) -> None:
+        self.items.append(Finding("erro", d.rel, field_name, rule, msg))
 
-    def aviso(self, d: _Doc, campo: str, regra: str, msg: str) -> None:
-        self.itens.append(Achado("aviso", d.rel, campo, regra, msg))
+    def warning(self, d: _Doc, field_name: str, rule: str, msg: str) -> None:
+        self.items.append(Finding("aviso", d.rel, field_name, rule, msg))
 
 
-def _relativo(repo: Path, arquivo: Path) -> str:
+def _relative(repo: Path, file: Path) -> str:
     try:
-        return arquivo.resolve().relative_to(repo).as_posix()
+        return file.resolve().relative_to(repo).as_posix()
     except ValueError:
-        return str(arquivo)
+        return str(file)
 
 
-def _globs_por_kind(cfg: configuracao.DocsCfg) -> dict[str, tuple[str, ...]]:
+def _globs_by_kind(cfg: config_module.DocsCfg) -> dict[str, tuple[str, ...]]:
     return {
         "unit": cfg.units_glob, "spec": cfg.specs_glob, "decision": cfg.decisions_glob,
         "runbook": cfg.runbooks_glob, "plan": cfg.plans_glob,
     }  # fmt: skip
 
 
-def _inferir(rel: str, cfg: configuracao.Config) -> str | None:
-    nome = Path(rel).name
-    if fnmatch.fnmatchcase(nome, cfg.fichas_glob):
+def _infer(rel: str, cfg: config_module.Config) -> str | None:
+    name = Path(rel).name
+    if fnmatch.fnmatchcase(name, cfg.fichas_glob):
         return "unit"
-    if fnmatch.fnmatchcase(nome, cfg.specs_glob):
+    if fnmatch.fnmatchcase(name, cfg.specs_glob):
         return "spec"
-    globs = _globs_por_kind(cfg.docs)
-    for kind in _ORDEM_DE_INFERENCIA:
+    globs = _globs_by_kind(cfg.docs)
+    for kind in _INFERENCE_ORDER:
         if any(fnmatch.fnmatchcase(rel, g) for g in globs[kind]):
             return kind
     return None
 
 
-def _descobrir(repo: Path, cfg: configuracao.Config) -> dict[Path, str]:
-    achados: dict[Path, str] = {}
-    globs = _globs_por_kind(cfg.docs)
-    for kind in _ORDEM_DE_INFERENCIA:
+def _discover(repo: Path, cfg: config_module.Config) -> dict[Path, str]:
+    findings: dict[Path, str] = {}
+    globs = _globs_by_kind(cfg.docs)
+    for kind in _INFERENCE_ORDER:
         for g in globs[kind]:
-            for arq in sorted(repo.glob(g)):
-                if arq.is_file():
-                    achados.setdefault(arq.resolve(), kind)
-    return achados
+            for file_path in sorted(repo.glob(g)):
+                if file_path.is_file():
+                    findings.setdefault(file_path.resolve(), kind)
+    return findings
 
 
-def _expandir(caminhos: Sequence[Path]) -> list[Path]:
-    saida: list[Path] = []
-    for c in caminhos:
+def _expand(paths: Sequence[Path]) -> list[Path]:
+    output: list[Path] = []
+    for c in paths:
         if not c.exists():
-            raise ErroBifrost(f"path {c} does not exist")
-        saida += sorted(c.rglob("*.md")) if c.is_dir() else [c]
-    return [p.resolve() for p in saida]
+            raise BifrostError(f"path {c} does not exist")
+        output += sorted(c.rglob("*.md")) if c.is_dir() else [c]
+    return [p.resolve() for p in output]
 
 
-def _ler(
-    arquivo: Path, repo: Path, cfg: configuracao.Config, kinds: dict[Path, str]
+def _read_doc(
+    file: Path, repo: Path, cfg: config_module.Config, kinds: dict[Path, str]
 ) -> tuple[_Doc, str | None]:
     """The document and the front matter error, if any."""
-    rel = _relativo(repo, arquivo)
-    inferido = kinds.get(arquivo) or _inferir(rel, cfg)
+    rel = _relative(repo, file)
+    inferred = kinds.get(file) or _infer(rel, cfg)
     try:
-        texto = arquivo.read_text(encoding="utf-8")
+        text = file.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        return _Doc(arquivo, rel, "", None, inferido=inferido, kind=inferido), "not valid UTF-8"
-    meta, erro, corpo = frontmatter.separar(texto)
-    return _Doc(arquivo, rel, corpo, meta, inferido=inferido, kind=inferido), erro
+        return _Doc(file, rel, "", None, inferred=inferred, kind=inferred), "not valid UTF-8"
+    meta, error, body = frontmatter.split_front_matter(text)
+    return _Doc(file, rel, body, meta, inferred=inferred, kind=inferred), error
 
 
-def _front_matter(d: _Doc, erro: str | None, achados: _Achados) -> None:
-    if erro is not None:
-        achados.erro(d, "front matter", "front-matter", erro)
+def _front_matter(d: _Doc, error: str | None, findings: _Findings) -> None:
+    if error is not None:
+        findings.error(d, "front matter", "front-matter", error)
     elif d.meta is None:
-        achados.aviso(d, "front matter", "front-matter", "no front matter (document not tracked)")
+        findings.warning(
+            d, "front matter", "front-matter", "no front matter (document not tracked)"
+        )
 
 
-def _lista(d: _Doc, campo: str) -> list[str]:
-    valor = (d.meta or {}).get(campo)
-    return valor if lista_de_textos(valor) else []
+def _str_list(d: _Doc, field_name: str) -> list[str]:
+    value = (d.meta or {}).get(field_name)
+    return value if is_string_list(value) else []
 
 
-def _tipo_ok(campo: str, valor: object) -> bool:
-    if campo == "priority":
-        return isinstance(valor, int) and not isinstance(valor, bool)
-    if campo == "critica":
-        return isinstance(valor, bool)
-    if campo in _LISTAS:
-        return lista_de_textos(valor)
-    return isinstance(valor, str)
+def _type_ok(field_name: str, value: object) -> bool:
+    if field_name == "priority":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if field_name == "critica":
+        return isinstance(value, bool)
+    if field_name in _LISTS:
+        return is_string_list(value)
+    return isinstance(value, str)
 
 
-_ESPERADO = {
+_EXPECTED = {
     "priority": "integer",
     "critica": "true or false",
-    **dict.fromkeys(_LISTAS, "a list of strings"),
+    **dict.fromkeys(_LISTS, "a list of strings"),
 }
 
 
-def _tipos(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
-    for campo, valor in meta.items():
-        if campo in (*_TEXTOS, *_LISTAS, "priority", "critica") and not _tipo_ok(campo, valor):
-            nome = d.nome(campo)
-            esperado = _ESPERADO.get(campo, "text")
-            achados.erro(d, nome, "type", f"field {nome} must be {esperado}, got {valor!r}")
+def _types(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
+    for field_name, value in meta.items():
+        if field_name in (*_TEXTS, *_LISTS, "priority", "critica") and not _type_ok(
+            field_name, value
+        ):
+            name = d.name(field_name)
+            expected = _EXPECTED.get(field_name, "text")
+            findings.error(d, name, "type", f"field {name} must be {expected}, got {value!r}")
 
 
-def _datas(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
-    for campo in _DATAS:
-        if campo not in meta:
+def _dates(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
+    for field_name in _DATES:
+        if field_name not in meta:
             continue
-        valor = meta[campo]
-        if type(valor) is date or (isinstance(valor, str) and _data_valida(valor)):
+        value = meta[field_name]
+        if type(value) is date or (isinstance(value, str) and _valid_date(value)):
             continue
-        achados.erro(d, campo, "date", f"field {campo} must be a date YYYY-MM-DD, got {valor!r}")
+        findings.error(
+            d, field_name, "date", f"field {field_name} must be a date YYYY-MM-DD, got {value!r}"
+        )
 
 
-def _data_valida(texto: str) -> bool:
-    if not _ISO.fullmatch(texto):
+def _valid_date(text: str) -> bool:
+    if not _ISO.fullmatch(text):
         return False
     try:
-        date.fromisoformat(texto)
+        date.fromisoformat(text)
     except ValueError:
         return False
     return True
 
 
-def _desconhecidos(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
-    for campo in sorted(set(meta) - plano.CAMPOS):
-        emite = achados.erro if d.kind in ("unit", "spec") else achados.aviso
-        emite(d, campo, "unknown-field", f"unknown field: {campo}")
+def _unknown(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
+    for field_name in sorted(set(meta) - plan.FIELDS):
+        emit = findings.error if d.kind in ("unit", "spec") else findings.warning
+        emit(d, field_name, "unknown-field", f"unknown field: {field_name}")
 
 
-def _kind(d: _Doc, meta: dict[str, Any], estrito: bool, achados: _Achados) -> None:
-    declarado = meta.get("kind")
-    if declarado is None:
-        if estrito:
-            como = f"inferred: {d.inferido}" if d.inferido else "could not infer it"
-            achados.aviso(d, "kind", "kind", f"kind is missing ({como})")
+def _kind(d: _Doc, meta: dict[str, Any], strict: bool, findings: _Findings) -> None:
+    declared = meta.get("kind")
+    if declared is None:
+        if strict:
+            how = f"inferred: {d.inferred}" if d.inferred else "could not infer it"
+            findings.warning(d, "kind", "kind", f"kind is missing ({how})")
         return
-    if isinstance(declarado, str) and declarado in KINDS:
-        d.kind = declarado
-    elif isinstance(declarado, str):
-        achados.erro(d, "kind", "kind", f"kind '{declarado}' is not one of: {', '.join(KINDS)}")
+    if isinstance(declared, str) and declared in KINDS:
+        d.kind = declared
+    elif isinstance(declared, str):
+        findings.error(d, "kind", "kind", f"kind '{declared}' is not one of: {', '.join(KINDS)}")
 
 
-def _status(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
+def _status(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
     status = meta.get("status")
     if status is None:
         if d.kind in ("plan", "unit", "spec"):
-            achados.aviso(d, "status", "status", f"status is missing (kind {d.kind})")
+            findings.warning(d, "status", "status", f"status is missing (kind {d.kind})")
         return
     if not isinstance(status, str) or d.kind is None:
         return
-    validos = STATUS[d.kind]
-    if not validos:
-        achados.erro(d, "status", "status", f"kind {d.kind} has no status, got '{status}'")
-    elif status not in validos:
-        achados.erro(
-            d, "status", "status", f"status '{status}' is not one of: {', '.join(validos)}"
+    valid = STATUS[d.kind]
+    if not valid:
+        findings.error(d, "status", "status", f"kind {d.kind} has no status, got '{status}'")
+    elif status not in valid:
+        findings.error(
+            d, "status", "status", f"status '{status}' is not one of: {', '.join(valid)}"
         )
 
 
-def _obrigatorios(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
+def _required(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
     if d.kind in ("unit", "spec") and "title" not in meta:
-        achados.erro(d, "title", "missing-field", "required field missing: title")
+        findings.error(d, "title", "missing-field", "required field missing: title")
     if d.kind == "plan":
-        for campo in ("owner", "updated_at"):
-            if campo not in meta:
-                achados.aviso(d, campo, "missing-field", f"{campo} is missing (kind plan)")
+        for field_name in ("owner", "updated_at"):
+            if field_name not in meta:
+                findings.warning(
+                    d, field_name, "missing-field", f"{field_name} is missing (kind plan)"
+                )
 
 
-def _area(d: _Doc, meta: dict[str, Any], achados: _Achados) -> None:
+def _area(d: _Doc, meta: dict[str, Any], findings: _Findings) -> None:
     area = meta.get("area")
     if isinstance(area, str) and not _AREA.fullmatch(area):
-        achados.aviso(d, "area", "area", f"area '{area}' should be lowercase words joined by '-'")
+        findings.warning(
+            d, "area", "area", f"area '{area}' should be lowercase words joined by '-'"
+        )
 
 
-def _campos(d: _Doc, estrito: bool, achados: _Achados) -> None:
+def _check_fields(d: _Doc, strict: bool, findings: _Findings) -> None:
     """Rules that read only the document's own front matter."""
     if d.meta is None:
         return
-    norm = frontmatter.normalizar(d.meta)
-    d.escrito = norm.escrito
-    for novo, antigo in norm.duplicados:
-        achados.erro(d, antigo, "duplicate-field", f"duplicate field: {novo} and {antigo}")
-    for antigo, novo in norm.avisos:
-        achados.aviso(d, antigo, "deprecated-alias", f'"{antigo}" is deprecated, use "{novo}"')
+    norm = frontmatter.normalize(d.meta)
+    d.written = norm.written
+    for new, old in norm.duplicates:
+        findings.error(d, old, "duplicate-field", f"duplicate field: {new} and {old}")
+    for old, new in norm.warnings:
+        findings.warning(d, old, "deprecated-alias", f'"{old}" is deprecated, use "{new}"')
     d.meta = norm.meta
-    _kind(d, d.meta, estrito, achados)
+    _kind(d, d.meta, strict, findings)
     if "id" not in d.meta:
-        achados.erro(d, "id", "id", "required field missing: id")
-    _tipos(d, d.meta, achados)
-    _datas(d, d.meta, achados)
-    _desconhecidos(d, d.meta, achados)
-    _status(d, d.meta, achados)
-    _obrigatorios(d, d.meta, achados)
-    _area(d, d.meta, achados)
+        findings.error(d, "id", "id", "required field missing: id")
+    _types(d, d.meta, findings)
+    _dates(d, d.meta, findings)
+    _unknown(d, d.meta, findings)
+    _status(d, d.meta, findings)
+    _required(d, d.meta, findings)
+    _area(d, d.meta, findings)
 
 
-def _ids(docs: list[_Doc], achados: _Achados) -> dict[str, _Doc]:
+def _ids(docs: list[_Doc], findings: _Findings) -> dict[str, _Doc]:
     """One id per document; a spec with the id of a unit replaces it, with a warning."""
-    vistos: dict[str, list[_Doc]] = {}
-    por_id: dict[str, _Doc] = {}
+    seen: dict[str, list[_Doc]] = {}
+    by_id: dict[str, _Doc] = {}
     for d in docs:
         if d.id is None:
             continue
-        antes = vistos.setdefault(d.id, [])
-        if not antes:
-            por_id[d.id] = d
-        elif len(antes) == 1 and {antes[0].kind, d.kind} == {"unit", "spec"}:
-            spec_, unit_ = (d, antes[0]) if d.kind == "spec" else (antes[0], d)
-            por_id[d.id] = spec_
-            achados.aviso(
+        before = seen.setdefault(d.id, [])
+        if not before:
+            by_id[d.id] = d
+        elif len(before) == 1 and {before[0].kind, d.kind} == {"unit", "spec"}:
+            spec_, unit_ = (d, before[0]) if d.kind == "spec" else (before[0], d)
+            by_id[d.id] = spec_
+            findings.warning(
                 spec_, "id", "unit-and-spec",
                 f"id {d.id} is also a unit in {unit_.rel}: a ficha or a spec, never both",
             )  # fmt: skip
         else:
-            achados.erro(d, "id", "id", f"repeated id {d.id} (also in {antes[0].rel})")
-        antes.append(d)
-    return por_id
+            findings.error(d, "id", "id", f"repeated id {d.id} (also in {before[0].rel})")
+        before.append(d)
+    return by_id
 
 
-def _referencias(docs: list[_Doc], por_id: dict[str, _Doc], achados: _Achados) -> None:
+def _references(docs: list[_Doc], by_id: dict[str, _Doc], findings: _Findings) -> None:
     """A document shadowed by a spec with the same id is dead (as in `plan sync`): skipped."""
     for d in docs:
-        if d.id is not None and por_id[d.id] is not d:
+        if d.id is not None and by_id[d.id] is not d:
             continue
-        for campo in ("depends_on", "absorbs"):
-            for alvo in _lista(d, campo):
-                if alvo not in por_id:
-                    nome = d.nome(campo)
-                    achados.erro(
-                        d, nome, "reference", f"field {nome} cites '{alvo}', which does not exist"
+        for field_name in ("depends_on", "absorbs"):
+            for target in _str_list(d, field_name):
+                if target not in by_id:
+                    name = d.name(field_name)
+                    findings.error(
+                        d, name, "reference", f"field {name} cites '{target}', which does not exist"
                     )
-        pai = (d.meta or {}).get("plan")
-        if not isinstance(pai, str):
+        parent_node = (d.meta or {}).get("plan")
+        if not isinstance(parent_node, str):
             continue
-        if pai not in por_id:
-            achados.erro(d, "plan", "reference", f"field plan cites '{pai}', which does not exist")
-        elif por_id[pai].kind != "plan":
-            achados.erro(d, "plan", "reference", f"field plan cites '{pai}', which is not a plan")
+        if parent_node not in by_id:
+            findings.error(
+                d, "plan", "reference", f"field plan cites '{parent_node}', which does not exist"
+            )
+        elif by_id[parent_node].kind != "plan":
+            findings.error(
+                d, "plan", "reference", f"field plan cites '{parent_node}', which is not a plan"
+            )
 
 
-def _ciclos(por_id: dict[str, _Doc], achados: _Achados) -> None:
-    grafo = {
-        i: sorted({a for a in _lista(d, "depends_on") if a in por_id}) for i, d in por_id.items()
+def _cycles(by_id: dict[str, _Doc], findings: _Findings) -> None:
+    graph = {
+        i: sorted({a for a in _str_list(d, "depends_on") if a in by_id}) for i, d in by_id.items()
     }
-    for ciclo in ciclos(grafo):
-        d = por_id[ciclo[0]]
-        nome = d.nome("depends_on")
-        achados.erro(d, nome, "cycle", f"field {nome} forms a cycle: {' -> '.join(ciclo)}")
+    for cycle in cycles(graph):
+        d = by_id[cycle[0]]
+        name = d.name("depends_on")
+        findings.error(d, name, "cycle", f"field {name} forms a cycle: {' -> '.join(cycle)}")
 
 
-def _mescladas(docs: list[_Doc], mescladas: Collection[str], achados: _Achados) -> None:
+def _merged(docs: list[_Doc], merged: Collection[str], findings: _Findings) -> None:
     for d in docs:
         status = (d.meta or {}).get("status")
-        if d.id in mescladas and isinstance(status, str) and status in _ABERTOS:
-            achados.aviso(
+        if d.id in merged and isinstance(status, str) and status in _OPEN_STATUSES:
+            findings.warning(
                 d, "status", "merged",
                 f"status is '{status}' but the phase {d.id} is already merged in bifrost",
             )  # fmt: skip
 
 
-def _caminhos_citados(d: _Doc, repo: Path, raizes: Sequence[str], achados: _Achados) -> None:
-    if not raizes:
+def _cited_paths(d: _Doc, repo: Path, roots: Sequence[str], findings: _Findings) -> None:
+    if not roots:
         return
-    cita = re.compile(
-        r"`((?:" + "|".join(re.escape(r) for r in raizes) + r")/[\w./*\-{}\[\]]+\.\w+)`"
+    cite_re = re.compile(
+        r"`((?:" + "|".join(re.escape(r) for r in roots) + r")/[\w./*\-{}\[\]]+\.\w+)`"
     )
-    touches = _lista(d, "touches")
-    for p in dict.fromkeys(cita.findall(d.corpo)):
+    touches = _str_list(d, "touches")
+    for p in dict.fromkeys(cite_re.findall(d.body)):
         if any(c in p for c in "*{["):
             continue
         if (repo / p).exists() or any(fnmatch.fnmatchcase(p, t) for t in touches):
             continue
-        achados.aviso(d, "texto", "path", f"cites the path '{p}', which does not exist")
+        findings.warning(d, "texto", "path", f"cites the path '{p}', which does not exist")
 
 
-def _ancoras(d: _Doc, achados: _Achados) -> None:
-    for m in dict.fromkeys(x.group() for x in _SHA.finditer(d.corpo)):
-        achados.aviso(d, "texto", "anchor-sha", f"commit anchor {m} (cite the symbol, not the SHA)")
-    for m in dict.fromkeys(x.group() for x in _LINHA.finditer(d.corpo)):
-        achados.aviso(
+def _anchors(d: _Doc, findings: _Findings) -> None:
+    for m in dict.fromkeys(x.group() for x in _SHA.finditer(d.body)):
+        findings.warning(
+            d, "texto", "anchor-sha", f"commit anchor {m} (cite the symbol, not the SHA)"
+        )
+    for m in dict.fromkeys(x.group() for x in _LINE.finditer(d.body)):
+        findings.warning(
             d, "texto", "anchor-line", f"line anchor '{m}' (cite the symbol, not the line)"
         )
 
 
-def _links(d: _Doc, achados: _Achados) -> None:
-    for alvo in dict.fromkeys(_LINK.findall(_CERCA.sub("", d.corpo))):
-        if alvo.startswith(("#", "/")) or _ESQUEMA.match(alvo):
+def _links(d: _Doc, findings: _Findings) -> None:
+    for target in dict.fromkeys(_LINK.findall(_FENCE.sub("", d.body))):
+        if target.startswith(("#", "/")) or _SCHEMA.match(target):
             continue
-        caminho = unquote(alvo.split("#", 1)[0].split("?", 1)[0])
-        if caminho and not (d.arquivo.parent / caminho).exists():
-            achados.aviso(d, "texto", "link", f"link '{alvo}' points to a file that does not exist")
+        path = unquote(target.split("#", 1)[0].split("?", 1)[0])
+        if path and not (d.file.parent / path).exists():
+            findings.warning(
+                d, "texto", "link", f"link '{target}' points to a file that does not exist"
+            )
 
 
-def verificar(
+def verify(
     repo: Path,
-    caminhos: Sequence[Path] = (),
+    paths: Sequence[Path] = (),
     *,
-    estrito: bool = False,
-    mescladas: Collection[str] = (),
-) -> Relatorio:
-    """Checks the documents. Without `caminhos`, every document the `[docs]` globs find; with
+    strict: bool = False,
+    merged: Collection[str] = (),
+) -> Report:
+    """Checks the documents. Without `paths`, every document the `[docs]` globs find; with
     them, only those are reported (the others still count as known ids for references).
-    `mescladas`: ids of the phases already merged in bifrost's state."""
+    `merged`: ids of the phases already merged in bifrost's state."""
     repo = repo.resolve()
-    cfg = configuracao.carregar(repo)
-    kinds = _descobrir(repo, cfg)
-    escolhidos = _expandir(caminhos) if caminhos else sorted(kinds)
-    todos = sorted({*kinds, *escolhidos})
-    achados = _Achados()
+    cfg = config_module.load(repo)
+    kinds = _discover(repo, cfg)
+    chosen = _expand(paths) if paths else sorted(kinds)
+    all_kinds = sorted({*kinds, *chosen})
+    findings = _Findings()
     docs: list[_Doc] = []
-    for arq in todos:
-        d, erro = _ler(arq, repo, cfg, kinds)
-        _front_matter(d, erro, achados)
-        _campos(d, estrito, achados)
-        _caminhos_citados(d, repo, cfg.docs.path_roots, achados)
-        _ancoras(d, achados)
-        _links(d, achados)
+    for file_path in all_kinds:
+        d, error = _read_doc(file_path, repo, cfg, kinds)
+        _front_matter(d, error, findings)
+        _check_fields(d, strict, findings)
+        _cited_paths(d, repo, cfg.docs.path_roots, findings)
+        _anchors(d, findings)
+        _links(d, findings)
         docs.append(d)
-    por_id = _ids(docs, achados)
-    _referencias(docs, por_id, achados)
-    _ciclos(por_id, achados)
-    _mescladas(docs, mescladas, achados)
-    rels = {_relativo(repo, a) for a in escolhidos}
-    visiveis = tuple(
+    by_id = _ids(docs, findings)
+    _references(docs, by_id, findings)
+    _cycles(by_id, findings)
+    _merged(docs, merged, findings)
+    rels = {_relative(repo, a) for a in chosen}
+    visible = tuple(
         a
-        for a in sorted(achados.itens, key=lambda a: (a.caminho, a.nivel != "erro"))
-        if a.caminho in rels
+        for a in sorted(findings.items, key=lambda a: (a.path, a.level != "erro"))
+        if a.path in rels
     )
-    contagem = Counter(d.kind or "unknown" for d in docs if d.rel in rels)
-    return Relatorio({k: contagem[k] for k in (*KINDS, "unknown") if contagem[k]}, visiveis)
+    count = Counter(d.kind or "unknown" for d in docs if d.rel in rels)
+    return Report({k: count[k] for k in (*KINDS, "unknown") if count[k]}, visible)
 
 
-def linhas(rel: Relatorio) -> list[str]:
+def lines(rel: Report) -> list[str]:
     """One line per finding, then the summary."""
-    saida = [
-        f"{a.caminho}: {'ERRO' if a.nivel == 'erro' else 'AVISO'}: {a.campo}: {a.mensagem}"
-        for a in rel.achados
+    output = [
+        f"{a.path}: {'ERRO' if a.level == 'erro' else 'AVISO'}: {a.field_name}: {a.message}"
+        for a in rel.findings
     ]
     total = sum(rel.documentos.values())
-    por_kind = ", ".join(f"{k} {n}" for k, n in rel.documentos.items()) or "none"
-    saida.append(f"{total} documents ({por_kind}); {rel.erros} errors, {rel.avisos} warnings")
-    return saida
+    by_kind = ", ".join(f"{k} {n}" for k, n in rel.documentos.items()) or "none"
+    output.append(f"{total} documents ({by_kind}); {rel.errors} errors, {rel.warnings} warnings")
+    return output
 
 
-def para_json(rel: Relatorio) -> dict[str, Any]:
+def to_json(rel: Report) -> dict[str, Any]:
     return {
         "documentos": rel.documentos,
-        "erros": rel.erros,
-        "avisos": rel.avisos,
-        "por_regra": dict(Counter(f"{a.nivel}:{a.regra}" for a in rel.achados)),
-        "achados": [asdict(a) for a in rel.achados],
+        "erros": rel.errors,
+        "avisos": rel.warnings,
+        "por_regra": dict(Counter(f"{a.level}:{a.rule}" for a in rel.findings)),
+        "achados": [
+            {
+                "nivel": a.level,
+                "caminho": a.path,
+                "campo": a.field_name,
+                "regra": a.rule,
+                "mensagem": a.message,
+            }
+            for a in rel.findings
+        ],
     }

@@ -15,16 +15,17 @@ from tests.conftest import commitar
 RAIZ = Path(__file__).resolve().parent.parent
 
 
-def fase(fid, **kw):
-    return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": f"Fase {fid}",
-            "instructions": "faça", "base_branch": "integ", "touches": ["**"], **kw}  # fmt: skip
+def phase(phase_id, **kw):
+    return {"id": phase_id, "plan": "t", "phase": phase_id, "slug": phase_id,
+            "title": f"Fase {phase_id}", "instructions": "faça", "base_branch": "integ",
+            "touches": ["**"], **kw}  # fmt: skip
 
 
 async def _sessao(env: dict[str, str], roteiro) -> Any:
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
-    async with stdio_client(params) as (leitura, escrita), ClientSession(leitura, escrita) as s:
+    async with stdio_client(params) as (read_only, escrita), ClientSession(read_only, escrita) as s:
         await s.initialize()
         return await roteiro(s)
 
@@ -36,8 +37,8 @@ def conversar(repo, db, agent, roteiro, admin=False):
     return asyncio.run(_sessao(env, roteiro))
 
 
-def dados(resultado) -> Any:
-    return resultado.structured_content
+def data(result) -> Any:
+    return result.structured_content
 
 
 def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_path):
@@ -63,17 +64,17 @@ def test_upsert_phase_so_existe_para_o_admin(repo, tmp_path):
 
 def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a", lane="A", touches=["a.txt"]), fase("b", blocked_by=["a"])])
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a", lane="A", touches=["a.txt"]), phase("b", blocked_by=["a"])])
     con.close()
 
     async def implementar(s):
-        fila = dados(await s.call_tool("ready_work", {}))["fila"]
-        assert [x["fase"] for x in fila] == ["a"]
-        ini = dados(await s.call_tool("start_phase", {"phase_id": "a"}))
+        queue = data(await s.call_tool("ready_work", {}))["fila"]
+        assert [x["fase"] for x in queue] == ["a"]
+        ini = data(await s.call_tool("start_phase", {"phase_id": "a"}))
         assert ini["env"]["S3_PREFIXO_CHAVES"] == "dev-g1" and ini["touches"] == ["a.txt"]
         commitar(Path(ini["worktree"]), "a.txt")
-        pedido = dados(
+        pedido = data(
             await s.call_tool(
                 "request_review",
                 {"summary": "fiz a", "tests": "pytest: ok", "cwd": ini["worktree"]},
@@ -84,30 +85,30 @@ def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
     review = conversar(repo, db, "g1", implementar)
 
     async def revisar(s):
-        pend = dados(await s.call_tool("list_pending", {}))["reviews"]
-        assert [p["review"] for p in pend] == [review]
+        pending_blockers = data(await s.call_tool("list_pending", {}))["reviews"]
+        assert [p["review"] for p in pending_blockers] == [review]
         await s.call_tool("claim_review", {"review_id": review})
         return await s.call_tool(
             "submit_review",
             {"review_id": review, "verdict": "blocked", "notes": "falta decidir X"},
         )
 
-    assert dados(conversar(repo, db, "c1", revisar))["veredito"] == "blocked"
+    assert data(conversar(repo, db, "c1", revisar))["veredito"] == "blocked"
 
     async def ler(s):
-        msgs = dados(await s.call_tool("inbox", {}))["mensagens"]
+        msgs = data(await s.call_tool("inbox", {}))["mensagens"]
         await s.call_tool("ack", {"review_id": review})
-        depois = dados(await s.call_tool("inbox", {}))["mensagens"]
-        return msgs, depois
+        after = data(await s.call_tool("inbox", {}))["mensagens"]
+        return msgs, after
 
-    msgs, depois = conversar(repo, db, "g1", ler)
-    assert msgs[0]["veredito"] == "blocked" and depois == []
+    msgs, after = conversar(repo, db, "g1", ler)
+    assert msgs[0]["veredito"] == "blocked" and after == []
 
 
 def test_trava_do_core_chega_ao_cliente_como_erro_legivel(repo, tmp_path):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a")])
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a")])
     con.close()
 
     async def roteiro(s):
@@ -135,13 +136,13 @@ def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
     assert res.is_error is True and "BIFROST_REPO and BIFROST_AGENT" in res.content[0].text
 
 
-@pytest.mark.parametrize("campo", ["BIFROST_REPO", "BIFROST_AGENT"])
-def test_precisa_dos_dois(campo, repo, tmp_path):
+@pytest.mark.parametrize("field_name", ["BIFROST_REPO", "BIFROST_AGENT"])
+def test_precisa_dos_dois(field_name, repo, tmp_path):
     async def roteiro(s):
         return await s.call_tool("status", {})
 
     env = {"BIFROST_REPO": str(repo), "BIFROST_AGENT": "g1", "BIFROST_DB": str(tmp_path / "s.db")}
-    del env[campo]
+    del env[field_name]
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
@@ -158,7 +159,7 @@ def test_whoami_diz_quem_sou_e_expoe_as_ferramentas(repo, tmp_path):
     async def roteiro(s):
         return await s.call_tool("whoami", {})
 
-    d = dados(conversar(repo, tmp_path / "s.db", "g7", roteiro))
+    d = data(conversar(repo, tmp_path / "s.db", "g7", roteiro))
     assert d["agente"] == "g7" and d["repo"] == str(repo)
     assert {"ready_work", "whoami", "wait_for"} <= set(d["ferramentas"])
     assert isinstance(d["codigo_mudou"], bool) and d["versao"]
@@ -170,6 +171,6 @@ def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo
         ruim = await s.call_tool("wait_for", {"what": "xyz"})
         return ok, " ".join(getattr(c, "text", "") for c in ruim.content)
 
-    ok, erro = conversar(repo, tmp_path / "s.db", "g7", roteiro)
-    assert dados(ok) == {"achou": False, "dados": []}
-    assert "must be 'inbox'" in erro
+    ok, error = conversar(repo, tmp_path / "s.db", "g7", roteiro)
+    assert data(ok) == {"achou": False, "dados": []}
+    assert "must be 'inbox'" in error

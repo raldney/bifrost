@@ -9,15 +9,15 @@ import time
 from pathlib import Path
 
 
-def registrar(msg: str, *, quem: str = "bifrost") -> None:
+def log(msg: str, *, who: str = "bifrost") -> None:
     if os.environ.get("BIFROST_SILENCIO") == "1":
         return
-    linha = f"[{time.strftime('%H:%M:%S')}] {quem}: {msg}"
-    print(linha, file=sys.stderr, flush=True)  # noqa: T201
-    if arquivo := os.environ.get("BIFROST_LOG_ARQUIVO"):
+    line = f"[{time.strftime('%H:%M:%S')}] {who}: {msg}"
+    print(line, file=sys.stderr, flush=True)  # noqa: T201
+    if file := os.environ.get("BIFROST_LOG_ARQUIVO"):
         try:
-            Path(arquivo).parent.mkdir(parents=True, exist_ok=True)
-            with open(arquivo, "a", encoding="utf-8") as f:
-                f.write(linha + "\n")
+            Path(file).parent.mkdir(parents=True, exist_ok=True)
+            with open(file, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
         except OSError:
             pass
