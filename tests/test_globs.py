@@ -2,7 +2,7 @@
 
 import pytest
 
-from ponte.globs import casa
+from bifrost.globs import casa
 
 
 @pytest.mark.parametrize(

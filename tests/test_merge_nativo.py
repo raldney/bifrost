@@ -1,4 +1,4 @@
-"""`ponte merge` nativo: head == review aprovado, checks, merge --no-ff na base DA FASE, push,
+"""`bifrost merge` nativo: head == review aprovado, checks, merge --no-ff na base DA FASE, push,
 MERGED verificado no git, hooks `depois`. Fase de branch fora do padrão e base `staging`."""
 
 import subprocess
@@ -7,10 +7,10 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, core
-from ponte.config import Config, MergeCfg
-from ponte.erros import ErroPonte
-from ponte.mesclar import mesclar_fase
+from bifrost import cli, core
+from bifrost.config import Config, MergeCfg
+from bifrost.erros import ErroBifrost
+from bifrost.mesclar import mesclar_fase
 from tests.conftest import commitar, git
 from tests.test_cli import fase, rodar
 
@@ -55,7 +55,7 @@ def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado,
     hook = py(
         tmp_path, "h.py",
         f"import os;open(r'{depois}','w').write('|'.join(os.environ[k] for k in "
-        "('PONTE_FASE','PONTE_BRANCH','PONTE_BASE_BRANCH','PONTE_REVIEW')))",
+        "('BIFROST_FASE','BIFROST_BRANCH','BIFROST_BASE_BRANCH','BIFROST_REVIEW')))",
     )  # fmt: skip
     r = mesclar_fase(con, repo, cfg(integ, checks=(checks,), depois=(hook,)), "cancel-1.1")
     assert r["merge"] == "ok"
@@ -72,7 +72,7 @@ def test_merge_nativo_integra_na_base_da_fase_marca_merged_e_roda_hooks(montado,
 def test_recusa_se_o_head_da_branch_diverge_do_review_aprovado(montado, repo):
     con, _, wt, integ, _ = montado
     commitar(wt, "b.txt", "depois da aprovação\n")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         mesclar_fase(con, repo, cfg(integ), "cancel-1.1")
     assert e.value.codigo == "MERGE_HEAD_DIVERGED"
     assert core.status_da_fase(con, "cancel-1.1") != "MERGED"
@@ -82,7 +82,7 @@ def test_recusa_se_o_head_da_branch_diverge_do_review_aprovado(montado, repo):
 def test_check_que_falha_recusa_e_nao_mescla(montado, repo, tmp_path):
     con, _, _, integ, _ = montado
     ruim = py(tmp_path, "r.py", "print('FALHOU-AQUI');raise SystemExit(3)")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         mesclar_fase(con, repo, cfg(integ, checks=(ruim,)), "cancel-1.1")
     assert e.value.codigo == "MERGE_CHECK_FAILED" and "FALHOU-AQUI" in str(e.value)
     assert not (integ / "a.txt").exists()
@@ -92,7 +92,7 @@ def test_checkout_de_integracao_em_outra_branch_e_recusado(montado, repo, tmp_pa
     con, _, _, _, _ = montado
     errado = tmp_path / "errado"
     git(repo, "worktree", "add", "-q", str(errado), "-b", "outra", "origin/integ")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         mesclar_fase(con, repo, cfg(errado), "cancel-1.1")
     assert e.value.codigo == "MERGE_WRONG_BASE" and "staging" in str(e.value)
 
@@ -101,7 +101,7 @@ def test_conflito_aborta_o_merge_e_deixa_a_base_limpa(montado, repo):
     con, _, _, integ, _ = montado
     commitar(integ, "a.txt", "outra coisa\n", "conflita")
     git(integ, "push", "-q", "origin", "staging")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         mesclar_fase(con, repo, cfg(integ), "cancel-1.1")
     assert e.value.codigo == "MERGE_CONFLICT"
     assert git(integ, "status", "--porcelain") == ""
@@ -124,8 +124,8 @@ def test_base_atrasada_e_atualizada_antes_do_merge(montado, repo, tmp_path):
 def test_cli_sem_script_usa_o_merge_nativo(montado, repo, tmp_path, monkeypatch):
     con, db, _, integ, _ = montado
     con.close()
-    (repo / ".ponte").mkdir(exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(
         f'branch_padrao = "wip/(?P<fase>.+)"\n[merge]\nworktree = "{integ}"\nchecks = []\n'
     )
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
@@ -145,10 +145,10 @@ def test_mapa_worktrees_escolhe_o_checkout_pela_base_da_fase(montado, repo, tmp_
 
 
 def test_config_le_o_mapa_merge_worktrees(tmp_path):
-    from ponte import config
+    from bifrost import config
 
-    (tmp_path / ".ponte").mkdir()
-    (tmp_path / ".ponte" / "config.toml").write_text(
+    (tmp_path / ".bifrost").mkdir()
+    (tmp_path / ".bifrost" / "config.toml").write_text(
         '[merge.worktrees]\nstaging = "."\n"refactor/x" = ".claude/worktrees/integ"\n'
     )
     w = config.carregar(tmp_path).merge.worktrees

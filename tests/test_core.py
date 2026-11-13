@@ -3,9 +3,9 @@ import sqlite3
 
 import pytest
 
-from ponte import core
-from ponte.config import Config
-from ponte.core import ErroPonte
+from bifrost import core
+from bifrost.config import Config
+from bifrost.core import ErroBifrost
 from tests.conftest import commitar, fase, git, mesclar
 
 T0 = 1_000_000.0
@@ -46,9 +46,9 @@ def test_fase_so_destrava_quando_a_dependencia_esta_mesclada_na_base_nao_na_stag
 def test_ciclo_e_recusado(con):
     fase(con, "a")
     fase(con, "b", blocked_by=["a"])
-    with pytest.raises(ErroPonte, match="cycle"):
+    with pytest.raises(ErroBifrost, match="cycle"):
         fase(con, "a", blocked_by=["b"])
-    with pytest.raises(ErroPonte, match="cycle"):
+    with pytest.raises(ErroBifrost, match="cycle"):
         fase(con, "a", blocked_by=["a"])
 
 
@@ -68,7 +68,7 @@ def test_mesma_raia_nao_roda_junto(con, repo):
     core.start_phase(con, repo, "g1", "a", agora=T0)
     assert ids(core.ready_work(con, "g2", T0)) == []
     assert core.ready_work(con, "g2", T0)["aguardando"][0]["motivo"] == "lane B occupied by a"
-    with pytest.raises(ErroPonte, match="lane B occupied"):
+    with pytest.raises(ErroBifrost, match="lane B occupied"):
         core.start_phase(con, repo, "g2", "b", agora=T0)
 
 
@@ -119,10 +119,10 @@ def test_start_phase_cria_worktree_a_partir_da_base_e_isola_o_ambiente(con, repo
     d = core.start_phase(con, repo, "g1", "a", agora=T0)
     assert d["branch"] == "feat/t-a" and d["base_branch"] == "integ"
     assert d["worktree"].endswith(".claude/worktrees/feat-t-a")
-    assert d["env"] == {"PONTE_AGENT": "g1", "S3_PREFIXO_CHAVES": "dev-g1"}
+    assert d["env"] == {"BIFROST_AGENT": "g1", "S3_PREFIXO_CHAVES": "dev-g1"}
     base = git(repo, "rev-parse", "origin/integ")
     assert git(repo, "merge-base", "feat/t-a", "origin/integ") == base
-    with pytest.raises(ErroPonte, match="IN_PROGRESS"):
+    with pytest.raises(ErroBifrost, match="IN_PROGRESS"):
         core.start_phase(con, repo, "g2", "a", agora=T0)
 
 
@@ -133,10 +133,10 @@ def test_review_recusa_arvore_suja_e_zero_commits(con, repo):
     fase(con, "a")
     d = core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
-    with pytest.raises(ErroPonte, match="0 commits"):
+    with pytest.raises(ErroBifrost, match="0 commits"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     (wt / "solto.txt").write_text("x")
-    with pytest.raises(ErroPonte, match="uncommitted"):
+    with pytest.raises(ErroBifrost, match="uncommitted"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
     assert d["fase"] == "a"
 
@@ -146,17 +146,17 @@ def test_review_exige_summary_e_tests(con, repo):
     core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "a.txt")
-    with pytest.raises(ErroPonte, match="required"):
+    with pytest.raises(ErroBifrost, match="required"):
         core.request_review(con, wt, "g1", "resumo", "  ", agora=T0)
 
 
 def test_review_recusa_branch_protegido_e_de_integracao(con, repo):
     fase(con, "a")
     git(repo, "checkout", "-q", "integ")
-    with pytest.raises(ErroPonte, match="protected or integration"):
+    with pytest.raises(ErroBifrost, match="protected or integration"):
         core.request_review(con, repo, "g1", "r", "ok", agora=T0)
     git(repo, "checkout", "-q", "main")
-    with pytest.raises(ErroPonte, match="protected"):
+    with pytest.raises(ErroBifrost, match="protected"):
         core.request_review(con, repo, "g1", "r", "ok", agora=T0)
 
 
@@ -166,7 +166,7 @@ def test_review_recusa_arquivo_fora_do_escopo(con, repo):
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "permitido/ok.txt")
     commitar(wt, "intruso.txt")
-    with pytest.raises(ErroPonte, match=r"outside the phase's scope.*intruso.txt"):
+    with pytest.raises(ErroBifrost, match=r"outside the phase's scope.*intruso.txt"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
 
 
@@ -186,7 +186,7 @@ def test_review_recusa_git_mv_de_fora_do_escopo_para_dentro(con, repo):
     (wt / "src").mkdir()
     git(wt, "mv", "docs/x.md", "src/x.md")
     git(wt, "commit", "-q", "-m", "move")
-    with pytest.raises(ErroPonte, match=r"outside the phase's scope.*docs/x\.md"):
+    with pytest.raises(ErroBifrost, match=r"outside the phase's scope.*docs/x\.md"):
         core.request_review(con, wt, "g1", "r", "ok", agora=T0)
 
 
@@ -227,7 +227,7 @@ def test_review_recusa_agente_que_nao_reservou_a_fase(con, repo):
     core.start_phase(con, repo, "g1", "a", agora=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
     commitar(wt, "a.txt")
-    with pytest.raises(ErroPonte, match="reserved for g1"):
+    with pytest.raises(ErroBifrost, match="reserved for g1"):
         core.request_review(con, wt, "g2", "r", "ok", agora=T0)
 
 
@@ -253,7 +253,7 @@ def test_fase_critica_por_caminho_exige_user_ok_para_o_merge(con, repo):
     assert r["criticidade"] == "critica"
     core.claim_review(con, "c1", r["review"], T0)
     mesclar(repo, "feat/t-a")
-    with pytest.raises(ErroPonte, match="user_ok"):
+    with pytest.raises(ErroBifrost, match="user_ok"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     core.submit_review(con, repo, "c1", r["review"], "merged", user_ok=True, agora=T0)
     assert core.status_da_fase(con, "a", T0) == "MERGED"
@@ -265,10 +265,10 @@ def test_fase_critica_por_caminho_exige_user_ok_para_o_merge(con, repo):
 def test_revisor_igual_ao_autor_e_recusado_e_claim_e_atomico(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
-    with pytest.raises(ErroPonte, match="cannot be the phase's author"):
+    with pytest.raises(ErroBifrost, match="cannot be the phase's author"):
         core.claim_review(con, "g1", r["review"], T0)
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="is not available"):
+    with pytest.raises(ErroBifrost, match="is not available"):
         core.claim_review(con, "c2", r["review"], T0)
     # a reserva do revisor expira e outro revisor pode assumir
     core.claim_review(con, "c2", r["review"], T0 + core.CLAIM_REVIEW_S + 1)
@@ -286,7 +286,7 @@ def test_merge_nao_verificado_e_recusado(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="is not an ancestor of origin/integ"):
+    with pytest.raises(ErroBifrost, match="is not an ancestor of origin/integ"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) == "IN_REVIEW"
 
@@ -299,7 +299,7 @@ def test_merge_em_staging_nao_conta_a_base_da_fase_e_a_integ(con, repo):
     git(repo, "merge", "--no-ff", "-q", "-m", "m", "feat/t-a")
     git(repo, "push", "-q", "origin", "staging")
     git(repo, "checkout", "-q", "main")
-    with pytest.raises(ErroPonte, match="is not an ancestor"):
+    with pytest.raises(ErroBifrost, match="is not an ancestor"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
 
 
@@ -307,17 +307,17 @@ def test_veredito_e_validado(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="invalid"):
+    with pytest.raises(ErroBifrost, match="invalid"):
         core.submit_review(con, repo, "c1", r["review"], "talvez", agora=T0)
-    with pytest.raises(ErroPonte, match="findings"):
+    with pytest.raises(ErroBifrost, match="findings"):
         core.submit_review(con, repo, "c1", r["review"], "changes_requested", agora=T0)
-    with pytest.raises(ErroPonte, match=r"is missing: expected, line"):
+    with pytest.raises(ErroBifrost, match=r"is missing: expected, line"):
         core.submit_review(
             con, repo, "c1", r["review"], "changes_requested",
             findings=[{"file": "a", "problem": "p"}], agora=T0)  # fmt: skip
-    with pytest.raises(ErroPonte, match="notes"):
+    with pytest.raises(ErroBifrost, match="notes"):
         core.submit_review(con, repo, "c1", r["review"], "blocked", agora=T0)
-    with pytest.raises(ErroPonte, match="is not claimed by g9"):
+    with pytest.raises(ErroBifrost, match="is not claimed by g9"):
         core.submit_review(con, repo, "g9", r["review"], "blocked", notes="x", agora=T0)
 
 
@@ -352,7 +352,7 @@ def test_inbox_nao_consome_a_mensagem_so_o_ack(con, repo):
     assert primeira[0]["veredito"] == "blocked" and primeira[0]["notes"] == "depende de X"
     core.ack(con, "g1", r["review"])
     assert core.inbox(con, "g1", T0) == []
-    with pytest.raises(ErroPonte):
+    with pytest.raises(ErroBifrost):
         core.ack(con, "g2", r["review"])
 
 
@@ -367,7 +367,7 @@ def test_inbox_consulta_por_indice_e_nao_varre_diretorio(con):
 def test_estado_vive_fora_do_repositorio(repo, monkeypatch, tmp_path):
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
     caminho = core.caminho_estado(repo)
-    assert caminho.parent.parent == tmp_path / "home" / ".local/state/ponte"
+    assert caminho.parent.parent == tmp_path / "home" / ".local/state/bifrost"
     assert caminho.parent.name.startswith("projeto-") and caminho.name == "state.db"
     assert repo not in caminho.parents
 
@@ -430,9 +430,9 @@ def test_approved_so_promove_para_merged_pelo_mesmo_revisor(con, repo):
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
-    with pytest.raises(ErroPonte, match="is not claimed"):
+    with pytest.raises(ErroBifrost, match="is not claimed"):
         core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0)
-    with pytest.raises(ErroPonte, match="is not claimed"):
+    with pytest.raises(ErroBifrost, match="is not claimed"):
         core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0)
 
 
@@ -450,9 +450,9 @@ def test_changes_requested_vira_merged_quando_o_git_confirma_o_merge(con, repo):
         findings=[{"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}],
         agora=T0,
     )
-    with pytest.raises(ErroPonte, match=r"merge|ancestor"):  # ainda não mesclado: o git manda
+    with pytest.raises(ErroBifrost, match=r"merge|ancestor"):  # ainda não mesclado: o git manda
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 5)
-    with pytest.raises(ErroPonte, match="is not claimed"):
+    with pytest.raises(ErroBifrost, match="is not claimed"):
         core.submit_review(con, repo, "outro", r["review"], "merged", agora=T0 + 5)
     mesclar(repo, "feat/t-a")
     core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0 + 10**6)
@@ -488,7 +488,7 @@ def test_teto_de_rodadas_recusa_o_review_e_liberar_rodada_abre_mais_uma(con, rep
         devolver(con, repo, wt, r["review"])
         if _ < Config().max_rodadas - 1:
             r = core.request_review(con, wt, "g1", "r", "t", agora=T0)
-    with pytest.raises(ErroPonte, match="limit of 3 returns"):
+    with pytest.raises(ErroBifrost, match="limit of 3 returns"):
         core.request_review(con, wt, "g1", "r", "t", agora=T0)
     assert core.liberar_rodada(con, "a")["teto"] == 4
     assert core.request_review(con, wt, "g1", "r", "t", agora=T0)["review"]
@@ -498,10 +498,10 @@ def test_approved_recusa_achado_grave_e_aceita_menor(con, repo):
     fase(con, "a")
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
-    with pytest.raises(ErroPonte, match="approved refused"):
+    with pytest.raises(ErroBifrost, match="approved refused"):
         core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
                            findings=[{**ACHADO, "severity": "IMPORTANTE"}])  # fmt: skip
-    with pytest.raises(ErroPonte, match="invalid severity 'X'"):
+    with pytest.raises(ErroBifrost, match="invalid severity 'X'"):
         core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,
                            findings=[{**ACHADO, "severity": "X"}])  # fmt: skip
     core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0,

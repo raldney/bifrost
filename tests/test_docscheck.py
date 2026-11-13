@@ -1,11 +1,11 @@
-"""`ponte docs check`: validation of plans, units, specs, decisions and runbooks by `kind`."""
+"""`bifrost docs check`: validation of plans, units, specs, decisions and runbooks by `kind`."""
 
 from pathlib import Path
 
 import pytest
 
-from ponte import docscheck
-from ponte.erros import ErroPonte
+from bifrost import docscheck
+from bifrost.erros import ErroBifrost
 
 PLANO = (
     'id = "pjc"\ntitle = "Plano"\nkind = "plan"\nstatus = "active"\nowner = "dono"\n'
@@ -362,7 +362,7 @@ def test_status_aberto_com_fase_mesclada_avisa(repo, status, avisa):
     assert bool(achados(rel, "merged", "aviso")) is avisa
 
 
-def test_fase_que_o_ponte_nao_conhece_ou_nao_mesclou_nao_avisa(repo):
+def test_fase_que_o_bifrost_nao_conhece_ou_nao_mesclou_nao_avisa(repo):
     unidade(repo, "a", u("pjc-1"))
     assert achados(verificar(repo, mescladas={"pjc-2"}), "merged") == []
     assert achados(verificar(repo), "merged") == []
@@ -424,8 +424,8 @@ def test_glob_e_raiz_desconhecida_sao_ignorados(repo):
 
 
 def test_raizes_vem_da_configuracao(repo):
-    (repo / ".ponte").mkdir()
-    (repo / ".ponte/config.toml").write_text('[docs]\npath_roots = ["src"]\n')
+    (repo / ".bifrost").mkdir()
+    (repo / ".bifrost/config.toml").write_text('[docs]\npath_roots = ["src"]\n')
     unidade(repo, "a", u("pjc-1"), "`src/x.py` `backend/y.py`\n")
     assert [a.mensagem.split("'")[1] for a in achados(verificar(repo), "path")] == ["src/x.py"]
 
@@ -543,7 +543,7 @@ def test_spec_que_substitui_a_ficha_tem_as_referencias_conferidas(repo):
 
 
 def test_caminho_que_nao_existe_e_erro_claro(repo):
-    with pytest.raises(ErroPonte, match="does not exist"):
+    with pytest.raises(ErroBifrost, match="does not exist"):
         verificar(repo, caminhos=[repo / "nao-existe.md"])
 
 

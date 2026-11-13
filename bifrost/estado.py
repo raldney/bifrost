@@ -1,10 +1,10 @@
-"""Mirror of ponte's state as versionable JSONL (`.ponte/estado.jsonl`).
+"""Mirror of bifrost's state as versionable JSONL (`.bifrost/estado.jsonl`).
 
-ponte's database is local; without this, switching computers forces you to rebuild the queue and
+bifrost's database is local; without this, switching computers forces you to rebuild the queue and
 mark the merged phases by hand. `exportar` writes phases, dependencies and reviews (stable order,
 so the git diff stays readable); `importar` only adds what the database does not have yet and
 brings the missing `merged_sha`. It is not a merge between two machines active at the same time:
-it is for resuming, not for syncing two ponte instances in parallel.
+it is for resuming, not for syncing two bifrost instances in parallel.
 """
 
 import json
@@ -12,9 +12,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from ponte import core
+from bifrost import core
 
-ARQUIVO = Path(".ponte") / "estado.jsonl"
+ARQUIVO = Path(".bifrost") / "estado.jsonl"
 
 
 def _linhas(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -53,7 +53,7 @@ def _inserir(con: sqlite3.Connection, tabela: str, d: dict[str, Any]) -> bool:
 def importar(con: sqlite3.Connection, arquivo: Path) -> dict[str, int]:
     """Adds to the database what is missing; never overwrites an existing phase, edge or review."""
     if not arquivo.exists():
-        raise core.ErroPonte(f"{arquivo} does not exist")
+        raise core.ErroBifrost(f"{arquivo} does not exist")
     novos = {"phase": 0, "edge": 0, "review": 0, "merged_sha": 0}
     linhas = [json.loads(x) for x in arquivo.read_text(encoding="utf-8").splitlines() if x.strip()]
     with core.transacao(con):

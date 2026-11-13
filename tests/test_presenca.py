@@ -10,7 +10,7 @@ from pathlib import Path
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from ponte import cli, core
+from bifrost import cli, core
 from tests.conftest import commitar, fase
 
 T0 = 1_000_000.0
@@ -101,7 +101,7 @@ def test_cli_agents_e_watch_com_notificacao(repo, tmp_path, capsys, monkeypatch)
     monkeypatch.setattr(cli, "_notificar", lambda t, x: avisos.append((t, x)))
     assert cli.main([*base, "watch", "--desde", "0", "--uma-vez", "--notify"]) == 0
     assert "gemini-1 connected" in capsys.readouterr().out
-    assert avisos == [("ponte", "gemini-1 connected")]
+    assert avisos == [("bifrost", "gemini-1 connected")]
 
 
 def test_cli_watch_sem_desde_so_mostra_o_que_vier_depois(repo, tmp_path, capsys):
@@ -118,10 +118,10 @@ def test_cli_watch_sem_desde_so_mostra_o_que_vier_depois(repo, tmp_path, capsys)
 
 def test_servidor_registra_a_sessao_ao_subir_e_encerra_ao_sair(repo, tmp_path):
     db = tmp_path / "s.db"
-    env = {"PONTE_REPO": str(repo), "PONTE_DB": str(db), "PONTE_AGENT": "gemini-1",
-           "PONTE_CLIENT": "teste", "PONTE_BATIMENTO_S": "0.2"}  # fmt: skip
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "gemini-1",
+           "BIFROST_CLIENT": "teste", "BIFROST_BATIMENTO_S": "0.2"}  # fmt: skip
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
 
     async def roteiro():
@@ -149,13 +149,13 @@ def test_chamar_uma_ferramenta_do_servidor_renova_o_sinal_de_vida(repo, tmp_path
     antiga = core.agent_connect(con, "gemini", pid=os.getpid(), agora=time.time() - 60)
     con.close()
     env = {
-        "PONTE_REPO": str(repo),
-        "PONTE_DB": str(db),
-        "PONTE_AGENT": "gemini",  # sem sufixo numérico: não é família, não ganha número
-        "PONTE_BATIMENTO_S": "600",
+        "BIFROST_REPO": str(repo),
+        "BIFROST_DB": str(db),
+        "BIFROST_AGENT": "gemini",  # sem sufixo numérico: não é família, não ganha número
+        "BIFROST_BATIMENTO_S": "600",
     }  # batimento fora do caminho: só a chamada pode renovar
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
 
     async def roteiro():
@@ -174,10 +174,10 @@ def test_lancador_preserva_o_diretorio_de_trabalho_do_cliente(repo, tmp_path):
     trabalho = tmp_path / "onde-o-cliente-esta"
     trabalho.mkdir()
     db = tmp_path / "s.db"
-    env = {"PONTE_REPO": str(repo), "PONTE_DB": str(db), "PONTE_AGENT": "gemini-1",
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "gemini-1",
            "PATH": os.environ["PATH"], "HOME": os.environ["HOME"]}  # fmt: skip
     params = StdioServerParameters(
-        command=str(RAIZ / "bin" / "ponte-server"), env=env, cwd=trabalho
+        command=str(RAIZ / "bin" / "bifrost-server"), env=env, cwd=trabalho
     )
 
     async def roteiro():
@@ -189,7 +189,7 @@ def test_lancador_preserva_o_diretorio_de_trabalho_do_cliente(repo, tmp_path):
     assert [a["cwd"] for a in online] == [str(trabalho.resolve())]
 
 
-# ── ponte wait: acordar quem espera, sem renovar reserva de ninguém ─────────────────────────
+# ── bifrost wait: acordar quem espera, sem renovar reserva de ninguém ─────────────────────────
 
 
 def _db_com_review(repo, tmp_path):

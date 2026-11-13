@@ -1,12 +1,12 @@
-"""Corridas e falhas parciais: cada teste reproduz um defeito apontado na revisão do ponte."""
+"""Corridas e falhas parciais: cada teste reproduz um defeito apontado na revisão do bifrost."""
 
 import threading
 from pathlib import Path
 
 import pytest
 
-from ponte import core
-from ponte.core import ErroPonte
+from bifrost import core
+from bifrost.core import ErroBifrost
 from tests.conftest import commitar, fase, git, mesclar
 
 T0 = 1_000_000.0
@@ -45,7 +45,7 @@ def test_veredito_nao_vale_se_o_review_mudou_durante_a_verificacao_do_git(con, r
         )
 
     monkeypatch.setattr(core, "_verificar_merge", com_troca)
-    with pytest.raises(ErroPonte, match="changed"):
+    with pytest.raises(ErroBifrost, match="changed"):
         core.submit_review(
             con,
             Path(git(repo, "rev-parse", "--show-toplevel")),
@@ -69,7 +69,7 @@ def test_veredito_nao_vale_se_outro_revisor_assumiu_na_janela(con, repo, monkeyp
         )
 
     monkeypatch.setattr(core, "_verificar_merge", com_troca)
-    with pytest.raises(ErroPonte, match="changed"):
+    with pytest.raises(ErroBifrost, match="changed"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) != "MERGED"
 
@@ -79,7 +79,7 @@ def test_pedido_novo_nao_derruba_um_review_em_andamento(con, repo):
     wt, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     commitar(wt, "b.txt")
-    with pytest.raises(ErroPonte, match="is being reviewed by c1"):
+    with pytest.raises(ErroBifrost, match="is being reviewed by c1"):
         core.request_review(con, wt, "g1", "novo", "ok", agora=T0 + 5)
     # com a reserva do revisor vencida, o pedido pode substituir o review
     depois = T0 + core.CLAIM_REVIEW_S + 1
@@ -95,7 +95,7 @@ def test_revisor_nao_submete_depois_que_a_reserva_expirou(con, repo):
     _, r = entregar(con, repo, "g1", "a")
     core.claim_review(con, "c1", r["review"], T0)
     vencida = T0 + core.CLAIM_REVIEW_S + 1
-    with pytest.raises(ErroPonte, match="expired"):
+    with pytest.raises(ErroBifrost, match="expired"):
         core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=vencida)
     # dentro do prazo continua valendo
     core.submit_review(con, repo, "c1", r["review"], "blocked", notes="x", agora=T0 + 60)
@@ -109,7 +109,7 @@ def test_start_phase_que_falha_no_git_devolve_a_reserva(con, repo):
         con, "a", plan="t", phase="a", slug="a", title="a", instructions="x",
         base_branch="nao-existe", lane="A",
     )  # fmt: skip
-    with pytest.raises(ErroPonte, match="nao-existe"):
+    with pytest.raises(ErroBifrost, match="nao-existe"):
         core.start_phase(con, repo, "g1", "a", agora=T0)
     assert core.status_da_fase(con, "a", T0) == "OPEN"
     assert core.ready_work(con, "g1", T0)["ativas"] == []
@@ -123,7 +123,7 @@ def test_start_phase_que_falha_restaura_o_estado_abandonado_anterior(con, repo):
     con.execute("UPDATE phases SET base_branch='nao-existe' WHERE id='a'")
     # o worktree do agente anterior some, então o git é chamado e falha
     git(repo, "worktree", "remove", "--force", ".claude/worktrees/feat-t-a")
-    with pytest.raises(ErroPonte):
+    with pytest.raises(ErroBifrost):
         core.start_phase(con, repo, "g2", "a", agora=depois)
     assert core.status_da_fase(con, "a", depois) == "ABANDONED"
     assert con.execute("SELECT claimed_by FROM phases WHERE id='a'").fetchone()[0] == "g1"
@@ -139,7 +139,7 @@ def quebrar_origin(repo):
 def test_merge_nao_e_verificado_quando_o_fetch_falha(con, repo):
     _, r = preparar_merge(con, repo)
     quebrar_origin(repo)
-    with pytest.raises(ErroPonte, match="could not update origin/integ"):
+    with pytest.raises(ErroBifrost, match="could not update origin/integ"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) == "IN_REVIEW"
 
@@ -148,7 +148,7 @@ def test_mark_merged_tambem_falha_fechado_e_fetch_false_e_decisao_explicita(con,
     fase(con, "a")
     sha = git(repo, "rev-parse", "origin/integ")
     quebrar_origin(repo)
-    with pytest.raises(ErroPonte, match="could not update"):
+    with pytest.raises(ErroBifrost, match="could not update"):
         core.mark_merged(con, repo, "a", sha)
     core.mark_merged(
         con, repo, "a", sha, fetch=False
@@ -204,7 +204,7 @@ def test_claim_concorrente_tem_um_unico_vencedor(con, repo, tmp_path):
             barreira.wait()
             core.claim_review(c, nome, r["review"], T0)
             resultados.append("ok")
-        except ErroPonte:
+        except ErroBifrost:
             resultados.append("recusado")
         finally:
             c.close()
@@ -224,6 +224,6 @@ def test_veredito_nao_vale_se_a_reserva_venceu_durante_a_verificacao_do_git(con,
         con.execute("UPDATE reviews SET claim_until=? WHERE id=?", (T0 - 1, r["review"]))
 
     monkeypatch.setattr(core, "_verificar_merge", vence_no_meio)
-    with pytest.raises(ErroPonte, match="changed"):
+    with pytest.raises(ErroBifrost, match="changed"):
         core.submit_review(con, repo, "c1", r["review"], "merged", agora=T0)
     assert core.status_da_fase(con, "a", T0) != "MERGED"

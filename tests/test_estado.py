@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from ponte import cli, core, estado
-from ponte.core import ErroPonte
+from bifrost import cli, core, estado
+from bifrost.core import ErroBifrost
 from tests.conftest import fase
 from tests.test_core import entregar
 
@@ -38,7 +38,7 @@ def test_importar_completa_o_merged_sha_que_faltava(con, repo, tmp_path):
 
 
 def test_importar_arquivo_inexistente_diz_qual(con, tmp_path):
-    with pytest.raises(ErroPonte, match="does not exist"):
+    with pytest.raises(ErroBifrost, match="does not exist"):
         estado.importar(con, tmp_path / "nada.jsonl")
 
 
@@ -54,7 +54,7 @@ def test_saida_do_export_e_estavel_e_ordenada(con, repo, tmp_path):
 def test_cli_liberar_rodada_e_stats(con, repo, tmp_path, capsys, monkeypatch):
     fase(con, "a")
     db = tmp_path / "cli.db"
-    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("BIFROST_DB", str(db))
     c = core.abrir(db)
     fase(c, "a")
     c.close()
@@ -67,7 +67,7 @@ def test_cli_merge_so_para_fase_aprovada_e_critica_pede_user_ok(
     con, repo, tmp_path, monkeypatch, capsys
 ):
     db = tmp_path / "m.db"
-    monkeypatch.setenv("PONTE_DB", str(db))
+    monkeypatch.setenv("BIFROST_DB", str(db))
     c = core.abrir(db)
     fase(c, "a")
     c.close()

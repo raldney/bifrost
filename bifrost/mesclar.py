@@ -1,5 +1,5 @@
 # pyright: reportPrivateUsage=false
-"""Native merge of an APPROVED phase (`ponte merge FASE`), with no project script.
+"""Native merge of an APPROVED phase (`bifrost merge FASE`), with no project script.
 
 Order: the phase branch's HEAD must be the approved review's `head_sha`; `[merge].checks` run in
 the phase's worktree; `git merge --no-ff` of that exact sha into the PHASE's `base_branch` (the one
@@ -15,9 +15,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ponte import core
-from ponte.config import Config
-from ponte.erros import ErroPonte
+from bifrost import core
+from bifrost.config import Config
+from bifrost.erros import ErroBifrost
 
 TENTATIVAS_PUSH = 3
 TIMEOUT_CMD_S = 1800
@@ -35,9 +35,9 @@ def _rodar(
         return subprocess.CompletedProcess(cmd, 127, "", f"{type(e).__name__}: {e}")
 
 
-def _falha(codigo: str, cmd: str, r: subprocess.CompletedProcess[str], cwd: Path) -> ErroPonte:
+def _falha(codigo: str, cmd: str, r: subprocess.CompletedProcess[str], cwd: Path) -> ErroBifrost:
     saida = "\n".join((r.stdout + r.stderr).strip().splitlines()[-40:])
-    return ErroPonte(f"$ {cmd}  (exit {r.returncode}, cwd {cwd})\n{saida}", codigo=codigo)
+    return ErroBifrost(f"$ {cmd}  (exit {r.returncode}, cwd {cwd})\n{saida}", codigo=codigo)
 
 
 def _worktree_da_branch(repo: Path, branch: str) -> Path | None:
@@ -56,25 +56,25 @@ def _head_da_branch(repo: Path, branch: str) -> str:
         r = core._git(repo, "rev-parse", "--verify", "--quiet", ref, check=False)
         if r.returncode == 0:
             return r.stdout.strip()
-    raise ErroPonte(f"branch {branch!r} of the phase does not exist", codigo="MERGE_NO_BRANCH")
+    raise ErroBifrost(f"branch {branch!r} of the phase does not exist", codigo="MERGE_NO_BRANCH")
 
 
 def _integracao(repo: Path, cfg: Config, base: str) -> Path:
     escolhido = cfg.merge.worktrees.get(base, cfg.merge.worktree)  # map > single > repo
     destino = repo if escolhido is None else repo / escolhido
     if not destino.is_dir():
-        raise ErroPonte(
+        raise ErroBifrost(
             f"integration checkout {destino} does not exist", codigo="MERGE_NO_WORKTREE"
         )
     atual = core._git(destino, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if atual != base:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"integration checkout {destino} is on '{atual}', the phase's base is '{base}': "
             "point `[merge].worktree` to a checkout of that base",
             codigo="MERGE_WRONG_BASE",
         )
     if core._git(destino, "status", "--porcelain").stdout.strip():
-        raise ErroPonte(
+        raise ErroBifrost(
             f"integration checkout {destino} has uncommitted changes", codigo="MERGE_DIRTY"
         )
     return destino
@@ -90,7 +90,7 @@ def preparar(con: sqlite3.Connection, repo: Path, fase_id: str) -> tuple[sqlite3
     ).fetchone()
     head = _head_da_branch(repo, f["branch"])
     if head != r["head_sha"]:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"HEAD of {f['branch']} is {head[:8]} but the approved review {r['id']} is "
             f"{r['head_sha'][:8]}: new commits after the approval; ask for a new review",
             codigo="MERGE_HEAD_DIVERGED",
@@ -103,7 +103,7 @@ def _checks(repo: Path, cfg: Config, branch: str) -> None:
         return
     wt = _worktree_da_branch(repo, branch)
     if wt is None:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"no worktree has {branch} checked out to run the checks", codigo="MERGE_NO_WORKTREE"
         )
     for cmd in cfg.merge.checks:
@@ -126,7 +126,7 @@ def mesclar_fase(
     m = git(integ, "merge", "--no-ff", "-q", "-m", msg, sha, check=False)
     if m.returncode != 0:
         git(integ, "merge", "--abort", check=False)
-        raise ErroPonte(
+        raise ErroBifrost(
             f"merge of {sha[:8]} into {base} failed (conflict?); the merge was aborted:\n"
             + (m.stdout + m.stderr).strip(),
             codigo="MERGE_CONFLICT",
@@ -141,9 +141,9 @@ def mesclar_fase(
         git(integ, "fetch", "-q", "origin", base, check=False)
         git(integ, "merge", "--no-edit", "-q", f"origin/{base}", check=False)
     if erro:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"push of {base} failed {TENTATIVAS_PUSH} times: {erro}\nthe merge commit is local in "
-            f"{integ}; push it by hand and run `ponte merge` again",
+            f"{integ}; push it by hand and run `bifrost merge` again",
             codigo="MERGE_PUSH_FAILED",
         )
     core._verificar_merge(integ, base, sha, fetch=True)
@@ -159,8 +159,8 @@ def mesclar_fase(
             review=r["id"],
             verdict="merged",
         )
-    env = {**os.environ, "PONTE_FASE": fase_id, "PONTE_BRANCH": branch,
-           "PONTE_BASE_BRANCH": base, "PONTE_REVIEW": str(r["id"])}  # fmt: skip
+    env = {**os.environ, "BIFROST_FASE": fase_id, "BIFROST_BRANCH": branch,
+           "BIFROST_BASE_BRANCH": base, "BIFROST_REVIEW": str(r["id"])}  # fmt: skip
     for cmd in cfg.merge.depois:
         res = _rodar(cmd, integ, env)
         if res.returncode != 0:

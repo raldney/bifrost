@@ -2,7 +2,7 @@
 
 import pytest
 
-from ponte import frontmatter
+from bifrost import frontmatter
 
 ANTIGAS = {
     "titulo": "title",

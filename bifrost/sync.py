@@ -1,4 +1,4 @@
-"""Native sync of the state database (`[sync]` in `.ponte/config.toml`).
+"""Native sync of the state database (`[sync]` in `.bifrost/config.toml`).
 
 The database lives outside git, per machine. `push` uploads a consistent snapshot
 (`sqlite3.Connection.backup`, gzip) to a destination (`s3://bucket/prefix` through the `aws` CLI, or
@@ -24,11 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ponte import core
-from ponte.conectar import Verificacao
-from ponte.config import SyncCfg
-from ponte.erros import ErroPonte
-from ponte.log import registrar
+from bifrost import core
+from bifrost.conectar import Verificacao
+from bifrost.config import SyncCfg
+from bifrost.erros import ErroBifrost
+from bifrost.log import registrar
 
 LATEST = "LATEST.json"
 VERSAO = 1
@@ -45,7 +45,7 @@ def _objeto_json(texto: str) -> dict[str, Any]:
     return dado
 
 
-class ErroSync(ErroPonte):
+class ErroSync(ErroBifrost):
     def __init__(self, mensagem: str, *, codigo: str = "SYNC_FAILED") -> None:
         super().__init__(mensagem, codigo=codigo)
 
@@ -239,7 +239,7 @@ def _gravar_marcador(banco: Path, **campos: Any) -> None:
 
 
 def registrar_tentativa(banco: Path, *, ok: bool, erro: str, agora: datetime | None = None) -> None:
-    """Outcome of the last automatic send, read by `ponte doctor`."""
+    """Outcome of the last automatic send, read by `bifrost doctor`."""
     t = _iso(_agora(agora))
     extra = {"ultimo_ok": t} if ok else {}
     _gravar_marcador(banco, tentativa={"quando": t, "ok": ok, "erro": erro}, **extra)
@@ -286,7 +286,7 @@ def criar_snapshot(
     cru.unlink()
     meta = {
         "versao": VERSAO, "quando": _iso(t), "maquina": _maquina(),
-        "escritor": os.environ.get("PONTE_AGENT") or f"pid:{os.getpid()}",
+        "escritor": os.environ.get("BIFROST_AGENT") or f"pid:{os.getpid()}",
         "seq": seq, "sha256": hashlib.sha256(arquivo.read_bytes()).hexdigest(), "arquivo": nome,
     }  # fmt: skip
     return arquivo, meta
@@ -329,15 +329,15 @@ def push(
         if estado == "remoto_mais_novo":
             raise ErroSync(
                 f"push refused: the remote snapshot is newer (seq {remoto['seq']} > local "
-                f"{local_seq}). Run `ponte sync pull` first, or `ponte sync push --forcar` to "
+                f"{local_seq}). Run `bifrost sync pull` first, or `bifrost sync push --forcar` to "
                 "overwrite it",
                 codigo="SYNC_DIVERGED",
             )
         if estado == "outra_maquina":
             raise ErroSync(
                 f"push refused: the remote was written by another machine "
-                f"({remoto.get('maquina')}) after this one's last pull/push. Run `ponte sync pull` "
-                "(or `ponte sync push --forcar` to overwrite it)",
+                f"({remoto.get('maquina')}) after this one's last pull/push. "
+                "Run `bifrost sync pull` (or `bifrost sync push --forcar` to overwrite it)",
                 codigo="SYNC_DIVERGED",
             )
     with tempfile.TemporaryDirectory() as t:
@@ -360,7 +360,7 @@ def _reter(destino: Destino, reter: int) -> tuple[list[str], str | None]:
         velhos = nomes[: max(0, len(nomes) - reter)]
         for n in velhos:
             destino.apagar(n)
-    except ErroPonte as e:
+    except ErroBifrost as e:
         return [], f"retention failed: {e}"
     return velhos, None
 
@@ -378,7 +378,7 @@ def pull(
     if not forcar and local_seq > remoto["seq"]:
         raise ErroSync(
             f"pull refused: the local database has work the snapshot does not (seq {local_seq} > "
-            f"{remoto['seq']}). Run `ponte sync push` first, or `ponte sync pull --forcar` to "
+            f"{remoto['seq']}). Run `bifrost sync push` first, or `bifrost sync pull --forcar` to "
             "replace it (the current one is kept as state.db.antes-pull-*)",
             codigo="SYNC_DIVERGED",
         )
@@ -441,7 +441,7 @@ def status(banco: Path, destino: Destino) -> dict[str, Any]:
              "fases": _fases(banco) if existe else 0}  # fmt: skip
     try:
         remoto = destino.ler_latest()
-    except ErroPonte as e:
+    except ErroBifrost as e:
         return {"local": local, "remoto": None, "divergencia": "remoto_inacessivel", "erro": str(e)}
     marcador = _ler_marcador(banco)
     return {
@@ -473,22 +473,24 @@ def verificar(
         return aviso(f"remote unreachable: {s['erro']}"[:200], "check the destination and `aws`")
     if tentativa and not tentativa.get("ok"):
         return aviso(
-            f"last automatic push failed: {tentativa.get('erro')}"[:200], "ponte sync push"
+            f"last automatic push failed: {tentativa.get('erro')}"[:200], "bifrost sync push"
         )
     if local["fases"] == 0 and remoto:
-        return aviso("the local database is empty but a remote snapshot exists", "ponte sync pull")
+        return aviso(
+            "the local database is empty but a remote snapshot exists", "bifrost sync pull"
+        )
     if div == "remoto_mais_novo":
         return aviso(f"remote is newer (seq {remoto['seq']} > local {local['seq']})",
-                     "ponte sync pull")  # fmt: skip
+                     "bifrost sync pull")  # fmt: skip
     if div == "outra_maquina":
         return aviso(f"remote was written by another machine ({remoto['maquina']}) since "
-                     "the last sync", "ponte sync pull")  # fmt: skip
+                     "the last sync", "bifrost sync pull")  # fmt: skip
     if div == "sem_remoto":
-        return aviso("no snapshot at the destination yet", "ponte sync push")
+        return aviso("no snapshot at the destination yet", "bifrost sync push")
     if div == "local_mais_novo" and cfg.intervalo > 0 and marcador.get("ultimo_ok"):
         ultimo = datetime.strptime(marcador["ultimo_ok"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
         if (_agora(agora) - ultimo).total_seconds() > 3 * cfg.intervalo:
-            return aviso("unsent changes for more than 3 intervals", "ponte sync push")
+            return aviso("unsent changes for more than 3 intervals", "bifrost sync push")
     detalhe = (
         f"local and remote match (seq {local['seq']})"
         if div == "iguais"
@@ -502,7 +504,7 @@ def verificar(
 
 class EnvioAutomatico:
     """Daemon thread: every `intervalo` seconds, pushes if the write position changed. One more
-    push when it stops. It never raises: a failure is logged and recorded for `ponte doctor`."""
+    push when it stops. It never raises: a failure is logged and recorded for `bifrost doctor`."""
 
     def __init__(self, banco: Path, destino: Destino, *, reter: int, intervalo: float) -> None:
         self.banco, self.destino, self.reter, self.intervalo = banco, destino, reter, intervalo
@@ -520,7 +522,7 @@ class EnvioAutomatico:
                 push(self.banco, self.destino, reter=self.reter)
                 registrar_tentativa(self.banco, ok=True, erro="")
                 return True
-            except Exception as e:  # best effort: the sync must never take ponte down
+            except Exception as e:  # best effort: the sync must never take bifrost down
                 registrar(f"sync: automatic push failed: {e}")
                 with contextlib.suppress(OSError):
                     registrar_tentativa(self.banco, ok=False, erro=str(e)[:300])
@@ -531,7 +533,7 @@ class EnvioAutomatico:
             self.tick()
 
     def iniciar(self) -> None:
-        self._thread = threading.Thread(target=self._laco, name="ponte-sync", daemon=True)
+        self._thread = threading.Thread(target=self._laco, name="bifrost-sync", daemon=True)
         self._thread.start()
 
     def parar(self) -> None:

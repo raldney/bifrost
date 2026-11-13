@@ -1,5 +1,5 @@
 """Checks the plan's fichas and specs. Knows no project: what is specific to each repo lives in
-`.ponte/config.toml`, section `[specs]`.
+`.bifrost/config.toml`, section `[specs]`.
 
 Generic rules (always): fields and types of the front matter, repeated `id`, `depends_on` and
 `absorbs` citing an id that does not exist, dependency cycle, a unit that absorbs itself or that
@@ -27,11 +27,11 @@ from itertools import combinations
 from pathlib import Path
 from typing import Any, TypeGuard, cast
 
-from ponte import config as configuracao
-from ponte import frontmatter, plano
-from ponte.erros import ErroPonte
+from bifrost import config as configuracao
+from bifrost import frontmatter, plano
+from bifrost.erros import ErroBifrost
 
-CONFIG = Path(".ponte") / "config.toml"
+CONFIG = Path(".bifrost") / "config.toml"
 _LISTAS = ("depends_on", "absorbs", "touches")
 _DESCRICAO = {"priority": "integer", "critica": "true or false"}
 _DESCRICAO.update({campo: "list of strings" for campo in _LISTAS})
@@ -88,7 +88,7 @@ def _compilar(padrao: str, chave: str) -> re.Pattern[str]:
     try:
         return re.compile(padrao)
     except re.error as e:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"{CONFIG}: {chave} has an invalid regex '{padrao}' ({e})", codigo="CONFIG_INVALID"
         ) from e
 
@@ -99,7 +99,7 @@ def _regras(cfg: dict[str, Any]) -> _Regras:
         d = cast("dict[str, object]", item) if isinstance(item, dict) else {}
         padrao, motivo = d.get("padrao"), d.get("motivo")
         if not (isinstance(padrao, str) and isinstance(motivo, str)):
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"{CONFIG}: [[specs.proibir_padroes]] needs padrao and motivo",
                 codigo="CONFIG_INVALID",
             )
@@ -108,7 +108,7 @@ def _regras(cfg: dict[str, Any]) -> _Regras:
     if "exigir_caminhos_existentes" in cfg:
         caminho = _compilar(cfg["exigir_caminhos_existentes"], "exigir_caminhos_existentes")
         if caminho.groups != 1:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"{CONFIG}: exigir_caminhos_existentes needs exactly one capture group",
                 codigo="CONFIG_INVALID",
             )

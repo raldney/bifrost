@@ -1,11 +1,11 @@
-"""`ponte docs check` from the command line: output, exit code, state read, no writes."""
+"""`bifrost docs check` from the command line: output, exit code, state read, no writes."""
 
 import json
 from pathlib import Path
 
 import pytest
 
-from ponte import cli, core
+from bifrost import cli, core
 from tests.conftest import fase
 
 UNIDADE = 'id = "pjc-1"\ntitle = "T"\nkind = "unit"\nstatus = "active"'
@@ -15,7 +15,7 @@ UNIDADE = 'id = "pjc-1"\ntitle = "T"\nkind = "unit"\nstatus = "active"'
 def projeto(tmp_path: Path, monkeypatch) -> Path:
     r = tmp_path / "projeto"
     (r / "docs/plans/unidades").mkdir(parents=True)
-    monkeypatch.setenv("PONTE_DB", str(tmp_path / "estado.db"))
+    monkeypatch.setenv("BIFROST_DB", str(tmp_path / "estado.db"))
     return r
 
 
@@ -67,7 +67,7 @@ def test_caminhos_dados_na_linha_de_comando(projeto, capsys):
     assert capsys.readouterr().out.splitlines()[-1].startswith("1 documents (unit 1); 0 errors")
 
 
-def test_fase_mesclada_no_banco_do_ponte_vira_aviso(projeto, tmp_path, capsys):
+def test_fase_mesclada_no_banco_do_bifrost_vira_aviso(projeto, tmp_path, capsys):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n")
     con = core.abrir(tmp_path / "estado.db")
     fase(con, "pjc-1")
@@ -76,7 +76,7 @@ def test_fase_mesclada_no_banco_do_ponte_vira_aviso(projeto, tmp_path, capsys):
     con.commit()
     con.close()
     assert rodar(projeto) == 0
-    assert "already merged in ponte" in capsys.readouterr().out
+    assert "already merged in bifrost" in capsys.readouterr().out
 
 
 def test_sem_banco_nao_cria_o_banco(projeto, tmp_path):
@@ -86,8 +86,8 @@ def test_sem_banco_nao_cria_o_banco(projeto, tmp_path):
 
 
 def test_chave_desconhecida_em_docs_e_erro_com_o_arquivo(projeto, capsys):
-    (projeto / ".ponte").mkdir()
-    (projeto / ".ponte/config.toml").write_text('[docs]\nfoo = "x"\n')
+    (projeto / ".bifrost").mkdir()
+    (projeto / ".bifrost/config.toml").write_text('[docs]\nfoo = "x"\n')
     assert rodar(projeto) == 1
     err = capsys.readouterr().err
     assert "docs.foo" in err and "config.toml" in err

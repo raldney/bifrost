@@ -1,5 +1,5 @@
 """The plan is the source of the queue: each unit is a ficha file with TOML front matter metadata.
-The default file name pattern is `ut-*.md`, configurable in `fichas_glob` (`.ponte/config.toml`).
+The default file name pattern is `ut-*.md`, configurable in `fichas_glob` (`.bifrost/config.toml`).
 
 `sincronizar` reads the fichas and registers/updates the phases in the database (the queue);
 `tabela` returns each unit's state to go back into a section of the plan, between markers. There
@@ -17,7 +17,7 @@ Front matter format (TOML between `+++` lines; the field names are a stable cont
     +++
 
 The keys are canonical in English; `titulo`, `depende_de`, `absorve`, `toca`, `raia`, `prioridade`
-and `dono` are still read as aliases (see `ponte.frontmatter`).
+and `dono` are still read as aliases (see `bifrost.frontmatter`).
 """
 
 import json
@@ -29,12 +29,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ponte import core, frontmatter
-from ponte.config import Config
-from ponte.log import registrar
+from bifrost import core, frontmatter
+from bifrost.config import Config
+from bifrost.log import registrar
 
-MARCA_INICIO = "<!-- ponte:fila:inicio -->"
-MARCA_FIM = "<!-- ponte:fila:fim -->"
+MARCA_INICIO = "<!-- bifrost:fila:inicio -->"
+MARCA_FIM = "<!-- bifrost:fila:fim -->"
 CAMPOS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critica", "plano",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
@@ -87,20 +87,20 @@ def ler_ficha(arquivo: Path) -> Ficha | None:
     """The ficha of a file, or None if it has no front matter (it is not a plan unit)."""
     meta, erro, _ = frontmatter.separar(arquivo.read_text(encoding="utf-8"))
     if erro is not None:
-        raise core.ErroPonte(f"{arquivo.name}: {_mensagem_front_matter(erro)}")
+        raise core.ErroBifrost(f"{arquivo.name}: {_mensagem_front_matter(erro)}")
     if meta is None:
         return None
     norm = frontmatter.normalizar(meta)
     if norm.duplicados:
         novo, antigo = norm.duplicados[0]
-        raise core.ErroPonte(f"{arquivo.name}: duplicate field: {novo} and {antigo}")
+        raise core.ErroBifrost(f"{arquivo.name}: duplicate field: {novo} and {antigo}")
     meta = norm.meta
     desconhecidos = set(meta) - CAMPOS
     if desconhecidos:
-        raise core.ErroPonte(f"{arquivo.name}: unknown field: {', '.join(sorted(desconhecidos))}")
+        raise core.ErroBifrost(f"{arquivo.name}: unknown field: {', '.join(sorted(desconhecidos))}")
     faltam = OBRIGATORIOS - set(meta)
     if faltam:
-        raise core.ErroPonte(f"{arquivo.name}: missing {', '.join(sorted(faltam))}")
+        raise core.ErroBifrost(f"{arquivo.name}: missing {', '.join(sorted(faltam))}")
     return Ficha(
         arquivo=arquivo, id=str(meta["id"]), titulo=str(meta["title"]), raia=meta.get("lane"),
         prioridade=int(meta.get("priority", 2)), depende_de=tuple(meta.get("depends_on", ())),
@@ -133,7 +133,7 @@ def _ler_arquivos(arquivos: list[Path]) -> list[Ficha]:
     vistos: dict[str, Path] = {}
     for f in fichas:
         if f.id in vistos:
-            raise core.ErroPonte(
+            raise core.ErroBifrost(
                 f"duplicate id: {f.id} in {vistos[f.id].name} and {f.arquivo.name}"
             )
         vistos[f.id] = f.arquivo
@@ -156,7 +156,7 @@ def ler_fichas(
     dona = {a: f.id for f in fichas.values() for a in f.absorve}
     for a, d in dona.items():
         if d in dona or a == d:
-            raise core.ErroPonte(f"{a} and {d} absorb each other (mutually or in a chain)")
+            raise core.ErroBifrost(f"{a} and {d} absorb each other (mutually or in a chain)")
     for a, d in sorted(dona.items(), key=lambda kv: _natural(kv[0])):
         registrar(f"plan: {a} absorbed by {d} (leaves the queue)")
     unidades = [f for f in fichas.values() if f.id not in dona]
@@ -192,7 +192,7 @@ def sincronizar(  # noqa: PLR0913
     """Registers/updates the fichas' phases (the queue) in the DB; phase state is untouched."""
     cfg = config or Config()
     if not fichas:
-        raise core.ErroPonte(f"no {cfg.fichas_glob} ficha with front matter in the directory")
+        raise core.ErroBifrost(f"no {cfg.fichas_glob} ficha with front matter in the directory")
     comum = comum or fichas[0].arquivo.parent / cfg.comum
     dados: list[dict[str, Any]] = []
     for f in fichas:
@@ -301,7 +301,7 @@ def gravar_tabela(plano_md: Path, conteudo: str) -> bool:
     texto = plano_md.read_text(encoding="utf-8")
     i, j = texto.find(MARCA_INICIO), texto.find(MARCA_FIM)
     if i < 0 or j < 0 or j < i:
-        raise core.ErroPonte(
+        raise core.ErroBifrost(
             f"{plano_md.name}: the queue markers {MARCA_INICIO} and {MARCA_FIM} are missing"
         )
     novo = texto[: i + len(MARCA_INICIO)] + "\n" + conteudo + "\n" + texto[j:]
@@ -321,7 +321,7 @@ def indice(
     """The index of all the specs in `raiz/<area>/SPEC-*.md`: area, spec state and phase state."""
     t = time.time() if agora is None else agora
     linhas = [
-        "| Area | Spec | Title | Spec state | Phase in ponte | Absorbs |",
+        "| Area | Spec | Title | Spec state | Phase in bifrost | Absorbs |",
         "|---|---|---|---|---|---|",
     ]
     total = 0

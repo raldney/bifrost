@@ -1,11 +1,11 @@
-"""ponte core: phase graph, reviews and git guards, with no dependency on the MCP SDK.
+"""bifrost core: phase graph, reviews and git guards, with no dependency on the MCP SDK.
 
 Everything takes the SQLite connection and, when it needs git, the path of the target repository.
 The state lives outside the repository (`caminho_estado`). `agora` (epoch, in seconds) can be
 injected for tests.
 
 Roles: whoever implements asks for a review (`request_review`); another agent claims it
-(`claim_review`) and decides (`submit_review`). ponte never calls an LLM: it is a database plus
+(`claim_review`) and decides (`submit_review`). bifrost never calls an LLM: it is a database plus
 deterministic rules that answer "what is unblocked right now" (`ready_work`).
 """
 
@@ -24,9 +24,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from ponte.config import Config, ReviewGate
-from ponte.erros import ErroPonte
-from ponte.globs import casa
+from bifrost.config import Config, ReviewGate
+from bifrost.erros import ErroBifrost
+from bifrost.globs import casa
 
 LEASE_FASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
@@ -119,9 +119,9 @@ def nome_do_repo(repo: Path) -> str:
 
 
 def caminho_estado(repo: Path) -> Path:
-    """`~/.local/state/ponte/<name>-<hash>/state.db`: outside the tree, the same for every worktree
-    of the repository and never versioned."""
-    return Path.home() / ".local" / "state" / "ponte" / _identidade_repo(repo) / "state.db"
+    """`~/.local/state/bifrost/<name>-<hash>/state.db`: outside the tree, the same for every
+    worktree of the repository and never versioned."""
+    return Path.home() / ".local" / "state" / "bifrost" / _identidade_repo(repo) / "state.db"
 
 
 def abrir(caminho: Path | str) -> sqlite3.Connection:
@@ -151,7 +151,7 @@ def _migrar(con: sqlite3.Connection) -> None:
 def _indice_um_aberto(con: sqlite3.Connection) -> None:
     """Invariant in the database itself: at most 1 open review (verdict IS NULL) per phase.
     A legacy database with duplicates cannot get the index yet; `reparar_reviews_abertos` (via
-    `ponte doctor --reparar`) marks the extras SUPERSEDED and creates it."""
+    `bifrost doctor --reparar`) marks the extras SUPERSEDED and creates it."""
     with contextlib.suppress(sqlite3.IntegrityError):
         con.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_um_aberto"
@@ -218,7 +218,7 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
         check=False,
     )
     if check and r.returncode != 0:
-        raise ErroPonte(f"git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()}")
+        raise ErroBifrost(f"git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()}")
     return r
 
 
@@ -226,7 +226,7 @@ def _ref_base(cwd: Path, base_branch: str) -> str:
     for ref in (f"origin/{base_branch}", base_branch):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
-    raise ErroPonte(
+    raise ErroBifrost(
         f"base '{base_branch}' does not exist (nor origin/{base_branch}) in this repository"
     )
 
@@ -250,7 +250,7 @@ def _sobrepoe(a: Iterable[str], b: Iterable[str]) -> bool:
 def _fase(con: sqlite3.Connection, fase_id: str) -> sqlite3.Row:
     f = con.execute("SELECT * FROM phases WHERE id=?", (fase_id,)).fetchone()
     if f is None:
-        raise ErroPonte(f"phase '{fase_id}' does not exist", codigo="PHASE_NOT_FOUND")
+        raise ErroBifrost(f"phase '{fase_id}' does not exist", codigo="PHASE_NOT_FOUND")
     return f
 
 
@@ -298,7 +298,7 @@ def upsert_phase(  # noqa: PLR0913
         for b in blocked_by:
             _fase(con, b)
             if b == id or _alcanca(con, id, b):
-                raise ErroPonte(f"cycle: '{b}' already depends on '{id}'", codigo="PHASE_CYCLE")
+                raise ErroBifrost(f"cycle: '{b}' already depends on '{id}'", codigo="PHASE_CYCLE")
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
                                    critical, lane, touches, branch, base_branch)
@@ -510,14 +510,14 @@ def start_phase(  # noqa: PLR0913
         f = _fase(con, fase_id)
         st = status_da_fase(con, fase_id, agora)
         if st not in ("OPEN", "ABANDONED"):
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"phase '{fase_id}' is {st}; only OPEN or ABANDONED can be started",
                 codigo="PHASE_STATUS_INVALID",
             )
         motivo = _motivo_inelegivel(con, f, agora, limite)
         if motivo is not None:
             codigo = "AGENT_LIMIT" if motivo.startswith("limit of ") else "PHASE_BLOCKED"
-            raise ErroPonte(f"phase '{fase_id}' is not unblocked: {motivo}", codigo=codigo)
+            raise ErroBifrost(f"phase '{fase_id}' is not unblocked: {motivo}", codigo=codigo)
         anterior = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"])
         con.execute(
             "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
@@ -546,7 +546,7 @@ def start_phase(  # noqa: PLR0913
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
         "instructions": f["instructions"],
-        "env": {"PONTE_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
+        "env": {"BIFROST_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
     }
     if aviso:
         saida["aviso"] = aviso
@@ -580,7 +580,7 @@ def _preparar_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, b
 def _fase_do_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
     f = con.execute("SELECT * FROM phases WHERE branch=?", (branch,)).fetchone()
     if f is None:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"branch '{branch}' does not belong to any registered phase",
             codigo="BRANCH_WITHOUT_PHASE",
         )
@@ -591,15 +591,15 @@ def _checar_escopo(f: sqlite3.Row, arquivos: list[str], cfg: Config) -> None:
     """Refuses empty `touches` (unless `touches_vazio = "livre"`) and files outside `touches`."""
     escopo = json.loads(f["touches"])
     if not escopo and arquivos and cfg.touches_vazio == "recusar":
-        raise ErroPonte(
+        raise ErroBifrost(
             f"phase '{f['id']}' does not declare `touches` and the review has changed files: "
             "with no declared scope, any change would pass. Declare `toca` in the phase's ficha "
-            'or, in the repo\'s .ponte/config.toml, set touches_vazio = "livre" to allow it',
+            'or, in the repo\'s .bifrost/config.toml, set touches_vazio = "livre" to allow it',
             codigo="TOUCHES_EMPTY",
         )
     fora = [a for a in arquivos if escopo and not any(casa(a, p) for p in escopo)]
     if fora:
-        raise ErroPonte(
+        raise ErroBifrost(
             "files outside the phase's scope (touches): " + ", ".join(fora),
             codigo="SCOPE_VIOLATION",
         )
@@ -634,7 +634,7 @@ def _rodar_gate(cwd: Path, arquivos: list[str], gate: ReviewGate) -> None:
                 f"$ {mostrado}  (exit {r.returncode}, cwd {gate.cwd.as_posix()})\n{saida}"
             )
     if falhas:
-        raise ErroPonte(
+        raise ErroBifrost(
             "review_gate failed on the files changed by the phase; fix and commit before asking "
             "for review:\n" + "\n\n".join(falhas),
             codigo="REVIEW_GATE_FAILED",
@@ -655,7 +655,7 @@ def _gravar_pedido(
     # extra (legacy data) is closed as SUPERSEDED
     for o in abertos:
         if o["status"] == "CLAIMED" and (o["claim_until"] or 0) >= agora:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"review {o['id']} is being reviewed by {o['claimed_by']}; "
                 "wait for the verdict (or for the reviewer's claim to expire) before asking "
                 "again",
@@ -703,26 +703,26 @@ def request_review(  # noqa: PLR0913
     agora = _agora(agora)
     cfg = _cfg(config)
     if not summary.strip() or not tests.strip():
-        raise ErroPonte(
+        raise ErroBifrost(
             "summary and tests are required (tests: commands run and their result)",
             codigo="REVIEW_DATA_REQUIRED",
         )
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     bases = {r["base_branch"] for r in _fases(con)}
     if branch in cfg.branches_protegidas or branch in bases:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"'{branch}' is a protected or integration branch; "
             "ask for a review of the phase's branch",
             codigo="BRANCH_PROTECTED",
         )
     f = _fase_do_branch(con, branch)
     if f["dropped_at"] is not None and not f["merged_sha"]:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
             codigo="PHASE_DROPPED",
         )
     if f["claimed_by"] != agent:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
             codigo="PHASE_RESERVED_BY_OTHER_AGENT",
         )
@@ -731,20 +731,20 @@ def request_review(  # noqa: PLR0913
     ).fetchone()[0]
     if devolvidas >= cfg.max_rodadas + f["extra_rounds"]:
         teto = cfg.max_rodadas + f["extra_rounds"]
-        raise ErroPonte(
+        raise ErroBifrost(
             f"limit of {teto} returns reached in '{f['id']}': stop and "
-            f"report to the owner; they can allow one more with `ponte liberar-rodada {f['id']}`",
+            f"report to the owner; they can allow one more with `bifrost liberar-rodada {f['id']}`",
             codigo="RETURN_LIMIT_REACHED",
         )
     sujo = _git(cwd, "status", "--porcelain").stdout.strip()
     if sujo:
-        raise ErroPonte(
+        raise ErroBifrost(
             "there are uncommitted files; commit to the branch before the review:\n" + sujo
         )
     ref = _ref_base(cwd, f["base_branch"])
     commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
     if commits == 0:
-        raise ErroPonte(f"0 commits in {ref}..HEAD: nothing to review")
+        raise ErroBifrost(f"0 commits in {ref}..HEAD: nothing to review")
     saida = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
     arquivos = [
         a for a in saida.split("\0") if a
@@ -793,16 +793,16 @@ def claim_review(
     with transacao(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
-            raise ErroPonte(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
+            raise ErroBifrost(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
         if r["implemented_by"] == agent:
-            raise ErroPonte(
+            raise ErroBifrost(
                 "the reviewer cannot be the phase's author", codigo="REVIEWER_IS_AUTHOR"
             )
         livre = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < agora
         )
         if not livre:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"review {review_id} is not available (already claimed or decided)",
                 codigo="REVIEW_UNAVAILABLE",
             )
@@ -815,7 +815,7 @@ def claim_review(
 
 def _validar_achados(findings: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     if not findings:
-        raise ErroPonte(
+        raise ErroBifrost(
             "changes_requested requires non-empty `findings`", codigo="FINDINGS_REQUIRED"
         )
     return _checar_achados(findings)
@@ -825,12 +825,12 @@ def _checar_achados(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for i, a in enumerate(findings):
         faltam = {"file", "line", "problem", "expected"} - set(a)
         if faltam:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"finding {i} is missing: {', '.join(sorted(faltam))}", codigo="FINDING_INCOMPLETE"
             )
         sev = a.get("severity")
         if sev is not None and sev not in SEVERIDADES:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"finding {i}: invalid severity '{sev}'; use {sorted(SEVERIDADES)}",
                 codigo="SEVERITY_INVALID",
             )
@@ -857,14 +857,14 @@ def _verificar_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -
     """Fail closed: if the fetch was requested and failed, do not confirm the merge against a local
     ref that may be stale. Whoever wants the local ref asks for `fetch=False` on purpose."""
     if fetch and (erro := _atualizar_base(repo, base_branch)) is not None:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"could not update origin/{base_branch} ({erro}); the merge cannot be "
             "verified against a possibly stale local ref",
             codigo="MERGE_NOT_VERIFIED",
         )
     ref = _ref_base(repo, base_branch)
     if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"{head_sha[:8]} is not an ancestor of {ref}: the merge was not verified",
             codigo="MERGE_NOT_VERIFIED",
         )
@@ -887,17 +887,19 @@ def _checar_veredito(  # noqa: PLR0913
         achados = _checar_achados(findings or [])
         graves = [a for a in achados if severidade_do_achado(a) in GRAVES]
         if graves:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"approved refused: {len(graves)} open BLOQUEANTE/IMPORTANTE finding(s); "
                 "use changes_requested or lower the severity",
                 codigo="APPROVED_WITH_SEVERE_FINDING",
             )
         return achados
     if verdict == "blocked" and not notes.strip():
-        raise ErroPonte("blocked requires `notes` with the reason", codigo="BLOCKED_WITHOUT_NOTES")
+        raise ErroBifrost(
+            "blocked requires `notes` with the reason", codigo="BLOCKED_WITHOUT_NOTES"
+        )
     if verdict == "merged":
         if r["criticality"] == "critica" and not user_ok:
-            raise ErroPonte(
+            raise ErroBifrost(
                 "critical phase: the merge requires user_ok=true (the user's go-ahead)",
                 codigo="CRITICAL_PHASE_WITHOUT_USER_OK",
             )
@@ -930,12 +932,12 @@ def submit_review(  # noqa: PLR0913
     head_sha. If it changed (new request, another reviewer, expired claim), nothing is written."""
     agora = _agora(agora)
     if verdict not in VEREDITOS:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"invalid verdict '{verdict}'; use {sorted(VEREDITOS)}", codigo="VERDICT_INVALID"
         )
     r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
-        raise ErroPonte(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
+        raise ErroBifrost(f"review {review_id} does not exist", codigo="REVIEW_NOT_FOUND")
     # approved -> merged: the same reviewer closes the cycle after the owner's merge (expired claim)
     # the same goes for changes_requested when another path fixed it and merged without a new
     # request: git (ancestor of BASE) and the critical phases' `user_ok` are still checked in
@@ -948,11 +950,11 @@ def submit_review(  # noqa: PLR0913
     if not promove and (
         r["status"] != "CLAIMED" or r["claimed_by"] != agent or r["verdict"] is not None
     ):
-        raise ErroPonte(
+        raise ErroBifrost(
             f"review {review_id} is not claimed by {agent}", codigo="REVIEW_NOT_CLAIMED"
         )
     if not promove and (r["claim_until"] or 0) < agora:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"the claim on review {review_id} expired; claim it again to decide",
             codigo="CLAIM_EXPIRED",
         )
@@ -971,7 +973,7 @@ def submit_review(  # noqa: PLR0913
             args if promove else (*args, agora),
         ).rowcount
         if gravados == 0:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"review {review_id} changed since it was validated (new request, another reviewer "
                 "or expired claim); nothing was stored. Re-read with list_pending and claim again",
                 codigo="REVIEW_CHANGED",
@@ -987,7 +989,8 @@ def inbox(
 ) -> list[dict[str, Any]]:
     """Verdicts not yet read. Reading does not remove them: only `ack` does (the message does not
     vanish if the session drops midway). `renovar=False` reads without touching the agent's claim
-    (whoever waits from outside, like `ponte wait`, must not keep another agent's phases alive)."""
+    (whoever waits from outside, like `bifrost wait`, must not keep another agent's phases
+    alive)."""
     if renovar:
         _renovar(con, agent, _agora(agora))
     linhas = con.execute(
@@ -1008,14 +1011,14 @@ def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
         (review_id, agent),
     ).rowcount
     if n == 0:
-        raise ErroPonte(
+        raise ErroBifrost(
             f"there is no verdict on review {review_id} for {agent} to acknowledge",
             codigo="NO_VERDICT_TO_ACK",
         )
 
 
 def status(con: sqlite3.Connection, agora: float | None = None) -> dict[str, Any]:
-    """Overview for the user (`ponte status`)."""
+    """Overview for the user (`bifrost status`)."""
     agora = _agora(agora)
     fases = [
         {"id": f["id"], "status": status_da_fase(con, f["id"], agora), "lane": f["lane"],
@@ -1066,22 +1069,24 @@ def abandonar(
     agora = _agora(agora)
     texto = motivo.strip()
     if not texto:
-        raise ErroPonte(
+        raise ErroBifrost(
             "abandon needs a reason: say why the phase leaves the plan",
             codigo="DROP_REASON_REQUIRED",
         )
     with transacao(con):
         f = _fase(con, fase_id)
         if f["merged_sha"]:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"phase '{fase_id}' is already merged: it cannot be dropped",
                 codigo="PHASE_ALREADY_MERGED",
             )
         st = status_da_fase(con, fase_id, agora)
         if st == "DROPPED":
-            raise ErroPonte(f"phase '{fase_id}' is already DROPPED", codigo="PHASE_ALREADY_DROPPED")
+            raise ErroBifrost(
+                f"phase '{fase_id}' is already DROPPED", codigo="PHASE_ALREADY_DROPPED"
+            )
         if st in ("IN_PROGRESS", "IN_REVIEW", "APPROVED"):
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"phase '{fase_id}' is {st}: someone is working on it or the owner has not "
                 "decided yet; drop it only after its review is decided and it is sent back",
                 codigo="PHASE_IN_USE",
@@ -1095,7 +1100,7 @@ def abandonar(
             if status_da_fase(con, r["to_id"], agora) not in ("MERGED", "DROPPED")
         ]
         if dependentes:
-            raise ErroPonte(
+            raise ErroBifrost(
                 f"phase '{fase_id}' is a dependency of {', '.join(dependentes)} (not merged nor "
                 "dropped): remove that dependency from the plan first",
                 codigo="PHASE_HAS_DEPENDENTS",
@@ -1143,7 +1148,7 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
 def mark_merged(
     con: sqlite3.Connection, repo: Path, fase_id: str, sha: str, *, fetch: bool = True
 ) -> None:
-    """Marks the phase as merged (phases that entered the base before ponte existed). The SHA only
+    """Marks the phase as merged (phases that entered the base before bifrost existed). The SHA only
     counts if it is an ancestor of the phase's base: the same test as `submit_review(merged)`."""
     f = _fase(con, fase_id)
     _verificar_merge(repo, f["base_branch"], sha, fetch)
@@ -1195,16 +1200,18 @@ def semear(
     for f in fases:
         extras = set(f) - _CAMPOS_SEED
         if extras:
-            raise ErroPonte(f"phase '{f['id']}' has unknown field: {', '.join(sorted(extras))}")
+            raise ErroBifrost(f"phase '{f['id']}' has unknown field: {', '.join(sorted(extras))}")
         for b in f.get("blocked_by", []):
             if b not in por_id:
-                raise ErroPonte(f"phase '{f['id']}' depends on '{b}', which is not in the seed")
+                raise ErroBifrost(f"phase '{f['id']}' depends on '{b}', which is not in the seed")
     feitas: list[str] = []
     pendentes = list(fases)
     while pendentes:
         prontas = [f for f in pendentes if all(b in feitas for b in f.get("blocked_by", []))]
         if not prontas:
-            raise ErroPonte("cycle among the seed phases: " + ", ".join(f["id"] for f in pendentes))
+            raise ErroBifrost(
+                "cycle among the seed phases: " + ", ".join(f["id"] for f in pendentes)
+            )
         for f in prontas:
             dados = {k: v for k, v in f.items() if k not in ("merged_sha", "id")}
             upsert_phase(con, f["id"], **dados)
@@ -1229,7 +1236,7 @@ def _evento(
     agora: float | None = None,
     **dados: Any,
 ) -> None:
-    """Records a fact for `ponte watch` and for auditing. Never read back by the rules."""
+    """Records a fact for `bifrost watch` and for auditing. Never read back by the rules."""
     con.execute(
         "INSERT INTO events (ts, kind, agent, ref, data) VALUES (?,?,?,?,?)",
         (_agora(agora), kind, agent, ref, json.dumps(dados, ensure_ascii=False)),

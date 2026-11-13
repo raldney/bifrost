@@ -1,11 +1,11 @@
-"""`ponte abandon`: a phase dropped from the plan for good (status DROPPED)."""
+"""`bifrost abandon`: a phase dropped from the plan for good (status DROPPED)."""
 
 import json
 
 import pytest
 
-from ponte import cli, core, estado, plano
-from ponte.core import ErroPonte
+from bifrost import cli, core, estado, plano
+from bifrost.core import ErroBifrost
 from tests.conftest import fase
 from tests.test_core import T0, entregar, ids
 
@@ -24,7 +24,7 @@ def _dropped(con, fid):
 @pytest.mark.parametrize("motivo", ["", "   \n\t"])
 def test_motivo_vazio_ou_so_espacos_e_recusado(con, motivo):
     fase(con, "a")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.abandonar(con, "a", motivo, agora=T0)
     assert e.value.codigo == "DROP_REASON_REQUIRED"
     assert _dropped(con, "a")["dropped_at"] is None
@@ -33,7 +33,7 @@ def test_motivo_vazio_ou_so_espacos_e_recusado(con, motivo):
 def test_fase_mesclada_e_recusada(con):
     fase(con, "a")
     con.execute("UPDATE phases SET merged_sha='abc123' WHERE id='a'")
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.abandonar(con, "a", "motivo", agora=T0)
     assert e.value.codigo == "PHASE_ALREADY_MERGED"
 
@@ -41,14 +41,14 @@ def test_fase_mesclada_e_recusada(con):
 def test_fase_ja_dropped_e_recusada(con):
     fase(con, "a")
     core.abandonar(con, "a", "primeiro motivo", agora=T0)
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.abandonar(con, "a", "outro motivo", agora=T0)
     assert e.value.codigo == "PHASE_ALREADY_DROPPED"
     assert _dropped(con, "a")["dropped_reason"] == "primeiro motivo"
 
 
 def test_fase_inexistente_e_recusada(con):
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.abandonar(con, "nao-existe", "motivo", agora=T0)
     assert e.value.codigo == "PHASE_NOT_FOUND"
 
@@ -64,7 +64,7 @@ def test_em_andamento_em_revisao_ou_aprovada_e_recusada(con, repo, etapa):
             core.claim_review(con, "c1", r["review"], T0)
             core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
     assert core.status_da_fase(con, "a", T0) == etapa
-    with pytest.raises(ErroPonte, match=etapa) as e:
+    with pytest.raises(ErroBifrost, match=etapa) as e:
         core.abandonar(con, "a", "motivo", agora=T0)
     assert e.value.codigo == "PHASE_IN_USE"
     assert _dropped(con, "a")["dropped_at"] is None
@@ -74,7 +74,7 @@ def test_dependente_vivo_bloqueia_e_lista_quem(con):
     fase(con, "a")
     fase(con, "b", blocked_by=["a"])
     fase(con, "c", blocked_by=["a"])
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.abandonar(con, "a", "motivo", agora=T0)
     assert e.value.codigo == "PHASE_HAS_DEPENDENTS"
     assert "b" in str(e.value) and "c" in str(e.value)
@@ -137,7 +137,7 @@ def test_dropped_some_do_ready_work_e_nao_pode_iniciar(con, repo):
     fase(con, "b")
     core.abandonar(con, "a", "fora", agora=T0)
     assert ids(core.ready_work(con, "g1", T0)) == ["b"]
-    with pytest.raises(ErroPonte, match="DROPPED") as e:
+    with pytest.raises(ErroBifrost, match="DROPPED") as e:
         core.start_phase(con, repo, "g1", "a", agora=T0)
     assert e.value.codigo == "PHASE_STATUS_INVALID"
 
@@ -286,7 +286,7 @@ def test_cli_abandon_imprime_json_e_recusa_com_codigo_1(repo, tmp_path, capsys):
     }  # fmt: skip
     assert cli.main([*base, "abandon", "a", "--reason", "de novo"]) == 1
     erro = capsys.readouterr().err
-    assert erro.startswith("ponte: ") and "DROPPED" in erro
+    assert erro.startswith("bifrost: ") and "DROPPED" in erro
     assert cli.main([*base, "status"]) == 0
     assert json.loads(capsys.readouterr().out)["fases"][0]["status"] == "DROPPED"
 
@@ -301,7 +301,7 @@ def test_request_review_de_fase_dropped_e_recusado(con, repo):
     )  # fmt: skip
     core.abandonar(con, "a", "saiu do plano", agora=T0)
     reviews = con.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
-    with pytest.raises(ErroPonte) as e:
+    with pytest.raises(ErroBifrost) as e:
         core.request_review(con, wt, "g1", "resumo", "make check: ok", agora=T0)
     assert e.value.codigo == "PHASE_DROPPED"
     assert con.execute("SELECT COUNT(*) FROM reviews").fetchone()[0] == reviews

@@ -10,7 +10,7 @@ from pathlib import Path
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-from ponte import core
+from bifrost import core
 
 T0 = 1_000_000.0
 RAIZ = Path(__file__).resolve().parent.parent
@@ -127,10 +127,10 @@ def test_servidor_aloca_o_numero_e_exporta_o_nome_da_sessao(repo, tmp_path):
     db = tmp_path / "s.db"
     con = core.abrir(db)
     core.agent_connect(con, "claude-1", pid=os.getpid(), agora=None)  # outra sessão, viva
-    env = {"PONTE_REPO": str(repo), "PONTE_DB": str(db), "PONTE_AGENT": "claude-1",
-           "PONTE_CLIENT": "teste"}  # fmt: skip
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "claude-1",
+           "BIFROST_CLIENT": "teste"}  # fmt: skip
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env=env, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
 
     async def roteiro():

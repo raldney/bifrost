@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from ponte import cli, core
-from ponte.config import Config
+from bifrost import cli, core
+from bifrost.config import Config
 from tests.conftest import commitar, git, mesclar
 
 T0 = 1_000_000.0
@@ -67,7 +67,7 @@ def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypa
 
 
 def test_parser_exige_repo(monkeypatch, tmp_path):
-    monkeypatch.delenv("PONTE_REPO", raising=False)
+    monkeypatch.delenv("BIFROST_REPO", raising=False)
     monkeypatch.chdir(tmp_path)  # fora de qualquer repositório git
     assert cli.main(["--db", str(tmp_path / "s.db"), "status"]) == 1
 
@@ -196,8 +196,8 @@ def test_merge_nao_critico_com_terminal_e_id_certo_roda_o_script_com_a_variavel(
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
-    monkeypatch.delenv("PONTE_MERGE_CONFIRMADO", raising=False)
-    script.write_text(f'#!/bin/sh\necho "$PONTE_MERGE_CONFIRMADO" > {rastro}\n')
+    monkeypatch.delenv("BIFROST_MERGE_CONFIRMADO", raising=False)
+    script.write_text(f'#!/bin/sh\necho "$BIFROST_MERGE_CONFIRMADO" > {rastro}\n')
     assert _merge(repo, db, script) == 0
     con = core.abrir(db)
     review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
@@ -241,7 +241,7 @@ def test_merge_grava_evento_merge_confirmed_so_no_caso_certo(repo, tmp_path, mon
 def test_recusa_sem_terminal_leva_o_codigo_estavel_merge_needs_owner(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
     con = core.abrir(tmp_path / "s.db")
-    with pytest.raises(core.ErroPonte) as e:
+    with pytest.raises(core.ErroBifrost) as e:
         cli._confirmar_ok_humano(con, 1, codigo="MERGE_NEEDS_OWNER")  # pyright: ignore[reportPrivateUsage]
     assert e.value.codigo == "MERGE_NEEDS_OWNER"
 
@@ -249,10 +249,10 @@ def test_recusa_sem_terminal_leva_o_codigo_estavel_merge_needs_owner(tmp_path, m
 def test_merge_passa_fase_branch_e_base_do_banco_ao_script_por_ambiente(
     repo, tmp_path, monkeypatch
 ):
-    """Branch que o script não consegue deduzir do sufixo: ele lê PONTE_* e não adivinha."""
+    """Branch que o script não consegue deduzir do sufixo: ele lê BIFROST_* e não adivinha."""
     db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
     script.write_text(
-        f'#!/bin/sh\necho "$1|$2|$PONTE_FASE|$PONTE_BRANCH|$PONTE_BASE_BRANCH" > {rastro}\n'
+        f'#!/bin/sh\necho "$1|$2|$BIFROST_FASE|$BIFROST_BRANCH|$BIFROST_BASE_BRANCH" > {rastro}\n'
     )
     con = core.abrir(db)
     con.execute("UPDATE phases SET branch='feat/cancel-1-1-perfect' WHERE id='a'")

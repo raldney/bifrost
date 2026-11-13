@@ -1,7 +1,7 @@
 """Durable project memory: short facts that hold for the next sessions (`remember`/`prime`).
 
-ponte's database is local; for the memory to survive on another computer it is mirrored in a JSONL
-versioned in the repository (`.ponte/memoria.jsonl`). Each fact has a content-based id (the same
+bifrost's database is local; for the memory to survive on another computer it is mirrored in a JSONL
+versioned in the repository (`.bifrost/memoria.jsonl`). Each fact has a content-based id (the same
 fact said twice is just one) and, when two copies are merged, the most recent edit wins. Deleting
 leaves a tombstone, so the removal reaches the other machine too.
 """
@@ -13,9 +13,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ponte import core
+from bifrost import core
 
-ARQUIVO = Path(".ponte") / "memoria.jsonl"
+ARQUIVO = Path(".bifrost") / "memoria.jsonl"
 _ESQUEMA = """
 CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY, text TEXT NOT NULL, tag TEXT, author TEXT,
@@ -39,7 +39,7 @@ def lembrar(
     """Stores a fact (or reactivates the same deleted fact). Returns the id."""
     texto = texto.strip()
     if not texto:
-        raise core.ErroPonte("the fact is empty")
+        raise core.ErroBifrost("the fact is empty")
     _abrir(con)
     mid = _id(texto)
     t = time.time() if agora is None else agora
@@ -59,7 +59,7 @@ def esquecer(con: sqlite3.Connection, mid: str, agora: float | None = None) -> N
         "UPDATE memories SET deleted=1, updated_at=? WHERE id=? AND deleted=0", (t, mid)
     ).rowcount
     if not n:
-        raise core.ErroPonte(f"there is no fact '{mid}'")
+        raise core.ErroBifrost(f"there is no fact '{mid}'")
 
 
 def fatos(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -96,7 +96,7 @@ def importar(con: sqlite3.Connection, arquivo: Path) -> int:
             args = (d["id"], d["text"], d.get("tag"), d.get("author"),
                     float(d["updated_at"]), int(bool(d.get("deleted"))))  # fmt: skip
         except (ValueError, KeyError, TypeError) as e:
-            raise core.ErroPonte(f"{arquivo.name}:{n}: invalid line ({e})") from e
+            raise core.ErroBifrost(f"{arquivo.name}:{n}: invalid line ({e})") from e
         cur = con.execute(
             "INSERT INTO memories(id, text, tag, author, updated_at, deleted) VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(id) DO UPDATE SET text=excluded.text, tag=excluded.tag, "
@@ -126,7 +126,7 @@ def prime(con: sqlite3.Connection, repo: Path) -> str:
             linhas += ["", f"## {atual or 'general'}"]
         linhas.append(f"- {f['text']} (`{f['id']}`)")
     if len(linhas) == 2:
-        linhas.append('_No facts stored yet (`ponte remember "..."`)._')
+        linhas.append('_No facts stored yet (`bifrost remember "..."`)._')
     st = core.status(con)
     linhas += ["", "## Queue", f"- merged: {st['mescladas']}"]
     return "\n".join(linhas)

@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from ponte import core
-from ponte.erros import ErroPonte
+from bifrost import core
+from bifrost.erros import ErroBifrost
 from tests.conftest import commitar
 from tests.test_server import conversar
 from tests.test_server import fase as fase_dict
@@ -77,9 +77,9 @@ def test_valor_fora_do_enum_continua_com_a_mensagem_do_core(repo, tmp_path):
 # ── códigos de erro estáveis ──────────────────────────────────────────────────────────────
 
 
-def test_erro_ponte_tem_codigo_e_a_mensagem_continua_igual():
-    assert str(ErroPonte("x")) == "x" and ErroPonte("x").codigo == "PONTE_ERROR"
-    e = ErroPonte("y", codigo="PHASE_BLOCKED")
+def test_erro_bifrost_tem_codigo_e_a_mensagem_continua_igual():
+    assert str(ErroBifrost("x")) == "x" and ErroBifrost("x").codigo == "BIFROST_ERROR"
+    e = ErroBifrost("y", codigo="PHASE_BLOCKED")
     assert str(e) == "y" and e.codigo == "PHASE_BLOCKED"
 
 
@@ -92,8 +92,8 @@ def _banco(repo, tmp_path, *fases):
 
 
 def _config(repo: Path, texto: str) -> None:
-    (repo / ".ponte").mkdir(exist_ok=True)
-    (repo / ".ponte" / "config.toml").write_text(texto)
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(texto)
 
 
 def _chamar(repo, db, agent, ferramenta, args):
@@ -220,7 +220,7 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
     from tests.test_server import RAIZ
 
     params = StdioServerParameters(
-        command=sys.executable, args=["-m", "ponte.server"], env={"PONTE_DB": "x"}, cwd=RAIZ
+        command=sys.executable, args=["-m", "bifrost.server"], env={"BIFROST_DB": "x"}, cwd=RAIZ
     )
 
     async def rodar():
@@ -228,7 +228,7 @@ def test_codigo_ambiente_sem_repo_e_agente(tmp_path):
             await s.initialize()
             return await s.call_tool("status", {})
 
-    _recusou(asyncio.run(rodar()), "ENVIRONMENT_NOT_CONFIGURED", "PONTE_REPO and PONTE_AGENT")
+    _recusou(asyncio.run(rodar()), "ENVIRONMENT_NOT_CONFIGURED", "BIFROST_REPO and BIFROST_AGENT")
 
 
 # ── prompt e resources somente leitura ────────────────────────────────────────────────────
@@ -257,15 +257,17 @@ def test_status_fila_e_ficha_como_resources(repo, tmp_path):
         modelos = {t.uri_template for t in (await s.list_resource_templates()).resource_templates}
         lido = {
             u: json.loads((await s.read_resource(u)).contents[0].text)
-            for u in ("ponte://status", "ponte://queue", "ponte://phase/b")
+            for u in ("bifrost://status", "bifrost://queue", "bifrost://phase/b")
         }
         return uris, modelos, lido
 
     uris, modelos, lido = conversar(repo, db, "g1", roteiro)
-    assert uris == {"ponte://status", "ponte://queue"} and modelos == {"ponte://phase/{phase_id}"}
-    assert lido["ponte://status"]["mescladas"] == "0/2"
-    assert [x["fase"] for x in lido["ponte://queue"]["fila"]] == ["a"]
-    b = lido["ponte://phase/b"]
+    assert uris == {"bifrost://status", "bifrost://queue"} and modelos == {
+        "bifrost://phase/{phase_id}"
+    }
+    assert lido["bifrost://status"]["mescladas"] == "0/2"
+    assert [x["fase"] for x in lido["bifrost://queue"]["fila"]] == ["a"]
+    b = lido["bifrost://phase/b"]
     assert b["status"] == "OPEN" and b["bloqueada_por"] == ["a"] and b["instructions"] == "faça"
 
 
@@ -274,7 +276,7 @@ def test_resource_de_fase_inexistente_e_recusado_sem_gravar_nada(repo, tmp_path)
 
     async def roteiro(s):
         try:
-            await s.read_resource("ponte://phase/zzz")
+            await s.read_resource("bifrost://phase/zzz")
         except Exception as e:
             erro = str(e)
         else:
@@ -315,12 +317,12 @@ def test_chave_extra_do_aviso_de_servidor_desatualizado_continua_no_retorno(
 ):
     import asyncio
 
-    from ponte import server
+    from bifrost import server
 
     db = _banco(repo, tmp_path, fase_dict("a"))
-    monkeypatch.setenv("PONTE_REPO", str(repo))
-    monkeypatch.setenv("PONTE_DB", str(db))
-    monkeypatch.setenv("PONTE_AGENT", "g1")
+    monkeypatch.setenv("BIFROST_REPO", str(repo))
+    monkeypatch.setenv("BIFROST_DB", str(db))
+    monkeypatch.setenv("BIFROST_AGENT", "g1")
     monkeypatch.setattr(server, "_codigo_mudou", lambda: True)
     r = asyncio.run(server.criar_servidor().call_tool("status", {}))
     assert r.structured_content is not None

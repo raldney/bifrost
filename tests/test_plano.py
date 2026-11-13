@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from ponte import cli, core, plano
-from ponte.config import Config
-from ponte.core import ErroPonte
+from bifrost import cli, core, plano
+from bifrost.config import Config
+from bifrost.core import ErroBifrost
 
 
 def ficha(dir_: Path, nome: str, **meta) -> Path:
@@ -56,13 +56,13 @@ def test_arquivo_sem_front_matter_nao_e_unidade(tmp_path):
 def test_front_matter_invalido_diz_o_que_esta_errado(tmp_path, conteudo, msg):
     arq = tmp_path / "ut-z.md"
     arq.write_text(conteudo)
-    with pytest.raises(ErroPonte, match=msg):
+    with pytest.raises(ErroBifrost, match=msg):
         plano.ler_ficha(arq)
 
 
 def test_id_repetido_e_recusado(docs):
     ficha(docs, "dup", id='"pjc-1.4"', titulo='"Outra"')
-    with pytest.raises(ErroPonte, match=r"duplicate id: pjc-1\.4"):
+    with pytest.raises(ErroBifrost, match=r"duplicate id: pjc-1\.4"):
         plano.ler_fichas(docs)
 
 
@@ -100,7 +100,7 @@ def test_editar_a_ficha_muda_a_fila(con, repo, docs):
 
 def test_dependencia_fora_das_fichas_e_erro(con, repo, docs):
     ficha(docs, "7", id='"pjc-7"', titulo='"X"', depende_de='["pjc-nao-existe"]')
-    with pytest.raises(ErroPonte, match=r"depends on 'pjc-nao-existe'"):
+    with pytest.raises(ErroBifrost, match=r"depends on 'pjc-nao-existe'"):
         plano.sincronizar(con, repo, plano.ler_fichas(docs), base_branch="integ", plano="p.md")
 
 
@@ -151,7 +151,7 @@ def test_gravar_tabela_troca_so_o_que_esta_entre_os_marcadores(tmp_path):
 def test_gravar_tabela_sem_marcadores_diz_o_que_falta(tmp_path):
     md = tmp_path / "plano.md"
     md.write_text("# Plano sem fila\n")
-    with pytest.raises(ErroPonte, match="are missing"):
+    with pytest.raises(ErroBifrost, match="are missing"):
         plano.gravar_tabela(md, "x")
 
 
@@ -215,7 +215,7 @@ def test_absorcao_mutua_e_erro(docs, tmp_path):
     s.mkdir()
     spec(s, "1.4", id='"pjc-1.4"', titulo='"A"', absorve='["pjc-9"]')
     spec(s, "9", id='"pjc-9"', titulo='"B"', absorve='["pjc-1.4"]')
-    with pytest.raises(ErroPonte, match="absorb each other"):
+    with pytest.raises(ErroBifrost, match="absorb each other"):
         plano.ler_fichas(docs, s)
 
 
@@ -353,7 +353,7 @@ def test_fila_identica_nas_duas_grafias(con, repo, tmp_path):
 def test_campo_nas_duas_grafias_e_erro(tmp_path):
     arq = tmp_path / "ut-x.md"
     arq.write_text('+++\nid = "a"\ntitle = "t"\ntitulo = "t"\n+++\n')
-    with pytest.raises(ErroPonte, match=r"duplicate field: title and titulo"):
+    with pytest.raises(ErroBifrost, match=r"duplicate field: title and titulo"):
         plano.ler_ficha(arq)
 
 

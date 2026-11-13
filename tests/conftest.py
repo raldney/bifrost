@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from ponte import core
+from bifrost import core
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -26,7 +26,8 @@ def commitar(cwd: Path, nome: str, conteudo: str = "x\n", msg: str = "mudança")
 def _casa_isolada(tmp_path_factory, monkeypatch):
     """Nenhum teste escreve na configuração real dos clientes (~/.gemini, ~/.codex, ~/.config).
 
-    Já aconteceu: `ponte connect` rodado por um teste gravou um caminho de /tmp no registro real."""
+    Já aconteceu: `bifrost connect` rodado por um teste gravou um caminho de /tmp no
+    registro real."""
     real = Path.home()
     casa = tmp_path_factory.mktemp("casa")
     # o `uv` precisa achar o cache e os Pythons de verdade para subir o servidor MCP
@@ -38,8 +39,8 @@ def _casa_isolada(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(casa))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(casa / ".config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(casa / ".local" / "state"))
-    monkeypatch.setenv("PONTE_SILENCIO", "1")
-    monkeypatch.setenv("PONTE_OPENCODE_CONFIG", str(casa / "opencode.json"))
+    monkeypatch.setenv("BIFROST_SILENCIO", "1")
+    monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(casa / "opencode.json"))
 
 
 @pytest.fixture

@@ -1,9 +1,9 @@
-"""`ponte docs check`: validates plans, units, specs, decisions and runbooks by `kind`.
+"""`bifrost docs check`: validates plans, units, specs, decisions and runbooks by `kind`.
 
-Read-only. It knows no project: where each kind lives comes from `[docs]` in `.ponte/config.toml`.
+Read-only. It knows no project: where each kind lives comes from `[docs]` in `.bifrost/config.toml`.
 The lifecycle `status` is declared by the owner; progress (how many units are merged) is never
-typed, it comes from ponte's state and git. An ERROR is a document ponte cannot trust; a WARNING is
-something that ages or drifts (`--strict` makes warnings fail too).
+typed, it comes from bifrost's state and git. An ERROR is a document bifrost cannot trust; a
+WARNING is something that ages or drifts (`--strict` makes warnings fail too).
 """
 
 import fnmatch
@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from ponte import config as configuracao
-from ponte import frontmatter, plano
-from ponte.erros import ErroPonte
-from ponte.specs import ciclos, lista_de_textos
+from bifrost import config as configuracao
+from bifrost import frontmatter, plano
+from bifrost.erros import ErroBifrost
+from bifrost.specs import ciclos, lista_de_textos
 
 KINDS = ("plan", "unit", "spec", "decision", "runbook", "session")
 _CICLO_DE_VIDA = ("draft", "active", "done", "abandoned", "archived")
@@ -144,7 +144,7 @@ def _expandir(caminhos: Sequence[Path]) -> list[Path]:
     saida: list[Path] = []
     for c in caminhos:
         if not c.exists():
-            raise ErroPonte(f"path {c} does not exist")
+            raise ErroBifrost(f"path {c} does not exist")
         saida += sorted(c.rglob("*.md")) if c.is_dir() else [c]
     return [p.resolve() for p in saida]
 
@@ -353,7 +353,7 @@ def _mescladas(docs: list[_Doc], mescladas: Collection[str], achados: _Achados) 
         if d.id in mescladas and isinstance(status, str) and status in _ABERTOS:
             achados.aviso(
                 d, "status", "merged",
-                f"status is '{status}' but the phase {d.id} is already merged in ponte",
+                f"status is '{status}' but the phase {d.id} is already merged in bifrost",
             )  # fmt: skip
 
 
@@ -399,7 +399,7 @@ def verificar(
 ) -> Relatorio:
     """Checks the documents. Without `caminhos`, every document the `[docs]` globs find; with
     them, only those are reported (the others still count as known ids for references).
-    `mescladas`: ids of the phases already merged in ponte's state."""
+    `mescladas`: ids of the phases already merged in bifrost's state."""
     repo = repo.resolve()
     cfg = configuracao.carregar(repo)
     kinds = _descobrir(repo, cfg)

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ponte import cli, core, plano
+from bifrost import cli, core, plano
 from tests.conftest import commitar
 from tests.test_plano import ficha
 from tests.test_server import conversar, dados
