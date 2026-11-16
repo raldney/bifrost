@@ -4,220 +4,231 @@ import pytest
 
 from bifrost import cli, core
 from bifrost.config import Config
-from tests.conftest import commitar, git, mesclar
+from tests.conftest import commit_file, git, merge_
 
 T0 = 1_000_000.0
 
 
-def rodar(repo, db, *args):
+def run(repo, db, *args):
     return cli.main(["--repo", str(repo), "--db", str(db), *args])
 
 
-def seed_json(tmp_path, fases):
-    arq = tmp_path / "seed.json"
-    arq.write_text(json.dumps({"fases": fases}))
-    return str(arq)
+def seed_json(tmp_path, phases):
+    file_path = tmp_path / "seed.json"
+    file_path.write_text(json.dumps({"phases": phases}))
+    return str(file_path)
 
 
-def fase(fid, **kw):
-    return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": fid,
+def phase(phase_id, **kw):
+    return {"id": phase_id, "plan": "t", "phase": phase_id, "slug": phase_id, "title": phase_id,
             "instructions": "x", "base_branch": "integ", "touches": ["**"], **kw}  # fmt: skip
 
 
-def test_seed_status_e_export(repo, tmp_path, capsys):
+def test_seed_status_and_export(repo, tmp_path, capsys):
     db = tmp_path / "s.db"
     sha = git(repo, "rev-parse", "origin/integ")
-    arq = seed_json(tmp_path, [fase("a", merged_sha=sha), fase("b", blocked_by=["a"])])
-    assert rodar(repo, db, "seed", arq) == 0
-    assert json.loads(capsys.readouterr().out)["mescladas_verificadas"] == ["a"]
-    assert rodar(repo, db, "status") == 0
-    assert json.loads(capsys.readouterr().out)["mescladas"] == "1/2"
-    saida = tmp_path / "grafo.jsonl"
-    assert rodar(repo, db, "export", "--out", str(saida)) == 0
-    assert [json.loads(x)["id"] for x in saida.read_text().splitlines()] == ["a", "b"]
+    file_path = seed_json(tmp_path, [phase("a", merged_sha=sha), phase("b", blocked_by=["a"])])
+    assert run(repo, db, "seed", file_path) == 0
+    assert json.loads(capsys.readouterr().out)["merged_verified"] == ["a"]
+    assert run(repo, db, "status") == 0
+    assert json.loads(capsys.readouterr().out)["merged"] == "1/2"
+    output = tmp_path / "grafo.jsonl"
+    assert run(repo, db, "export", "--out", str(output)) == 0
+    assert [json.loads(x)["id"] for x in output.read_text().splitlines()] == ["a", "b"]
 
 
-def test_erro_vira_codigo_1_e_mensagem_no_stderr(repo, tmp_path, capsys):
-    arq = seed_json(tmp_path, [fase("a", blocked_by=["z"])])
-    assert rodar(repo, tmp_path / "s.db", "seed", arq) == 1
+def test_error_exits_1_with_message_in_stderr(repo, tmp_path, capsys):
+    file_path = seed_json(tmp_path, [phase("a", blocked_by=["z"])])
+    assert run(repo, tmp_path / "s.db", "seed", file_path) == 1
     assert "depends on 'z'" in capsys.readouterr().err
 
 
-def test_so_a_cli_da_o_user_ok_do_merge_critico(repo, tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_only_cli_user_ok_allows_critical_merge(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a")])
-    d = core.start_phase(con, repo, "g1", "a", agora=T0)
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a")])
+    d = core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
-    commitar(wt, "Dockerfile")
+    commit_file(wt, "Dockerfile")
     r = core.request_review(
-        con, wt, "g1", "r", "ok", agora=T0, config=Config(criticos=("Dockerfile",))
+        con, wt, "g1", "r", "ok", now=T0, config=Config(critical_paths=("Dockerfile",))
     )
-    assert d["fase"] == "a" and r["criticidade"] == "critica"
-    mesclar(repo, "feat/t-a")
+    assert d["phase"] == "a" and r["criticality"] == "critical"
+    merge_(repo, "feat/t-a")
     con.close()
-    assert rodar(repo, db, "claim", str(r["review"]), "--agent", "c1") == 0
+    assert run(repo, db, "claim", str(r["review"]), "--agent", "c1") == 0
     capsys.readouterr()
     sub = ["submit", str(r["review"]), "--agent", "c1", "--verdict", "merged"]
-    assert rodar(repo, db, *sub) == 1 and "user_ok" in capsys.readouterr().err
-    assert rodar(repo, db, *sub, "--user-ok") == 0
-    assert json.loads(capsys.readouterr().out)["veredito"] == "merged"
+    assert run(repo, db, *sub) == 1 and "user_ok" in capsys.readouterr().err
+    assert run(repo, db, *sub, "--user-ok") == 0
+    assert json.loads(capsys.readouterr().out)["verdict"] == "merged"
 
 
-def test_parser_exige_repo(monkeypatch, tmp_path):
+def test_parser_requires_repo(monkeypatch, tmp_path):
     monkeypatch.delenv("BIFROST_REPO", raising=False)
-    monkeypatch.chdir(tmp_path)  # fora de qualquer repositório git
+    monkeypatch.chdir(tmp_path)  # outside any git repository
     assert cli.main(["--db", str(tmp_path / "s.db"), "status"]) == 1
 
 
-@pytest.mark.parametrize("comando", ["status", "pending"])
-def test_comandos_de_leitura_em_banco_vazio(repo, tmp_path, comando, capsys):
-    assert rodar(repo, tmp_path / "s.db", comando) == 0
-    assert capsys.readouterr().out.strip() in ("[]", '{\n  "mescladas": "0/0",\n  "fases": []\n}')
+@pytest.mark.parametrize("command", ["status", "pending"])
+def test_read_commands_on_empty_db(repo, tmp_path, command, capsys):
+    assert run(repo, tmp_path / "s.db", command) == 0
+    assert capsys.readouterr().out.strip() in ("[]", '{\n  "merged": "0/0",\n  "phases": []\n}')
 
 
-def montar_review_critico(repo, tmp_path):
+def build_review_critical(repo, tmp_path):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a")])
-    core.start_phase(con, repo, "g1", "a", agora=T0)
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a")])
+    core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
-    commitar(wt, "Dockerfile")
-    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0)
-    mesclar(repo, "feat/t-a")
+    commit_file(wt, "Dockerfile")
+    r = core.request_review(con, wt, "g1", "r", "ok", now=T0)
+    merge_(repo, "feat/t-a")
     core.claim_review(con, "c1", r["review"], T0)
     con.execute("UPDATE reviews SET claim_until=? WHERE id=?", (9e12, r["review"]))
     con.close()
     return db, r["review"]
 
 
-def test_user_ok_sem_terminal_interativo_e_recusado(repo, tmp_path, capsys, monkeypatch):
-    db, review = montar_review_critico(repo, tmp_path)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+def test_user_ok_without_interactive_terminal_is_refused(repo, tmp_path, capsys, monkeypatch):
+    db, review = build_review_critical(repo, tmp_path)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
-    assert rodar(repo, db, *args) == 1
+    assert run(repo, db, *args) == 1
     assert "interactive terminal" in capsys.readouterr().err
-    con = core.abrir(db)
-    assert core.status_da_fase(con, "a", 9e11) != "MERGED"
+    con = core.open_db(db)
+    assert core.phase_status(con, "a", 9e11) != "MERGED"
 
 
-def test_user_ok_com_confirmacao_errada_nao_grava(repo, tmp_path, capsys, monkeypatch):
-    db, review = montar_review_critico(repo, tmp_path)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_user_ok_with_wrong_confirmation_writes_nothing(repo, tmp_path, capsys, monkeypatch):
+    db, review = build_review_critical(repo, tmp_path)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     args = ["submit", str(review), "--agent", "c1", "--verdict", "merged", "--user-ok"]
-    assert rodar(repo, db, *args) == 1
+    assert run(repo, db, *args) == 1
     assert "not confirmed" in capsys.readouterr().err
 
 
-def montar_fase_aprovada(repo, tmp_path, *, critica):
-    """Fase APPROVED e já mesclada, com um integrar.sh falso que deixa um rastro."""
+def build_phase_approved(repo, tmp_path, *, critical):
+    """APPROVED phase already merged, with a fake integrar.sh that leaves a trail."""
     db = tmp_path / "m.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a")])
-    core.start_phase(con, repo, "g1", "a", agora=T0)
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a")])
+    core.start_phase(con, repo, "g1", "a", now=T0)
     wt = repo / ".claude/worktrees/feat-t-a"
-    commitar(wt, "Dockerfile" if critica else "a.txt")
-    cfg = Config(criticos=("Dockerfile",))
-    r = core.request_review(con, wt, "g1", "r", "ok", agora=T0, config=cfg)
+    commit_file(wt, "Dockerfile" if critical else "a.txt")
+    cfg = Config(critical_paths=("Dockerfile",))
+    r = core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)
     core.claim_review(con, "c1", r["review"], T0)
-    core.submit_review(con, repo, "c1", r["review"], "approved", agora=T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
     con.close()
-    rastro = tmp_path / "rastro"
+    trail = tmp_path / "rastro"
     script = tmp_path / "integrar.sh"
-    script.write_text(f'#!/bin/sh\necho "$1 $2" > {rastro}\n')
+    script.write_text(f'#!/bin/sh\necho "$1 $2" > {trail}\n')
     script.chmod(0o755)
-    return db, script, rastro
+    return db, script, trail
 
 
 def _merge(repo, db, script, *extra):
-    return rodar(repo, db, "merge", "a", "--script", str(script), *extra)
+    return run(repo, db, "merge", "a", "--script", str(script), *extra)
 
 
-def test_merge_critico_sem_terminal_e_recusado(repo, tmp_path, capsys, monkeypatch):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+def test_critical_merge_without_terminal_is_refused(repo, tmp_path, capsys, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
     assert _merge(repo, db, script, "--user-ok") == 1
     assert "interactive terminal" in capsys.readouterr().err
-    assert not rastro.exists()
+    assert not trail.exists()
 
 
-def test_merge_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_critical_merge_with_wrong_id_is_refused(repo, tmp_path, capsys, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     assert _merge(repo, db, script, "--user-ok") == 1
     assert "not confirmed" in capsys.readouterr().err
-    assert not rastro.exists()
+    assert not trail.exists()
 
 
-def test_merge_critico_com_terminal_e_id_certo_roda_o_script(repo, tmp_path, monkeypatch):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_critical_merge_with_terminal_and_right_id_runs_script(repo, tmp_path, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert _merge(repo, db, script, "--user-ok") == 0
-    assert rastro.exists()
+    assert trail.exists()
 
 
-def test_merge_critico_sem_user_ok_e_recusado(repo, tmp_path, capsys, monkeypatch):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_critical_merge_without_user_ok_is_refused(repo, tmp_path, capsys, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     assert _merge(repo, db, script) == 1
     assert "--user-ok" in capsys.readouterr().err
-    assert not rastro.exists()
+    assert not trail.exists()
 
 
-def test_merge_nao_critico_sem_terminal_e_recusado_com_codigo_proprio(
+def test_non_critical_merge_without_terminal_is_refused_with_own_code(
     repo, tmp_path, capsys, monkeypatch
 ):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
     assert _merge(repo, db, script) == 1
     assert "MERGE_NEEDS_OWNER" in capsys.readouterr().err
-    assert not rastro.exists()
-    assert _eventos_merge(db) == []
+    assert not trail.exists()
+    assert _events_merge(db) == []
 
 
-def test_merge_nao_critico_com_id_errado_e_recusado(repo, tmp_path, capsys, monkeypatch):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_non_critical_merge_with_wrong_id_is_refused(repo, tmp_path, capsys, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "n")
     assert _merge(repo, db, script) == 1
     assert "not confirmed" in capsys.readouterr().err
-    assert not rastro.exists()
-    assert _eventos_merge(db) == []
+    assert not trail.exists()
+    assert _events_merge(db) == []
 
 
-def test_merge_nao_critico_com_terminal_e_id_certo_roda_o_script_com_a_variavel(
-    repo, tmp_path, monkeypatch
-):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_non_critical_merge_with_right_id_runs_script_with_env(repo, tmp_path, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     monkeypatch.delenv("BIFROST_MERGE_CONFIRMADO", raising=False)
-    script.write_text(f'#!/bin/sh\necho "$BIFROST_MERGE_CONFIRMADO" > {rastro}\n')
+    script.write_text(f'#!/bin/sh\necho "$BIFROST_MERGE_CONFIRMADO" > {trail}\n')
     assert _merge(repo, db, script) == 0
-    con = core.abrir(db)
+    con = core.open_db(db)
     review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
     con.close()
-    assert rastro.read_text().strip() == f"a:{review}"
+    assert trail.read_text().strip() == f"a:{review}"
 
 
-def test_merge_critico_continua_exigindo_user_ok_alem_do_terminal(
-    repo, tmp_path, capsys, monkeypatch
-):
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=True)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_merge_script_gets_new_and_old_variable_names(repo, tmp_path, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    for name in ("BIFROST_MERGE_CONFIRMED", "BIFROST_MERGE_CONFIRMADO", "BIFROST_PHASE"):
+        monkeypatch.delenv(name, raising=False)
+    names = ("BIFROST_MERGE_CONFIRMED", "BIFROST_MERGE_CONFIRMADO", "BIFROST_PHASE", "BIFROST_FASE")
+    script.write_text("#!/bin/sh\necho " + " ".join(f'"${n}"' for n in names) + f" > {trail}\n")
+    assert _merge(repo, db, script) == 0
+    con = core.open_db(db)
+    review = con.execute("SELECT id FROM reviews WHERE phase_id='a'").fetchone()[0]
+    con.close()
+    assert trail.read_text().split() == [f"a:{review}", f"a:{review}", "a", "a"]
+
+
+def test_critical_merge_still_requires_user_ok_with_terminal(repo, tmp_path, capsys, monkeypatch):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
     assert _merge(repo, db, script) == 1
     assert "--user-ok" in capsys.readouterr().err
-    assert not rastro.exists()
+    assert not trail.exists()
 
 
-def _eventos_merge(db):
-    con = core.abrir(db)
+def _events_merge(db):
+    con = core.open_db(db)
     try:
         return con.execute(
             "SELECT agent, ref, data FROM events WHERE kind='merge_confirmed'"
@@ -226,44 +237,42 @@ def _eventos_merge(db):
         con.close()
 
 
-def test_merge_grava_evento_merge_confirmed_so_no_caso_certo(repo, tmp_path, monkeypatch):
-    db, script, _ = montar_fase_aprovada(repo, tmp_path, critica=False)
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+def test_merge_writes_confirmed_event_only_when_right(repo, tmp_path, monkeypatch):
+    db, script, _ = build_phase_approved(repo, tmp_path, critical=False)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
-    monkeypatch.setattr(cli, "_usuario_do_sistema", lambda: "dono")
+    monkeypatch.setattr(cli, "_system_user", lambda: "dono")
     assert _merge(repo, db, script) == 0
-    [(agente, ref, dados)] = _eventos_merge(db)
-    d = json.loads(dados)
-    assert (agente, ref, d["tty"]) == ("dono", "a", True)
+    [(agent, ref, data)] = _events_merge(db)
+    d = json.loads(data)
+    assert (agent, ref, d["tty"]) == ("dono", "a", True)
     assert isinstance(d["review"], int)
 
 
-def test_recusa_sem_terminal_leva_o_codigo_estavel_merge_needs_owner(tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: False)
-    con = core.abrir(tmp_path / "s.db")
-    with pytest.raises(core.ErroBifrost) as e:
-        cli._confirmar_ok_humano(con, 1, codigo="MERGE_NEEDS_OWNER")  # pyright: ignore[reportPrivateUsage]
-    assert e.value.codigo == "MERGE_NEEDS_OWNER"
+def test_refusal_without_terminal_uses_stable_code_merge_needs_owner(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    con = core.open_db(tmp_path / "s.db")
+    with pytest.raises(core.BifrostError) as e:
+        cli._confirm_human_ok(con, 1, code="MERGE_NEEDS_OWNER")  # pyright: ignore[reportPrivateUsage]
+    assert e.value.code == "MERGE_NEEDS_OWNER"
 
 
-def test_merge_passa_fase_branch_e_base_do_banco_ao_script_por_ambiente(
-    repo, tmp_path, monkeypatch
-):
-    """Branch que o script não consegue deduzir do sufixo: ele lê BIFROST_* e não adivinha."""
-    db, script, rastro = montar_fase_aprovada(repo, tmp_path, critica=False)
+def test_merge_passes_phase_branch_and_base_to_script_via_env(repo, tmp_path, monkeypatch):
+    """Branch the script cannot deduce from the suffix: it reads BIFROST_* and does not guess."""
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
     script.write_text(
-        f'#!/bin/sh\necho "$1|$2|$BIFROST_FASE|$BIFROST_BRANCH|$BIFROST_BASE_BRANCH" > {rastro}\n'
+        f'#!/bin/sh\necho "$1|$2|$BIFROST_FASE|$BIFROST_BRANCH|$BIFROST_BASE_BRANCH" > {trail}\n'
     )
-    con = core.abrir(db)
+    con = core.open_db(db)
     con.execute("UPDATE phases SET branch='feat/cancel-1-1-perfect' WHERE id='a'")
     con.commit()
     base = con.execute("SELECT base_branch FROM phases").fetchone()[0]
     con.close()
-    monkeypatch.setattr(cli, "_terminal_interativo", lambda: True)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
-    assert rodar(repo, db, "merge", "a", "--script", str(script)) == 0
-    sufixo, review, fase_id, branch, base_env = rastro.read_text().strip().split("|")
-    assert (sufixo, fase_id, branch, base_env) == (
+    assert run(repo, db, "merge", "a", "--script", str(script)) == 0
+    suffix, review, phase_id, branch, base_env = trail.read_text().strip().split("|")
+    assert (suffix, phase_id, branch, base_env) == (
         "1-1-perfect", "a", "feat/cancel-1-1-perfect", base
     )  # fmt: skip
     assert review.isdigit()

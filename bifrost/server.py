@@ -3,12 +3,13 @@
 Configured through the MCP client's environment (each agent has its own):
   BIFROST_REPO   path of the target repository (required)
   BIFROST_AGENT  agent id, for example `gemini-1` or `claude-1` (required)
-  BIFROST_DB     database path (optional; default `core.caminho_estado(repo)`)
+  BIFROST_DB     database path (optional; default `core.state_path(repo)`)
   BIFROST_ADMIN  `1` also exposes `upsert_phase` (only for whoever registers phases)
   BIFROST_CLIENT client name (optional, shown in `agents`), for example `gemini-cli`
-  BIFROST_BATIMENTO_S  seconds between heartbeats (default 20)
+  BIFROST_HEARTBEAT_S  seconds between heartbeats (default 20; the old name BIFROST_BATIMENTO_S
+                 still works)
 
-Presence: on startup the server registers the agent's session, beats every BIFROST_BATIMENTO_S and
+Presence: on startup the server registers the agent's session, beats every BIFROST_HEARTBEAT_S and
 unregisters on exit. If the process dies without saying goodbye, the session is considered lost
 (dead pid or 90 s without a signal). `bifrost watch` (CLI) follows these events.
 
@@ -34,10 +35,10 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import config, core, memoria, sync
-from bifrost.log import registrar
+from bifrost import config, core, env, memory, sync
+from bifrost.log import log
 
-INSTRUCOES = """Phase coordination between agents.
+INSTRUCTIONS = """Phase coordination between agents.
 Implementer: ready_work -> start_phase (returns worktree, branch and the `touches` scope) ->
 work only inside the scope -> commit -> request_review (summary + tests) -> inbox until the
 verdict arrives -> ack.
@@ -45,78 +46,78 @@ Reviewer: list_pending -> claim_review -> submit_review.
 No agent merges: the project owner merges and bifrost verifies it in git."""
 
 
-def _com_codigo(codigo: str, mensagem: str) -> str:
+def _with_code(code: str, message: str) -> str:
     """Tool error format: `[CODE] message`. The prefix is the only new part; the message follows
     whole and unchanged (old clients keep reading the text). SDK 2.3.0 wraps every `ToolError` in
     "Error executing tool <name>: ..." and does not let a structured field be attached to the error
     (only text `content`), which is why the code travels in the text."""
-    return f"[{codigo}] {mensagem}"
+    return f"[{code}] {message}"
 
 
 @contextmanager
-def _estado() -> Generator[tuple[Connection, Path, str]]:
-    """Opens the agent's state. `ErroBifrost` becomes `ToolError`: in MCP 2.x any other exception
+def _state() -> Generator[tuple[Connection, Path, str]]:
+    """Opens the agent's state. `BifrostError` becomes `ToolError`: in MCP 2.x any other exception
     reaches the client only as "Error executing tool", without the guard's message."""
     con: Connection | None = None
     try:
         repo, agent = os.environ.get("BIFROST_REPO"), os.environ.get("BIFROST_AGENT")
         if not repo or not agent:
-            raise core.ErroBifrost(
+            raise core.BifrostError(
                 "set BIFROST_REPO and BIFROST_AGENT in the MCP client configuration",
-                codigo="ENVIRONMENT_NOT_CONFIGURED",
+                code="ENVIRONMENT_NOT_CONFIGURED",
             )
-        caminho = Path(repo).resolve()
-        con = core.abrir(os.environ.get("BIFROST_DB") or core.caminho_estado(caminho))
+        path = Path(repo).resolve()
+        con = core.open_db(os.environ.get("BIFROST_DB") or core.state_path(path))
         core.agent_touch(con, agent)  # calling a tool is also a sign of life
-        yield con, caminho, agent
-    except core.ErroBifrost as e:
-        raise ToolError(_com_codigo(e.codigo, str(e))) from e
+        yield con, path, agent
+    except core.BifrostError as e:
+        raise ToolError(_with_code(e.code, str(e))) from e
     finally:
         if con is not None:
             con.close()
 
 
 @contextmanager
-def _estado_de_leitura() -> Generator[tuple[Connection, Path, str]]:
-    """Like `_estado`, for resources: the refusal becomes `ResourceError` (with the guard's text)
+def _read_state() -> Generator[tuple[Connection, Path, str]]:
+    """Like `_state`, for resources: the refusal becomes `ResourceError` (with the guard's text)
     instead of `ToolError`, which the SDK would treat as a crash."""
     try:
-        with _estado() as e:
+        with _state() as e:
             yield e
     except ToolError as e:
         raise ResourceError(str(e)) from e
 
 
-async def _batimentos(caminho_db: str | Path, sessao: str, intervalo_s: float) -> None:
-    con = core.abrir(caminho_db)
+async def _heartbeats(db_path: str | Path, session: str, interval_s: float) -> None:
+    con = core.open_db(db_path)
     try:
         while True:
-            await anyio.sleep(intervalo_s)
-            core.agent_heartbeat(con, sessao)
+            await anyio.sleep(interval_s)
+            core.agent_heartbeat(con, session)
     finally:
         con.close()
 
 
-def _iniciar_sync(repo: Path, caminho_db: str | Path) -> sync.EnvioAutomatico | None:
-    """Starts the automatic sender when `[sync]` asks for one (`intervalo` > 0). Best effort: a
+def _start_sync(repo: Path, db_path: str | Path) -> sync.AutoPusher | None:
+    """Starts the automatic sender when `[sync]` asks for one (`interval` > 0). Best effort: a
     broken config or destination is logged, never raised."""
     try:
-        cfg = config.carregar(repo)
-        if cfg.sync is None or cfg.sync.intervalo == 0:
+        cfg = config.load(repo)
+        if cfg.sync is None or cfg.sync.interval == 0:
             return None
-        destino = sync.abrir_destino(cfg.sync, sync.chave_do_repo(repo, cfg.sync))
-        envio = sync.EnvioAutomatico(
-            Path(caminho_db), destino, reter=cfg.sync.reter, intervalo=cfg.sync.intervalo
+        destination = sync.open_destination(cfg.sync, sync.repo_key(repo, cfg.sync))
+        pusher = sync.AutoPusher(
+            Path(db_path), destination, keep=cfg.sync.keep, interval=cfg.sync.interval
         )
-        envio.iniciar()
-        return envio
-    except core.ErroBifrost as e:
-        registrar(f"sync: automatic push disabled: {e}")
+        pusher.start()
+        return pusher
+    except core.BifrostError as e:
+        log(f"sync: automatic push disabled: {e}")
         return None
 
 
 @asynccontextmanager
-async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
+async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
     """Presence: registers the session on startup and closes it on exit. Without
     BIFROST_REPO/BIFROST_AGENT it registers nothing (every tool already returns the configuration
     error with a clear text)."""
@@ -124,48 +125,48 @@ async def _ciclo_de_vida(_server: MCPServer) -> AsyncGenerator[None]:
     if not repo or not agent:
         yield
         return
-    caminho_db = os.environ.get("BIFROST_DB") or core.caminho_estado(Path(repo).resolve())
-    con = core.abrir(caminho_db)
+    db_path = os.environ.get("BIFROST_DB") or core.state_path(Path(repo).resolve())
+    con = core.open_db(db_path)
     pid, cwd, client = os.getpid(), os.getcwd(), os.environ.get("BIFROST_CLIENT")
-    if (base := core.familia_do_agente(agent)) is None:
-        sessao = core.agent_connect(con, agent, pid=pid, cwd=cwd, client=client)
+    if (base := core.agent_family(agent)) is None:
+        session = core.agent_connect(con, agent, pid=pid, cwd=cwd, client=client)
     else:  # a family (`claude-1`): this session takes the lowest free number of the family
-        agent, sessao = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
+        agent, session = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
         os.environ["BIFROST_AGENT"] = agent  # whoami, heartbeats and all tools use this name
-    intervalo = float(os.environ.get("BIFROST_BATIMENTO_S", "20"))
-    envio = _iniciar_sync(Path(repo).resolve(), caminho_db)
+    interval = float(env.read("BIFROST_HEARTBEAT_S", "BIFROST_BATIMENTO_S", "20") or "20")
+    pusher = _start_sync(Path(repo).resolve(), db_path)
     try:
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_batimentos, caminho_db, sessao, intervalo)
+            tg.start_soon(_heartbeats, db_path, session, interval)
             try:
                 yield
             finally:
                 tg.cancel_scope.cancel()
     finally:
-        core.agent_disconnect(con, sessao)
+        core.agent_disconnect(con, session)
         con.close()
-        if envio is not None:  # one last push with the disconnect event, if anything is pending
+        if pusher is not None:  # one last push with the disconnect event, if anything is pending
             with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(envio.parar)
+                await anyio.to_thread.run_sync(pusher.stop)
 
 
-_INICIO = time.time()
-_FERRAMENTAS: list[str] = []
-_AVISO_REINICIAR = (
+_STARTED = time.time()
+_TOOLS: list[str] = []
+_RESTART_WARNING = (
     "the bifrost code changed after this server started: restart the client session "
     "to load the new tools"
 )
 
 
-def _codigo_mudou() -> bool:
+def _code_changed() -> bool:
     """Some bifrost .py was changed after this process started (stale server)."""
     try:
-        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _INICIO
+        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _STARTED
     except OSError:
         return False
 
 
-def _versao_do_codigo() -> str:
+def _code_version() -> str:
     r = subprocess.run(
         ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
         capture_output=True, text=True, check=False,
@@ -173,332 +174,335 @@ def _versao_do_codigo() -> str:
     return r.stdout.strip() or "?"
 
 
-def _resumo(valor: Any) -> str:
+def _summary(value: Any) -> str:
     """One line of what the tool returned, for the log (without dumping the whole content)."""
-    if isinstance(valor, dict):
-        campos = cast(dict[str, Any], valor)  # tool return: text keys
-        partes: list[str] = []
-        for k, v in campos.items():
+    if isinstance(value, dict):
+        field_names = cast(dict[str, Any], value)  # tool return: text keys
+        parts: list[str] = []
+        for k, v in field_names.items():
             if isinstance(v, (list, dict)):
                 # v is a list/dict of unknown content; only the size matters
-                partes.append(f"{k}={len(cast(Sized, v))} items")
+                parts.append(f"{k}={len(cast(Sized, v))} items")
             else:
-                partes.append(f"{k}={v}")
-        return ", ".join(partes)[:200]
-    return str(valor)[:200]
+                parts.append(f"{k}={v}")
+        return ", ".join(parts)[:200]
+    return str(value)[:200]
 
 
-def _avisar(r: Any) -> Any:
+def _warn(r: Any) -> Any:
     """Stale-server warning in the return (a dict gets the key, a text gets the note)."""
     if isinstance(r, dict):
-        corpo = cast(dict[str, Any], r)  # tool return: text keys
-        return {**corpo, "aviso": _AVISO_REINICIAR}
+        body = cast(dict[str, Any], r)  # tool return: text keys
+        return {**body, "warning": _RESTART_WARNING}
     if isinstance(r, str):
-        return f"{r}\n\nWARNING: {_AVISO_REINICIAR}"
+        return f"{r}\n\nWARNING: {_RESTART_WARNING}"
     return r
 
 
-def _com_log(server: MCPServer) -> None:
+def _with_log(server: MCPServer) -> None:
     """Every tool call becomes a line in the server log: who called, with what, and what came
     back. This is what lets you understand what an agent is doing (or trying to do)."""
-    registrar_tool = server.tool
+    register_tool = server.tool
 
     def tool(*a: Any, **k: Any) -> Any:
-        deco = registrar_tool(*a, **k)
+        deco = register_tool(*a, **k)
 
-        def embrulho(fn: Any) -> Any:
-            _FERRAMENTAS.append(fn.__name__)
+        def wrapper(fn: Any) -> Any:
+            _TOOLS.append(fn.__name__)
 
             @functools.wraps(fn)
-            def chamada(*args: Any, **kw: Any) -> Any:
-                quem = os.environ.get("BIFROST_AGENT", "?")
-                registrar(f"{fn.__name__}({_resumo(kw) if kw else ''})", quem=f"mcp[{quem}]")
+            def call(*args: Any, **kw: Any) -> Any:
+                who = os.environ.get("BIFROST_AGENT", "?")
+                log(f"{fn.__name__}({_summary(kw) if kw else ''})", who=f"mcp[{who}]")
                 try:
                     r: Any = fn(*args, **kw)
                 except Exception as e:
-                    registrar(f"  {fn.__name__} FAILED: {e}", quem=f"mcp[{quem}]")
+                    log(f"  {fn.__name__} FAILED: {e}", who=f"mcp[{who}]")
                     raise
-                registrar(f"  {fn.__name__} -> {_resumo(r)}", quem=f"mcp[{quem}]")
-                return _avisar(r) if _codigo_mudou() else r
+                log(f"  {fn.__name__} -> {_summary(r)}", who=f"mcp[{who}]")
+                return _warn(r) if _code_changed() else r
 
-            return deco(chamada)
+            return deco(call)
 
-        return embrulho
+        return wrapper
 
     server.tool = tool  # type: ignore[method-assign]
 
 
-def _anota(*, leitura: bool = False, idempotente: bool = False, mundo_aberto: bool = False,
-           destrutiva: bool = False) -> ToolAnnotations:  # fmt: skip
-    """MCP annotations (hints to the client, not guarantees). `leitura`: writes nothing in bifrost;
-    `destrutiva`: overwrites existing data; `mundo_aberto`: talks to the git remote (fetch)."""
-    if leitura:
-        return ToolAnnotations(read_only_hint=True, open_world_hint=mundo_aberto)
+def _annotate(*, read_only: bool = False, idempotent: bool = False, open_world: bool = False,
+           destructive: bool = False) -> ToolAnnotations:  # fmt: skip
+    """MCP annotations (hints to the client, not guarantees). `read_only`: writes nothing in
+    bifrost; `destructive`: overwrites existing data; `open_world`: talks to the git remote
+    (fetch)."""
+    if read_only:
+        return ToolAnnotations(read_only_hint=True, open_world_hint=open_world)
     return ToolAnnotations(
-        read_only_hint=False, destructive_hint=destrutiva, idempotent_hint=idempotente,
-        open_world_hint=mundo_aberto,
+        read_only_hint=False, destructive_hint=destructive, idempotent_hint=idempotent,
+        open_world_hint=open_world,
     )  # fmt: skip
 
 
 # Closed values enter the JSON Schema through `json_schema_extra`, not `Literal`: with `Literal`
 # pydantic would refuse the value before the core and the error message would change for clients.
 # The real validation stays in the core (second barrier, with the usual text).
-_ENUM_VEREDITO: JsonDict = {"enum": [*sorted(core.VEREDITOS)]}
-_ENUM_ESPERA: JsonDict = {"enum": ["fila", "inbox", "reviews"]}
-Veredito = Annotated[str, Field(json_schema_extra=_ENUM_VEREDITO)]
-Espera = Annotated[str, Field(json_schema_extra=_ENUM_ESPERA)]
-_ACHADO: JsonDict = {
+_VERDICT_ENUM: JsonDict = {"enum": [*sorted(core.VERDICTS)]}
+_WAIT_ENUM: JsonDict = {"enum": ["queue", "inbox", "reviews"]}
+Verdict = Annotated[str, Field(json_schema_extra=_VERDICT_ENUM)]
+WaitTarget = Annotated[str, Field(json_schema_extra=_WAIT_ENUM)]
+_FINDING: JsonDict = {
     "type": "object",
     "properties": {
         "file": {"type": "string"}, "line": {"type": "integer"},
         "problem": {"type": "string"}, "expected": {"type": "string"},
-        "severity": {"type": "string", "enum": ["BLOQUEANTE", "IMPORTANTE", "MENOR"]},
+        "severity": {"type": "string", "enum": ["BLOCKER", "MAJOR", "MINOR"]},
     },
     "required": ["file", "line", "problem", "expected"],
 }  # fmt: skip
-Achado = Annotated[dict[str, Any], Field(json_schema_extra=_ACHADO)]
-Achados = list[Achado] | None
+Finding = Annotated[dict[str, Any], Field(json_schema_extra=_FINDING)]
+Findings = list[Finding] | None
 
 # Stable-shaped returns become TypedDict: the SDK publishes the `outputSchema` and the returned
-# value is still the same dict. `extra="allow"` keeps extra keys (the stale-server `aviso`, from
-# `_com_log`); without it pydantic would drop them.
-_ABERTO = ConfigDict(extra="allow")
+# value is still the same dict. `extra="allow"` keeps extra keys (the stale-server `warning`, from
+# `_with_log`); without it pydantic would drop them.
+_OPEN = ConfigDict(extra="allow")
 
 
-@with_config(_ABERTO)
-class Confirmacao(TypedDict):
+@with_config(_OPEN)
+class Confirmation(TypedDict):
     review: int
-    confirmado: bool
+    confirmed: bool
 
 
-@with_config(_ABERTO)
-class Assuncao(TypedDict):
+@with_config(_OPEN)
+class Claim(TypedDict):
     review: int
-    assumido_por: str
+    claimed_by: str
 
 
-@with_config(_ABERTO)
-class FatoGuardado(TypedDict):
+@with_config(_OPEN)
+class StoredFact(TypedDict):
     id: str
 
 
-@with_config(_ABERTO)
-class Mensagens(TypedDict):
-    mensagens: list[dict[str, Any]]
+@with_config(_OPEN)
+class Messages(TypedDict):
+    messages: list[dict[str, Any]]
 
 
-@with_config(_ABERTO)
+@with_config(_OPEN)
 class Online(TypedDict):
     online: list[dict[str, Any]]
 
 
-@with_config(_ABERTO)
-class Pendentes(TypedDict):
+@with_config(_OPEN)
+class Pending(TypedDict):
     reviews: list[dict[str, Any]]
 
 
-@with_config(_ABERTO)
-class Resultado(TypedDict):
-    achou: bool
-    dados: Any
+@with_config(_OPEN)
+class Result(TypedDict):
+    found: bool
+    data: Any
 
 
-@with_config(_ABERTO)
-class Visao(TypedDict):
-    mescladas: str
-    fases: list[dict[str, Any]]
+@with_config(_OPEN)
+class Overview(TypedDict):
+    merged: str
+    phases: list[dict[str, Any]]
 
 
-_LEITURA = _anota(leitura=True)
+_READ_ONLY = _annotate(read_only=True)
 # Renews the agent's claim or syncs the memory: writes to bifrost, but deletes nothing and can be
 # repeated.
-_RENOVA = _anota(idempotente=True)
+_RENEWS = _annotate(idempotent=True)
 # Creates new state on every call (not repeatable), deleting nothing.
-_GRAVA = _anota()
+_WRITES = _annotate()
 
 
-def criar_servidor() -> MCPServer:
-    server = MCPServer("bifrost", instructions=INSTRUCOES, lifespan=_ciclo_de_vida)
-    _com_log(server)
-    _registrar_implementador(server)
-    _registrar_revisor(server)
-    _registrar_memoria(server)
-    _registrar_diagnostico(server)
-    _registrar_leitura(server)
+def create_server() -> MCPServer:
+    server = MCPServer("bifrost", instructions=INSTRUCTIONS, lifespan=_lifespan)
+    _with_log(server)
+    _register_implementer(server)
+    _register_reviewer(server)
+    _register_memory(server)
+    _register_diagnostics(server)
+    _register_read(server)
     if os.environ.get("BIFROST_ADMIN") == "1":
-        _registrar_admin(server)
+        _register_admin(server)
     return server
 
 
-def _registrar_implementador(server: MCPServer) -> None:
-    @server.tool(annotations=_RENOVA)
+def _register_implementer(server: MCPServer) -> None:
+    @server.tool(annotations=_RENEWS)
     def ready_work() -> dict[str, Any]:
         """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase
         (dependencies merged, no lane or file contention, within the agent limit)."""
-        with _estado() as (con, repo, agent):
-            return core.ready_work(con, agent, config=config.carregar(repo))
+        with _state() as (con, repo, agent):
+            return core.ready_work(con, agent, config=config.load(repo))
 
-    @server.tool(annotations=_anota(mundo_aberto=True))  # fetch of the base
+    @server.tool(annotations=_annotate(open_world=True))  # fetch of the base
     def start_phase(phase_id: str) -> dict[str, Any]:
         """Claims the phase and creates the worktree from its base. Returns branch, worktree, scope
         (`touches`), instructions and the isolation environment variables."""
-        with _estado() as (con, repo, agent):
-            return core.start_phase(con, repo, agent, phase_id, config=config.carregar(repo))
+        with _state() as (con, repo, agent):
+            return core.start_phase(con, repo, agent, phase_id, config=config.load(repo))
 
-    @server.tool(annotations=_GRAVA)
+    @server.tool(annotations=_WRITES)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
         """Asks for a review of the phase of the branch the worktree is on. `tests`: commands run
         and their result. `cwd`: the phase's worktree (default: the server's directory)."""
-        with _estado() as (con, repo, agent):
+        with _state() as (con, repo, agent):
             return core.request_review(
-                con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.carregar(repo)
+                con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.load(repo)
             )
 
-    @server.tool(annotations=_RENOVA)
-    def inbox() -> Mensagens:
+    @server.tool(annotations=_RENEWS)
+    def inbox() -> Messages:
         """Verdicts not yet acknowledged. Reading does not remove them; only `ack` does."""
-        with _estado() as (con, _repo, agent):
-            return {"mensagens": core.inbox(con, agent)}
+        with _state() as (con, _repo, agent):
+            return {"messages": core.inbox(con, agent)}
 
-    @server.tool(annotations=_anota(idempotente=True))
-    def ack(review_id: int) -> Confirmacao:
+    @server.tool(annotations=_annotate(idempotent=True))
+    def ack(review_id: int) -> Confirmation:
         """Acknowledges you read the verdict of one of your reviews."""
-        with _estado() as (con, _repo, agent):
+        with _state() as (con, _repo, agent):
             core.ack(con, agent, review_id)
-            return {"review": review_id, "confirmado": True}
+            return {"review": review_id, "confirmed": True}
 
-    @server.tool(annotations=_LEITURA)
-    def status() -> Visao:
+    @server.tool(annotations=_READ_ONLY)
+    def status() -> Overview:
         """Overview: phases, derived status, lanes and agents."""
-        with _estado() as (con, _repo, _agent):
-            # core.status returns the keys of `Visao`; the core does not import pydantic to type it
-            return cast(Visao, core.status(con))
+        with _state() as (con, _repo, _agent):
+            # core.status returns the keys of `Overview`; the core does not import pydantic
+            return cast(Overview, core.status(con))
 
-    @server.tool(annotations=_LEITURA)
+    @server.tool(annotations=_READ_ONLY)
     def agents() -> Online:
         """Agents connected right now (id, client, for how long, last signal). Useful to know
         whether the reviewer or the implementer is up before asking something of them."""
-        with _estado() as (con, _repo, _agent):
+        with _state() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
 
 
-def _registrar_diagnostico(server: MCPServer) -> None:
-    @server.tool(annotations=_LEITURA)
+def _register_diagnostics(server: MCPServer) -> None:
+    @server.tool(annotations=_READ_ONLY)
     def whoami() -> dict[str, Any]:
         """Who I am to bifrost: agent, repository, code version, whether the server is stale
         (restart the session) and the tools this server exposes."""
-        with _estado() as (_con, repo, agent):
+        with _state() as (_con, repo, agent):
             return {
-                "agente": agent, "repo": str(repo), "versao": _versao_do_codigo(),
-                "iniciado_em": time.strftime("%H:%M:%S", time.localtime(_INICIO)),
-                "codigo_mudou": _codigo_mudou(), "ferramentas": sorted(_FERRAMENTAS),
+                "agent": agent, "repo": str(repo), "version": _code_version(),
+                "started_at": time.strftime("%H:%M:%S", time.localtime(_STARTED)),
+                "code_changed": _code_changed(), "tools": sorted(_TOOLS),
             }  # fmt: skip
 
-    @server.tool(annotations=_LEITURA)
-    def wait_for(what: Espera, timeout_s: int = 20) -> Resultado:
-        """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `fila` (new work
-        for me) or `reviews` (a pending review to review). Returns {achou, dados}. If `achou` is
-        false, call again: the limit is short because the MCP client cuts long calls (30 s).
-        Read-only; never renews a claim nor takes anything."""
-        if what not in ("inbox", "fila", "reviews"):
+    @server.tool(annotations=_READ_ONLY)
+    def wait_for(what: WaitTarget, timeout_s: int = 20) -> Result:
+        """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `queue` (new work
+        for me; the old name `fila` also works) or `reviews` (a pending review to review). Returns
+        {found, data}. If `found` is false, call again: the limit is short because the MCP client
+        cuts long calls (30 s). Read-only; never renews a claim nor takes anything."""
+        if what == "fila":  # the old name of `queue`
+            what = "queue"
+        if what not in ("inbox", "queue", "reviews"):
             raise ToolError(
-                _com_codigo("PARAMETER_INVALID", "what must be 'inbox', 'fila' or 'reviews'")
+                _with_code("PARAMETER_INVALID", "what must be 'inbox', 'queue' or 'reviews'")
             )
-        limite = time.time() + max(1, min(timeout_s, 25))
-        with _estado() as (con, repo, agent):
-            cfg = config.carregar(repo) if what == "fila" else None
+        limit = time.time() + max(1, min(timeout_s, 25))
+        with _state() as (con, repo, agent):
+            cfg = config.load(repo) if what == "queue" else None
             while True:
                 if what == "inbox":
-                    dados: Any = core.inbox(con, agent, renovar=False)
-                elif what == "fila":
-                    dados = core.ready_work(con, agent, renovar=False, config=cfg)["fila"]
+                    data: Any = core.inbox(con, agent, renew=False)
+                elif what == "queue":
+                    data = core.ready_work(con, agent, renew=False, config=cfg)["queue"]
                 else:
-                    dados = core.list_pending(con)
-                if dados or time.time() >= limite:
-                    return {"achou": bool(dados), "dados": dados}
+                    data = core.list_pending(con)
+                if data or time.time() >= limit:
+                    return {"found": bool(data), "data": data}
                 time.sleep(2)
 
 
-def _registrar_leitura(server: MCPServer) -> None:
+def _register_read(server: MCPServer) -> None:
     """Read-only prompt and resources. The equivalent tools still exist: not every MCP client
     exposes prompts and resources."""
 
     @server.prompt(name="prime", description="The project memory and the queue state.")
     def prime_prompt() -> str:
-        with _estado() as (con, repo, _agent):
-            return memoria.prime(con, repo)
+        with _state() as (con, repo, _agent):
+            return memory.prime(con, repo)
 
     @server.resource("bifrost://status", mime_type="application/json")
     def status_resource() -> str:
         """Overview: phases, derived status, lanes and agents."""
-        with _estado_de_leitura() as (con, _repo, _agent):
+        with _read_state() as (con, _repo, _agent):
             return json.dumps(core.status(con), ensure_ascii=False)
 
     @server.resource("bifrost://queue", mime_type="application/json")
-    def fila_resource() -> str:
+    def queue_resource() -> str:
         """The agent's queue, read-only: renews no claim and takes no phase."""
-        with _estado_de_leitura() as (con, repo, agent):
-            fila = core.ready_work(con, agent, renovar=False, config=config.carregar(repo))
-            return json.dumps(fila, ensure_ascii=False)
+        with _read_state() as (con, repo, agent):
+            queue = core.ready_work(con, agent, renew=False, config=config.load(repo))
+            return json.dumps(queue, ensure_ascii=False)
 
     @server.resource("bifrost://phase/{phase_id}", mime_type="application/json")
-    def fase_resource(phase_id: str) -> str:
+    def phase_resource(phase_id: str) -> str:
         """The phase card: scope, instructions, derived status and open dependencies."""
-        with _estado_de_leitura() as (con, _repo, _agent):
-            return json.dumps(core.ficha_da_fase(con, phase_id), ensure_ascii=False)
+        with _read_state() as (con, _repo, _agent):
+            return json.dumps(core.phase_card(con, phase_id), ensure_ascii=False)
 
 
-def _registrar_memoria(server: MCPServer) -> None:
-    @server.tool(annotations=_anota(idempotente=True))
-    def remember(fact: str, tag: str | None = None) -> FatoGuardado:
+def _register_memory(server: MCPServer) -> None:
+    @server.tool(annotations=_annotate(idempotent=True))
+    def remember(fact: str, tag: str | None = None) -> StoredFact:
         """Stores a durable project fact (decision, preference, pitfall) for the next sessions.
-        Versioned in `.bifrost/memoria.jsonl`; the same fact said twice is just one."""
-        with _estado() as (con, repo, agent):
-            memoria.sincronizar(con, repo)
-            mid = memoria.lembrar(con, fact, tag=tag, autor=agent)
-            memoria.sincronizar(con, repo)
+        Versioned in `.bifrost/memory.jsonl`; the same fact said twice is just one."""
+        with _state() as (con, repo, agent):
+            memory.synchronize(con, repo)
+            mid = memory.remember(con, fact, tag=tag, author=agent)
+            memory.synchronize(con, repo)
             return {"id": mid}
 
-    @server.tool(annotations=_RENOVA)
+    @server.tool(annotations=_RENEWS)
     def prime() -> str:
         """The project memory and the queue state: read it when opening a session."""
-        with _estado() as (con, repo, _agent):
-            return memoria.prime(con, repo)
+        with _state() as (con, repo, _agent):
+            return memory.prime(con, repo)
 
 
-def _registrar_revisor(server: MCPServer) -> None:
-    @server.tool(annotations=_LEITURA)
-    def list_pending() -> Pendentes:
+def _register_reviewer(server: MCPServer) -> None:
+    @server.tool(annotations=_READ_ONLY)
+    def list_pending() -> Pending:
         """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff)."""
-        with _estado() as (con, _repo, _agent):
+        with _state() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
-    @server.tool(annotations=_GRAVA)
-    def claim_review(review_id: int) -> Assuncao:
+    @server.tool(annotations=_WRITES)
+    def claim_review(review_id: int) -> Claim:
         """Claims the review atomically. Refused if the reviewer is the phase's author."""
-        with _estado() as (con, _repo, agent):
+        with _state() as (con, _repo, agent):
             core.claim_review(con, agent, review_id)
-            return {"review": review_id, "assumido_por": agent}
+            return {"review": review_id, "claimed_by": agent}
 
-    @server.tool(annotations=_anota(mundo_aberto=True))  # merged: fetch
+    @server.tool(annotations=_annotate(open_world=True))  # merged: fetch
     def submit_review(
         review_id: int,
-        verdict: Veredito,
+        verdict: Verdict,
         notes: str = "",
-        findings: Achados = None,
+        findings: Findings = None,
     ) -> dict[str, Any]:
         """Verdict: `merged` (only holds if the head is already in the phase's base),
         `changes_requested` (requires findings with file, line, problem, expected), `blocked`
         (requires notes) or `approved` (passed: the author is told and only the owner's merge is
         missing, which closes the cycle with `merged`)."""
-        with _estado() as (con, repo, agent):
+        with _state() as (con, repo, agent):
             return core.submit_review(
                 con, repo, agent, review_id, verdict, notes=notes, findings=findings
             )
 
 
-def _registrar_admin(server: MCPServer) -> None:
-    @server.tool(annotations=_anota(idempotente=True, destrutiva=True))  # overwrites the phase
+def _register_admin(server: MCPServer) -> None:
+    @server.tool(annotations=_annotate(idempotent=True, destructive=True))  # overwrites the phase
     def upsert_phase(  # noqa: PLR0913
         id: str,
         plan: str,
@@ -516,26 +520,29 @@ def _registrar_admin(server: MCPServer) -> None:
         blocked_by: list[str] | None = None,
     ) -> dict[str, Any]:
         """Registers or updates a phase and its dependencies. Does not change the phase's state."""
-        with _estado() as (con, _repo, _agent):
+        with _state() as (con, _repo, _agent):
             core.upsert_phase(
                 con, id, plan=plan, phase=phase, slug=slug, title=title,
                 instructions=instructions, base_branch=base_branch, branch=branch,
                 plan_path=plan_path, priority=priority, critical=critical, lane=lane,
                 touches=touches or [], blocked_by=blocked_by or [],
             )  # fmt: skip
-            return {"fase": id}
+            return {"phase": id}
+
+
+def default_log_file(repo: Path) -> Path:
+    """The server's persistent log: next to the state database."""
+    return core.state_path(repo.resolve()).with_name("server.log")
 
 
 def main() -> None:
-    if repo := os.environ.get(
-        "BIFROST_REPO"
-    ):  # persistent log: the server's stderr vanishes inside the session
-        os.environ.setdefault(
-            "BIFROST_LOG_ARQUIVO",
-            str(core.caminho_estado(Path(repo).resolve()).with_name("servidor.log")),
-        )
-    registrar(f"MCP server started (agent {os.environ.get('BIFROST_AGENT', '?')}, repo {repo})")
-    criar_servidor().run("stdio")
+    # persistent log: the server's stderr vanishes inside the session
+    if (repo := os.environ.get("BIFROST_REPO")) and not env.read(
+        "BIFROST_LOG_FILE", "BIFROST_LOG_ARQUIVO"
+    ):
+        os.environ["BIFROST_LOG_FILE"] = str(default_log_file(Path(repo)))
+    log(f"MCP server started (agent {os.environ.get('BIFROST_AGENT', '?')}, repo {repo})")
+    create_server().run("stdio")
 
 
 if __name__ == "__main__":

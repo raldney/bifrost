@@ -1,4 +1,4 @@
-"""O servidor MCP de verdade: um subprocesso por stdio e um cliente MCP falando com ele."""
+"""The real MCP server: a subprocess over stdio and an MCP client talking to it."""
 
 import asyncio
 import sys
@@ -10,166 +10,167 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from bifrost import core
-from tests.conftest import commitar
+from tests.conftest import commit_file
 
 RAIZ = Path(__file__).resolve().parent.parent
 
 
-def fase(fid, **kw):
-    return {"id": fid, "plan": "t", "phase": fid, "slug": fid, "title": f"Fase {fid}",
-            "instructions": "faça", "base_branch": "integ", "touches": ["**"], **kw}  # fmt: skip
+def phase(phase_id, **kw):
+    return {"id": phase_id, "plan": "t", "phase": phase_id, "slug": phase_id,
+            "title": f"Fase {phase_id}", "instructions": "faça", "base_branch": "integ",
+            "touches": ["**"], **kw}  # fmt: skip
 
 
-async def _sessao(env: dict[str, str], roteiro) -> Any:
+async def _session(env: dict[str, str], runbook) -> Any:
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
-    async with stdio_client(params) as (leitura, escrita), ClientSession(leitura, escrita) as s:
+    async with stdio_client(params) as (read_only, write), ClientSession(read_only, write) as s:
         await s.initialize()
-        return await roteiro(s)
+        return await runbook(s)
 
 
-def conversar(repo, db, agent, roteiro, admin=False):
+def run_session(repo, db, agent, runbook, admin=False):
     env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": agent}
     if admin:
         env["BIFROST_ADMIN"] = "1"
-    return asyncio.run(_sessao(env, roteiro))
+    return asyncio.run(_session(env, runbook))
 
 
-def dados(resultado) -> Any:
-    return resultado.structured_content
+def data(result) -> Any:
+    return result.structured_content
 
 
-def test_ferramentas_expostas_e_user_ok_nao_esta_entre_os_parametros(repo, tmp_path):
-    async def roteiro(s):
+def test_tools_exposed_and_user_ok_is_not_a_parameter(repo, tmp_path):
+    async def runbook(s):
         return (await s.list_tools()).tools
 
-    tools = {t.name: t for t in conversar(repo, tmp_path / "s.db", "g1", roteiro)}
+    tools = {t.name: t for t in run_session(repo, tmp_path / "s.db", "g1", runbook)}
     assert set(tools) == {
         "ready_work", "start_phase", "request_review", "list_pending", "claim_review",
         "submit_review", "inbox", "ack", "status", "agents", "remember", "prime",
         "whoami", "wait_for",
     }  # fmt: skip
     assert "user_ok" not in tools["submit_review"].input_schema["properties"]
-    assert "upsert_phase" not in tools  # administrativo: só com BIFROST_ADMIN=1
+    assert "upsert_phase" not in tools  # admin: only with BIFROST_ADMIN=1
 
 
-def test_upsert_phase_so_existe_para_o_admin(repo, tmp_path):
-    async def roteiro(s):
+def test_upsert_phase_only_exists_for_admin(repo, tmp_path):
+    async def runbook(s):
         return {t.name for t in (await s.list_tools()).tools}
 
-    assert "upsert_phase" in conversar(repo, tmp_path / "s.db", "c1", roteiro, admin=True)
+    assert "upsert_phase" in run_session(repo, tmp_path / "s.db", "c1", runbook, admin=True)
 
 
-def test_fluxo_completo_pelo_protocolo(repo, tmp_path):
+def test_full_flow_over_protocol(repo, tmp_path):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a", lane="A", touches=["a.txt"]), fase("b", blocked_by=["a"])])
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a", lane="A", touches=["a.txt"]), phase("b", blocked_by=["a"])])
     con.close()
 
     async def implementar(s):
-        fila = dados(await s.call_tool("ready_work", {}))["fila"]
-        assert [x["fase"] for x in fila] == ["a"]
-        ini = dados(await s.call_tool("start_phase", {"phase_id": "a"}))
+        queue = data(await s.call_tool("ready_work", {}))["queue"]
+        assert [x["phase"] for x in queue] == ["a"]
+        ini = data(await s.call_tool("start_phase", {"phase_id": "a"}))
         assert ini["env"]["S3_PREFIXO_CHAVES"] == "dev-g1" and ini["touches"] == ["a.txt"]
-        commitar(Path(ini["worktree"]), "a.txt")
-        pedido = dados(
+        commit_file(Path(ini["worktree"]), "a.txt")
+        request = data(
             await s.call_tool(
                 "request_review",
                 {"summary": "fiz a", "tests": "pytest: ok", "cwd": ini["worktree"]},
             )
         )
-        return pedido["review"]
+        return request["review"]
 
-    review = conversar(repo, db, "g1", implementar)
+    review = run_session(repo, db, "g1", implementar)
 
     async def revisar(s):
-        pend = dados(await s.call_tool("list_pending", {}))["reviews"]
-        assert [p["review"] for p in pend] == [review]
+        pending_blockers = data(await s.call_tool("list_pending", {}))["reviews"]
+        assert [p["review"] for p in pending_blockers] == [review]
         await s.call_tool("claim_review", {"review_id": review})
         return await s.call_tool(
             "submit_review",
             {"review_id": review, "verdict": "blocked", "notes": "falta decidir X"},
         )
 
-    assert dados(conversar(repo, db, "c1", revisar))["veredito"] == "blocked"
+    assert data(run_session(repo, db, "c1", revisar))["verdict"] == "blocked"
 
-    async def ler(s):
-        msgs = dados(await s.call_tool("inbox", {}))["mensagens"]
+    async def read(s):
+        msgs = data(await s.call_tool("inbox", {}))["messages"]
         await s.call_tool("ack", {"review_id": review})
-        depois = dados(await s.call_tool("inbox", {}))["mensagens"]
-        return msgs, depois
+        after = data(await s.call_tool("inbox", {}))["messages"]
+        return msgs, after
 
-    msgs, depois = conversar(repo, db, "g1", ler)
-    assert msgs[0]["veredito"] == "blocked" and depois == []
+    msgs, after = run_session(repo, db, "g1", read)
+    assert msgs[0]["verdict"] == "blocked" and after == []
 
 
-def test_trava_do_core_chega_ao_cliente_como_erro_legivel(repo, tmp_path):
+def test_core_lock_reaches_client_as_readable_error(repo, tmp_path):
     db = tmp_path / "s.db"
-    con = core.abrir(db)
-    core.semear(con, repo, [fase("a")])
+    con = core.open_db(db)
+    core.seed(con, repo, [phase("a")])
     con.close()
 
-    async def roteiro(s):
+    async def runbook(s):
         return await s.call_tool("request_review", {"summary": "x", "tests": "y", "cwd": str(repo)})
 
-    r = conversar(repo, db, "g1", roteiro)
+    r = run_session(repo, db, "g1", runbook)
     assert r.is_error is True
     assert "protected or integration" in r.content[0].text
 
 
-def test_sem_configuracao_o_erro_diz_o_que_definir(repo, tmp_path):
-    async def roteiro(s):
+def test_missing_configuration_error_says_what_to_define(repo, tmp_path):
+    async def runbook(s):
         return await s.call_tool("status", {})
 
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env={"BIFROST_DB": "x"}, cwd=RAIZ
     )
 
-    async def rodar():
+    async def run():
         async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
-            return await roteiro(s)
+            return await runbook(s)
 
-    res = asyncio.run(rodar())
+    res = asyncio.run(run())
     assert res.is_error is True and "BIFROST_REPO and BIFROST_AGENT" in res.content[0].text
 
 
-@pytest.mark.parametrize("campo", ["BIFROST_REPO", "BIFROST_AGENT"])
-def test_precisa_dos_dois(campo, repo, tmp_path):
-    async def roteiro(s):
+@pytest.mark.parametrize("field_name", ["BIFROST_REPO", "BIFROST_AGENT"])
+def test_server_requires_each_bifrost_env_var(field_name, repo, tmp_path):
+    async def runbook(s):
         return await s.call_tool("status", {})
 
     env = {"BIFROST_REPO": str(repo), "BIFROST_AGENT": "g1", "BIFROST_DB": str(tmp_path / "s.db")}
-    del env[campo]
+    del env[field_name]
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "bifrost.server"], env=env, cwd=RAIZ
     )
 
-    async def rodar():
+    async def run():
         async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
             await s.initialize()
-            return await roteiro(s)
+            return await runbook(s)
 
-    assert asyncio.run(rodar()).is_error is True
+    assert asyncio.run(run()).is_error is True
 
 
-def test_whoami_diz_quem_sou_e_expoe_as_ferramentas(repo, tmp_path):
-    async def roteiro(s):
+def test_whoami_says_who_am_i_and_exposes_tools(repo, tmp_path):
+    async def runbook(s):
         return await s.call_tool("whoami", {})
 
-    d = dados(conversar(repo, tmp_path / "s.db", "g7", roteiro))
-    assert d["agente"] == "g7" and d["repo"] == str(repo)
-    assert {"ready_work", "whoami", "wait_for"} <= set(d["ferramentas"])
-    assert isinstance(d["codigo_mudou"], bool) and d["versao"]
+    d = data(run_session(repo, tmp_path / "s.db", "g7", runbook))
+    assert d["agent"] == "g7" and d["repo"] == str(repo)
+    assert {"ready_work", "whoami", "wait_for"} <= set(d["tools"])
+    assert isinstance(d["code_changed"], bool) and d["version"]
 
 
-def test_wait_for_sem_novidade_volta_com_achou_falso_e_recusa_tipo_invalido(repo, tmp_path):
-    async def roteiro(s):
+def test_wait_without_news_returns_fake_found_and_refuses_invalid_type(repo, tmp_path):
+    async def runbook(s):
         ok = await s.call_tool("wait_for", {"what": "inbox", "timeout_s": 1})
-        ruim = await s.call_tool("wait_for", {"what": "xyz"})
-        return ok, " ".join(getattr(c, "text", "") for c in ruim.content)
+        bad = await s.call_tool("wait_for", {"what": "xyz"})
+        return ok, " ".join(getattr(c, "text", "") for c in bad.content)
 
-    ok, erro = conversar(repo, tmp_path / "s.db", "g7", roteiro)
-    assert dados(ok) == {"achou": False, "dados": []}
-    assert "must be 'inbox'" in erro
+    ok, error = run_session(repo, tmp_path / "s.db", "g7", runbook)
+    assert data(ok) == {"found": False, "data": []}
+    assert "must be 'inbox'" in error

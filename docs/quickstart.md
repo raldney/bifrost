@@ -32,9 +32,9 @@ python -m bifrost --repo ~/my-repo ...` (plain `python -m bifrost` fails outside
 `bifrost connect`. It is idempotent; `--force` rewrites the config file. `bifrost install-hook` adds a
 `pre-commit` that refuses a commit touching files outside the current phase's scope.
 
-## Describe the work: a phase card
+## Describe the work: a unit file
 
-A card is a Markdown file `ut-*.md` with TOML front matter. Put cards in one directory, e.g. `docs/plans/units/`:
+A unit is a Markdown file `ut-*.md` with TOML front matter. Put unit files in one directory, e.g. `docs/plans/units/`:
 
 ```markdown
 +++

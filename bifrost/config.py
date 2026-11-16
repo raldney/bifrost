@@ -11,25 +11,54 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost.erros import ErroBifrost
+from bifrost.errors import BifrostError
 
-ARQUIVO = Path(".bifrost") / "config.toml"
+FILE = Path(".bifrost") / "config.toml"
 # Always critical; the config cannot remove them: editing them changes bifrost's own guards.
-EMBUTIDOS_CRITICOS = (
-    ARQUIVO.as_posix(),
+BUILTIN_CRITICAL = (
+    FILE.as_posix(),
+    (Path(".bifrost") / "state.jsonl").as_posix(),
+    (Path(".bifrost") / "memory.jsonl").as_posix(),
+    # the names before the English rename: files not migrated yet are still guarded
     (Path(".bifrost") / "estado.jsonl").as_posix(),
     (Path(".bifrost") / "memoria.jsonl").as_posix(),
 )
-BRANCH_PADRAO = r"feat/[a-z0-9]+-(?P<fase>.+)"
+DEFAULT_BRANCH_PATTERN = r"feat/[a-z0-9]+-(?P<phase>.+)"
+FILES_PLACEHOLDER = "{files}"
+_LEGACY_FILES_PLACEHOLDER = "{arquivos}"
+
+# Old (Portuguese) spelling -> English key. The old one is still read; `legacy_keys` lists it.
+_TOP_ALIASES = {
+    "criticos": "critical_paths",
+    "branches_protegidas": "protected_branches",
+    "integrar": "integration_script",
+    "fichas_glob": "units_glob",
+    "comum": "common_rules",
+    "branch_padrao": "branch_pattern",
+    "limite_agentes": "max_agents",
+    "max_rodadas": "max_rounds",
+    "touches_vazio": "empty_touches",
+}
+_TABLE_ALIASES = {
+    "review_gate": {"comandos": "commands", "extensoes": "extensions"},
+    "merge": {"depois": "after"},
+    "sync": {"destino": "destination", "nome": "name", "intervalo": "interval", "reter": "keep"},
+    "specs": {
+        "proibir_padroes": "forbidden_patterns",
+        "exigir_caminhos_existentes": "required_existing_paths",
+    },
+}
+_FORBIDDEN_ALIASES = {"padrao": "pattern", "motivo": "reason"}
+_EMPTY_TOUCHES_VALUES = {"recusar": "refuse", "livre": "allow"}
 
 
 @dataclass(frozen=True)
 class ReviewGate:
     """Quality gate run by `request_review` over the files the phase changed (`[review_gate]`)."""
 
-    comandos: tuple[str, ...]  # each one must contain {arquivos}
+    commands: tuple[str, ...]  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
-    extensoes: tuple[str, ...] = (".py",)
+    extensions: tuple[str, ...] = (".py",)
     timeout_s: int = 300
 
 
@@ -41,17 +70,17 @@ class MergeCfg:
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
     worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
-    depois: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
+    after: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
 
 
 @dataclass(frozen=True)
 class SyncCfg:
     """`[sync]`: native backup/sync of the state database (see README, "Sync")."""
 
-    destino: str  # "s3://bucket/prefix" or "dir:/absolute/path"
-    nome: str | None = None  # stable repository key at the destination; None = derived
-    intervalo: int = 60  # seconds between automatic pushes when the state changed; 0 = manual only
-    reter: int = 30  # snapshots kept at the destination
+    destination: str  # "s3://bucket/prefix" or "dir:/absolute/path"
+    name: str | None = None  # stable repository key at the destination; None = derived
+    interval: int = 60  # seconds between automatic pushes when the state changed; 0 = manual only
+    keep: int = 30  # snapshots kept at the destination
 
 
 @dataclass(frozen=True)
@@ -69,16 +98,16 @@ class DocsCfg:
 @dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
-    criticos: tuple[str, ...] = ()
-    branches_protegidas: frozenset[str] = frozenset({"main", "master"})
-    integrar: Path | None = None  # integration script, relative to the repo
-    fichas_glob: str = "ut-*.md"
+    critical_paths: tuple[str, ...] = ()
+    protected_branches: frozenset[str] = frozenset({"main", "master"})
+    integration_script: Path | None = None  # integration script, relative to the repo
+    units_glob: str = "ut-*.md"
     specs_glob: str = "SPEC-*.md"
-    comum: Path = Path("_comum.md")  # common execution rules, next to the fichas
-    branch_padrao: str = BRANCH_PADRAO  # regex with the `fase` group
-    limite_agentes: int = 3
-    max_rodadas: int = 3  # returns (changes_requested) per phase before calling the owner
-    touches_vazio: str = "recusar"  # phase without `touches`: "recusar" (default) or "livre"
+    common_rules: Path = Path("_comum.md")  # common execution rules, next to the units
+    branch_pattern: str = DEFAULT_BRANCH_PATTERN  # regex with the `phase` group
+    max_agents: int = 3
+    max_rounds: int = 3  # returns (changes_requested) per phase before calling the owner
+    empty_touches: str = "refuse"  # phase without `touches`: "refuse" (default) or "allow"
     merge: MergeCfg = MergeCfg()
     review_gate: ReviewGate | None = None  # absent = bifrost runs nothing (it is generic)
     specs: dict[str, Any] = field(
@@ -87,195 +116,203 @@ class Config:
     sync: SyncCfg | None = None  # absent = the feature is off
     docs: DocsCfg = DocsCfg()
 
-    def e_critico(self, arquivo: str) -> bool:
-        """`criticos`: an item ending in "/" matches everything under the directory; the others,
-        only the file. The built-ins (`.bifrost/*` and the `integrar` script) are added, and the
-        config cannot turn them off."""
-        embutidos = EMBUTIDOS_CRITICOS + ((self.integrar.as_posix(),) if self.integrar else ())
-        return arquivo in embutidos or any(
-            arquivo.startswith(c) if c.endswith("/") else arquivo == c for c in self.criticos
+    def is_critical(self, file: str) -> bool:
+        """`critical_paths`: an item ending in "/" matches everything under the directory; the
+        others, only the file. The built-ins (`.bifrost/*` and the `integration_script`) are added,
+        and the config cannot turn them off."""
+        script = (self.integration_script.as_posix(),) if self.integration_script else ()
+        return file in BUILTIN_CRITICAL + script or any(
+            file.startswith(c) if c.endswith("/") else file == c for c in self.critical_paths
         )
 
 
-def _inteiro(chave: str, valor: Any) -> int:
-    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 1:
-        raise ValueError(f"'{chave}' must be an integer >= 1, got {valor!r}")
-    return valor
+def _integer(key: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"'{key}' must be an integer >= 1, got {value!r}")
+    return value
 
 
-def _texto(chave: str, valor: Any) -> str:
-    if not isinstance(valor, str) or not valor.strip():
-        raise ValueError(f"'{chave}' must be a non-empty string, got {valor!r}")
-    return valor
+def _text(key: str, value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"'{key}' must be a non-empty string, got {value!r}")
+    return value
 
 
-def _lista(chave: str, valor: Any) -> list[str]:
-    if isinstance(valor, list):
-        itens = cast(list[Any], valor)  # only each item's type is checked right below
-        if all(isinstance(x, str) for x in itens):
-            return [x for x in itens if isinstance(x, str)]
-    raise ValueError(f"'{chave}' must be a list of strings, got {valor!r}")
+def _str_list(key: str, value: Any) -> list[str]:
+    if isinstance(value, list):
+        items = cast(list[Any], value)  # only each item's type is checked right below
+        if all(isinstance(x, str) for x in items):
+            return [x for x in items if isinstance(x, str)]
+    raise ValueError(f"'{key}' must be a list of strings, got {value!r}")
 
 
-def _itens(chave: str, valor: Any) -> list[str]:
-    itens = _lista(chave, valor)
-    if any(not x.strip() for x in itens):
+def _items(key: str, value: Any) -> list[str]:
+    items = _str_list(key, value)
+    if any(not x.strip() for x in items):
+        raise ValueError(f"'{key}' does not accept an empty or whitespace-only item, got {value!r}")
+    return items
+
+
+def _relative_path(key: str, value: Any) -> Path:
+    path = Path(_text(key, value))
+    if path.is_absolute() or ".." in path.parts:
         raise ValueError(
-            f"'{chave}' does not accept an empty or whitespace-only item, got {valor!r}"
+            f"'{key}' must be a path relative to the repo, without '..' "
+            f"(got {value!r}); the script must stay inside the repository"
         )
-    return itens
+    return path
 
 
-def _caminho_relativo(chave: str, valor: Any) -> Path:
-    caminho = Path(_texto(chave, valor))
-    if caminho.is_absolute() or ".." in caminho.parts:
-        raise ValueError(
-            f"'{chave}' must be a path relative to the repo, without '..' "
-            f"(got {valor!r}); the script must stay inside the repository"
-        )
-    return caminho
-
-
-def _regex(chave: str, valor: Any) -> str:
-    padrao = _texto(chave, valor)
+def _regex(key: str, value: Any) -> str:
+    pattern = _text(key, value)
     try:
-        compilado = re.compile(padrao)
+        compiled = re.compile(pattern)
     except re.error as e:
-        raise ValueError(f"'{chave}' is not a valid regex ({e})") from e
-    if "fase" not in compilado.groupindex:
-        raise ValueError(f"'{chave}' needs the named group (?P<fase>...), got {padrao!r}")
-    return padrao
+        raise ValueError(f"'{key}' is not a valid regex ({e})") from e
+    if "phase" in compiled.groupindex:
+        return pattern
+    if "fase" not in compiled.groupindex:
+        raise ValueError(f"'{key}' needs the named group (?P<phase>...), got {pattern!r}")
+    return pattern.replace("(?P<fase>", "(?P<phase>")  # the old group name, same meaning
 
 
-def _touches_vazio(chave: str, valor: Any) -> str:
-    if valor not in ("recusar", "livre"):
-        raise ValueError(f'\'{chave}\' must be "recusar" or "livre", got {valor!r}')
-    return str(valor)
+def branch_phase(pattern: str, branch: str) -> str | None:
+    """The `phase` group of `pattern` (or the old `fase` one) when the whole branch matches."""
+    m = re.fullmatch(pattern, branch)
+    if m is None:
+        return None
+    return m.group("phase" if "phase" in m.re.groupindex else "fase")
 
 
-def _tabela(chave: str, valor: Any) -> dict[str, Any]:
-    if isinstance(valor, dict):
-        return dict(cast(dict[str, Any], valor))
-    raise ValueError(f"'{chave}' must be a table, got {valor!r}")
+def _empty_touches(key: str, value: Any) -> str:
+    value = _EMPTY_TOUCHES_VALUES.get(value, value) if isinstance(value, str) else value
+    if value not in ("refuse", "allow"):
+        raise ValueError(f'\'{key}\' must be "refuse" or "allow", got {value!r}')
+    return str(value)
 
 
-def _tupla_de_itens(chave: str, valor: Any) -> tuple[str, ...]:
-    return tuple(_itens(chave, valor))
+def _table(key: str, value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return dict(cast(dict[str, Any], value))
+    raise ValueError(f"'{key}' must be a table, got {value!r}")
 
 
-def _conjunto_de_itens(chave: str, valor: Any) -> frozenset[str]:
-    return frozenset(_itens(chave, valor))
+def _items_tuple(key: str, value: Any) -> tuple[str, ...]:
+    return tuple(_items(key, value))
 
 
-def _review_gate(chave: str, valor: Any) -> ReviewGate:
-    tabela = _tabela(chave, valor)
-    desconhecidas = sorted(set(tabela) - {"comandos", "cwd", "extensoes", "timeout_s"})
-    if desconhecidas:
-        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
-    comandos = _tupla_de_itens(f"{chave}.comandos", tabela.get("comandos"))
-    if not comandos:
-        raise ValueError(f"'{chave}.comandos' must have at least one command")
-    for c in comandos:
-        if "{arquivos}" not in c:
-            raise ValueError(f"'{chave}.comandos': {c!r} needs the {{arquivos}} placeholder")
-    cwd = _caminho_relativo(f"{chave}.cwd", tabela["cwd"]) if "cwd" in tabela else Path()
-    ext = _tupla_de_itens(f"{chave}.extensoes", tabela.get("extensoes", [".py"]))
-    timeout = _inteiro(f"{chave}.timeout_s", tabela["timeout_s"]) if "timeout_s" in tabela else 300
-    return ReviewGate(comandos=comandos, cwd=cwd, extensoes=ext, timeout_s=timeout)
+def _item_set(key: str, value: Any) -> frozenset[str]:
+    return frozenset(_items(key, value))
 
 
-def _merge(chave: str, valor: Any) -> MergeCfg:
-    t = _tabela(chave, valor)
-    desconhecidas = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "depois"})
-    if desconhecidas:
-        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
+def _review_gate(key: str, value: Any) -> ReviewGate:
+    table = _table(key, value)
+    unknown_keys = sorted(set(table) - {"commands", "cwd", "extensions", "timeout_s"})
+    if unknown_keys:
+        raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
+    raw_commands = _items_tuple(f"{key}.commands", table.get("commands"))
+    if not raw_commands:
+        raise ValueError(f"'{key}.commands' must have at least one command")
+    commands = tuple(c.replace(_LEGACY_FILES_PLACEHOLDER, FILES_PLACEHOLDER) for c in raw_commands)
+    for c in commands:
+        if FILES_PLACEHOLDER not in c:
+            raise ValueError(f"'{key}.commands': {c!r} needs the {FILES_PLACEHOLDER} placeholder")
+    cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
+    ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
+    timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
+    return ReviewGate(commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout)
+
+
+def _merge(key: str, value: Any) -> MergeCfg:
+    t = _table(key, value)
+    unknown_keys = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "after"})
+    if unknown_keys:
+        raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     return MergeCfg(
-        checks=_tupla_de_itens(f"{chave}.checks", t.get("checks", [])),
-        cwd=_caminho_relativo(f"{chave}.cwd", t["cwd"]) if "cwd" in t else Path(),
-        worktree=Path(_texto(f"{chave}.worktree", t["worktree"])) if "worktree" in t else None,
+        checks=_items_tuple(f"{key}.checks", t.get("checks", [])),
+        cwd=_relative_path(f"{key}.cwd", t["cwd"]) if "cwd" in t else Path(),
+        worktree=Path(_text(f"{key}.worktree", t["worktree"])) if "worktree" in t else None,
         worktrees={
-            str(k): Path(_texto(f"{chave}.worktrees.{k}", v))
-            for k, v in _tabela(f"{chave}.worktrees", t.get("worktrees", {})).items()
+            str(k): Path(_text(f"{key}.worktrees.{k}", v))
+            for k, v in _table(f"{key}.worktrees", t.get("worktrees", {})).items()
         },
-        depois=_tupla_de_itens(f"{chave}.depois", t.get("depois", [])),
+        after=_items_tuple(f"{key}.after", t.get("after", [])),
     )
 
 
-_NOME_SYNC = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_SYNC_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
-def _destino_sync(chave: str, valor: Any) -> str:
-    destino = _texto(chave, valor)
-    if destino.startswith("dir:"):
-        if not Path(destino[4:]).is_absolute():
-            raise ValueError(f"'{chave}' needs an absolute path after 'dir:', got {valor!r}")
-        return destino
-    if destino.startswith("s3://"):
-        if not destino[5:].split("/", 1)[0]:
-            raise ValueError(f"'{chave}' needs a bucket after 's3://', got {valor!r}")
-        return destino
-    raise ValueError(f"'{chave}' must start with 's3://' or 'dir:', got {valor!r}")
+def _sync_destination(key: str, value: Any) -> str:
+    destination = _text(key, value)
+    if destination.startswith("dir:"):
+        if not Path(destination[4:]).is_absolute():
+            raise ValueError(f"'{key}' needs an absolute path after 'dir:', got {value!r}")
+        return destination
+    if destination.startswith("s3://"):
+        if not destination[5:].split("/", 1)[0]:
+            raise ValueError(f"'{key}' needs a bucket after 's3://', got {value!r}")
+        return destination
+    raise ValueError(f"'{key}' must start with 's3://' or 'dir:', got {value!r}")
 
 
-def _nome_sync(chave: str, valor: Any) -> str:
-    nome = _texto(chave, valor)
-    if not _NOME_SYNC.fullmatch(nome):
-        raise ValueError(
-            f"'{chave}' may only have letters, digits, '.', '_' and '-', got {valor!r}"
-        )
-    return nome
+def _sync_name(key: str, value: Any) -> str:
+    name = _text(key, value)
+    if not _SYNC_NAME.fullmatch(name):
+        raise ValueError(f"'{key}' may only have letters, digits, '.', '_' and '-', got {value!r}")
+    return name
 
 
-def _intervalo_sync(chave: str, valor: Any) -> int:
-    if isinstance(valor, bool) or not isinstance(valor, int) or valor < 0:
-        raise ValueError(f"'{chave}' must be an integer >= 0 (0 = manual only), got {valor!r}")
-    return valor
+def _sync_interval(key: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"'{key}' must be an integer >= 0 (0 = manual only), got {value!r}")
+    return value
 
 
-def _sync(chave: str, valor: Any) -> SyncCfg:
-    t = _tabela(chave, valor)
-    desconhecidas = sorted(set(t) - {"destino", "nome", "intervalo", "reter"})
-    if desconhecidas:
-        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
-    if "destino" not in t:
-        raise ValueError(f"'{chave}.destino' is required")
+def _sync(key: str, value: Any) -> SyncCfg:
+    t = _table(key, value)
+    unknown_keys = sorted(set(t) - {"destination", "name", "interval", "keep"})
+    if unknown_keys:
+        raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
+    if "destination" not in t:
+        raise ValueError(f"'{key}.destination' is required")
     return SyncCfg(
-        destino=_destino_sync(f"{chave}.destino", t["destino"]),
-        nome=_nome_sync(f"{chave}.nome", t["nome"]) if "nome" in t else None,
-        intervalo=_intervalo_sync(f"{chave}.intervalo", t["intervalo"]) if "intervalo" in t else 60,
-        reter=_inteiro(f"{chave}.reter", t["reter"]) if "reter" in t else 30,
+        destination=_sync_destination(f"{key}.destination", t["destination"]),
+        name=_sync_name(f"{key}.name", t["name"]) if "name" in t else None,
+        interval=_sync_interval(f"{key}.interval", t["interval"]) if "interval" in t else 60,
+        keep=_integer(f"{key}.keep", t["keep"]) if "keep" in t else 30,
     )
 
 
-_CHAVES_DOCS = ("plans_glob", "units_glob", "specs_glob", "decisions_glob", "runbooks_glob")
+_DOCS_KEYS = ("plans_glob", "units_glob", "specs_glob", "decisions_glob", "runbooks_glob")
 
 
-def _globs(chave: str, valor: Any) -> tuple[str, ...]:
-    if isinstance(valor, str):
-        return (_texto(chave, valor),)
-    return _tupla_de_itens(chave, valor)
+def _globs(key: str, value: Any) -> tuple[str, ...]:
+    if isinstance(value, str):
+        return (_text(key, value),)
+    return _items_tuple(key, value)
 
 
-def _docs(chave: str, valor: Any) -> DocsCfg:
-    t = _tabela(chave, valor)
-    desconhecidas = sorted(set(t) - {*_CHAVES_DOCS, "path_roots"})
-    if desconhecidas:
-        raise ValueError(f"'{chave}.{desconhecidas[0]}' is not a valid key")
-    return DocsCfg(**{k: _globs(f"{chave}.{k}", v) for k, v in t.items()})
+def _docs(key: str, value: Any) -> DocsCfg:
+    t = _table(key, value)
+    unknown_keys = sorted(set(t) - {*_DOCS_KEYS, "path_roots"})
+    if unknown_keys:
+        raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
+    return DocsCfg(**{k: _globs(f"{key}.{k}", v) for k, v in t.items()})
 
 
-_LEITORES: dict[str, Callable[[str, Any], Any]] = {
-    "criticos": _tupla_de_itens,
-    "branches_protegidas": _conjunto_de_itens,
-    "integrar": _caminho_relativo,
-    "fichas_glob": _texto,
-    "specs_glob": _texto,
-    "comum": _caminho_relativo,
-    "branch_padrao": _regex,
-    "limite_agentes": _inteiro,
-    "max_rodadas": _inteiro,
-    "touches_vazio": _touches_vazio,
-    "specs": _tabela,
+_READERS: dict[str, Callable[[str, Any], Any]] = {
+    "critical_paths": _items_tuple,
+    "protected_branches": _item_set,
+    "integration_script": _relative_path,
+    "units_glob": _text,
+    "specs_glob": _text,
+    "common_rules": _relative_path,
+    "branch_pattern": _regex,
+    "max_agents": _integer,
+    "max_rounds": _integer,
+    "empty_touches": _empty_touches,
+    "specs": _table,
     "review_gate": _review_gate,
     "merge": _merge,
     "sync": _sync,
@@ -283,23 +320,119 @@ _LEITORES: dict[str, Callable[[str, Any], Any]] = {
 }
 
 
-def carregar(repo: Path) -> Config:
-    """Reads `<repo>/.bifrost/config.toml`; without the file, returns the defaults."""
-    arquivo = repo / ARQUIVO
-    if not arquivo.is_file():
-        return Config()
+def _rename(
+    table: dict[str, Any],
+    aliases: dict[str, str],
+    where: str,
+    found: list[tuple[str, str]],
+    new_where: str | None = None,
+) -> dict[str, Any]:
+    """Renames the old keys of `table` to the English ones. Both spellings of one key is an error
+    (as in the front matter); every old key used is added to `found` as (old, new)."""
+    output = dict(table)
+    here = where if new_where is None else new_where
+    for old, new in aliases.items():
+        if old not in output:
+            continue
+        if new in output:
+            raise ValueError(
+                f"'{where}{old}' and '{here}{new}' are the same setting: write only '{here}{new}'"
+            )
+        output[new] = output.pop(old)
+        found.append((f"{where}{old}", f"{here}{new}"))
+    return output
+
+
+def _rename_specs(raw: dict[str, Any], found: list[tuple[str, str]]) -> dict[str, Any]:
+    specs = _rename(raw, _TABLE_ALIASES["specs"], "specs.", found)
+    items = specs.get("forbidden_patterns")
+    if isinstance(items, list):
+        renamed: list[Any] = []
+        for item in cast(list[Any], items):
+            renamed.append(
+                _rename(cast(dict[str, Any], item), _FORBIDDEN_ALIASES,
+                        "specs.proibir_padroes.", found, "specs.forbidden_patterns.")
+                if isinstance(item, dict)
+                else item
+            )  # fmt: skip
+        specs["forbidden_patterns"] = renamed
+    return specs
+
+
+def _normalize(raw: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+    """The TOML with every old key (and old value) replaced by the English one, plus the list of
+    what was replaced, as (old, new)."""
+    found: list[tuple[str, str]] = []
+    output = _rename(raw, _TOP_ALIASES, "", found)
+    for name, aliases in _TABLE_ALIASES.items():
+        value = output.get(name)
+        if not isinstance(value, dict):
+            continue
+        table = cast(dict[str, Any], value)
+        output[name] = (
+            _rename_specs(table, found)
+            if name == "specs"
+            else _rename(table, aliases, f"{name}.", found)
+        )
+    value = output.get("empty_touches")
+    if (
+        isinstance(value, str)
+        and value in _EMPTY_TOUCHES_VALUES
+        and not any(new == "empty_touches" for _, new in found)
+    ):
+        found.append(
+            (f"empty_touches = {value}", f"empty_touches = {_EMPTY_TOUCHES_VALUES[value]}")
+        )
+    pattern = output.get("branch_pattern")
+    if isinstance(pattern, str) and "(?P<fase>" in pattern and "(?P<phase>" not in pattern:
+        found.append(("branch_pattern: (?P<fase>)", "branch_pattern: (?P<phase>)"))
+    gate = output.get("review_gate")
+    if isinstance(gate, dict) and any(
+        isinstance(c, str) and _LEGACY_FILES_PLACEHOLDER in c
+        for c in cast(list[Any], cast(dict[str, Any], gate).get("commands") or [])
+    ):
+        found.append((f"review_gate.commands: {_LEGACY_FILES_PLACEHOLDER}", FILES_PLACEHOLDER))
+    return output, found
+
+
+def _read_toml(file: Path) -> dict[str, Any]:
     try:
-        bruto = tomllib.loads(arquivo.read_text(encoding="utf-8"))
+        return tomllib.loads(file.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as e:
-        raise ErroBifrost(f"{arquivo}: invalid TOML ({e})", codigo="CONFIG_INVALID") from e
-    desconhecidas = sorted(set(bruto) - set(_LEITORES))
-    if desconhecidas:
-        raise ErroBifrost(
-            f"{arquivo}: unknown key '{desconhecidas[0]}' (valid keys: {', '.join(_LEITORES)})",
-            codigo="CONFIG_INVALID",
+        raise BifrostError(f"{file}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+
+
+def legacy_keys(repo: Path) -> list[tuple[str, str]]:
+    """The old (Portuguese) spellings the repository's config still uses, as (old, new), for the
+    `doctor` warning. Never raises: a broken config is reported elsewhere."""
+    file = repo / FILE
+    if not file.is_file():
+        return []
+    try:
+        return _normalize(_read_toml(file))[1]
+    except BifrostError, ValueError, OSError:
+        return []
+
+
+def load(repo: Path) -> Config:
+    """Reads `<repo>/.bifrost/config.toml`; without the file, returns the defaults. The old
+    (Portuguese) keys and values are accepted as aliases."""
+    file = repo / FILE
+    if not file.is_file():
+        return Config()
+    raw = _read_toml(file)
+    try:
+        raw, _ = _normalize(raw)
+    except ValueError as e:
+        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+    unknown_keys = sorted(set(raw) - set(_READERS))
+    if unknown_keys:
+        raise BifrostError(
+            f"{file}: unknown key '{unknown_keys[0]}' (valid keys: {', '.join(_READERS)})",
+            code="CONFIG_INVALID",
         )
     try:
-        valores = {k: _LEITORES[k](k, v) for k, v in bruto.items()}
+        values = {k: _READERS[k](k, v) for k, v in raw.items()}
     except ValueError as e:
-        raise ErroBifrost(f"{arquivo}: {e}", codigo="CONFIG_INVALID") from e
-    return Config(**valores)
+        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+    return Config(**values)

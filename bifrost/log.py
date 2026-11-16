@@ -1,23 +1,25 @@
 """Readable bifrost log: one line with a timestamp, on stderr (stdout is left for JSON/tables).
 
-`BIFROST_LOG_ARQUIVO` also writes to a file (the MCP server uses this: its stdout is the protocol
-and the client session hides stderr). `BIFROST_SILENCIO=1` turns it off (used in tests)."""
+`BIFROST_LOG_FILE` also writes to a file (the MCP server uses this: its stdout is the protocol
+and the client session hides stderr). `BIFROST_QUIET=1` turns it off (used in tests). The old names
+`BIFROST_LOG_ARQUIVO` and `BIFROST_SILENCIO` still work."""
 
-import os
 import sys
 import time
 from pathlib import Path
 
+from bifrost import env
 
-def registrar(msg: str, *, quem: str = "bifrost") -> None:
-    if os.environ.get("BIFROST_SILENCIO") == "1":
+
+def log(msg: str, *, who: str = "bifrost") -> None:
+    if env.read("BIFROST_QUIET", "BIFROST_SILENCIO") == "1":
         return
-    linha = f"[{time.strftime('%H:%M:%S')}] {quem}: {msg}"
-    print(linha, file=sys.stderr, flush=True)  # noqa: T201
-    if arquivo := os.environ.get("BIFROST_LOG_ARQUIVO"):
+    line = f"[{time.strftime('%H:%M:%S')}] {who}: {msg}"
+    print(line, file=sys.stderr, flush=True)  # noqa: T201
+    if file := env.read("BIFROST_LOG_FILE", "BIFROST_LOG_ARQUIVO"):
         try:
-            Path(arquivo).parent.mkdir(parents=True, exist_ok=True)
-            with open(arquivo, "a", encoding="utf-8") as f:
-                f.write(linha + "\n")
+            Path(file).parent.mkdir(parents=True, exist_ok=True)
+            with open(file, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
         except OSError:
             pass

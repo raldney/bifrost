@@ -29,16 +29,16 @@ Out of scope (bifrost cannot defend against these):
 
 - **Scope by segment glob:** `touches` is matched with path-segment semantics. `*` and `?` never
   cross `/`; `**` crosses directories (`dir/**` matches everything under `dir/`). No other magic.
-- **Criticality:** files matching `criticos` in `.bifrost/config.toml` make a review critical. These
+- **Criticality:** files matching `critical_paths` in `.bifrost/config.toml` make a review critical. These
   are always critical and cannot be removed by the config: `.bifrost/config.toml`,
-  `.bifrost/estado.jsonl`, `.bifrost/memoria.jsonl` and the script named by `integrar`.
+  `.bifrost/state.jsonl`, `.bifrost/memory.jsonl` and the script named by `integration_script`.
 - **Reviewer is not the author.**
 - **Merges are verified in git**, not taken from the agent's word.
 - **Human OK on critical phases:** approving or merging a critical phase requires an interactive
   terminal and a `y` answered by the person at the prompt. This stops agents that call the CLI without a
   terminal; it does not stop a same-user process that fakes one.
 - **Owner-only `bifrost merge`:** any phase needs an interactive terminal and a `y` at the prompt
-  (`MERGE_NEEDS_OWNER` otherwise), and a legacy integration script gets `BIFROST_MERGE_CONFIRMADO`. This blocks naive
+  (`MERGE_NEEDS_OWNER` otherwise), and a legacy integration script gets `BIFROST_MERGE_CONFIRMED`. This blocks naive
   automation, not a same-user process that sets the variable or runs `git merge` itself.
 
 ## Known limit: self-declared identity

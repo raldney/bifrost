@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from bifrost import cli, core
-from tests.conftest import fase
+from tests.conftest import phase
 
 UNIDADE = 'id = "pjc-1"\ntitle = "T"\nkind = "unit"\nstatus = "active"'
 
@@ -19,88 +19,88 @@ def projeto(tmp_path: Path, monkeypatch) -> Path:
     return r
 
 
-def doc(projeto: Path, texto: str, nome: str = "ut-a.md") -> Path:
-    arq = projeto / "docs/plans/unidades" / nome
-    arq.write_text(texto)
-    return arq
+def doc(projeto: Path, text: str, name: str = "ut-a.md") -> Path:
+    file_path = projeto / "docs/plans/unidades" / name
+    file_path.write_text(text)
+    return file_path
 
 
-def rodar(projeto: Path, *args: str) -> int:
+def run(projeto: Path, *args: str) -> int:
     return cli.main(["--repo", str(projeto), "docs", "check", *args])
 
 
-def test_saida_humana_uma_linha_por_achado_e_resumo(projeto, capsys):
+def test_human_output_one_line_per_finding_and_summary(projeto, capsys):
     doc(projeto, f'+++\n{UNIDADE}\ndepends_on = ["x"]\n+++\n\n`abcdef1`\n')
-    assert rodar(projeto) == 1
-    linhas = capsys.readouterr().out.splitlines()
-    assert linhas[0] == (
-        "docs/plans/unidades/ut-a.md: ERRO: depends_on: "
+    assert run(projeto) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        "docs/plans/unidades/ut-a.md: ERROR: depends_on: "
         "field depends_on cites 'x', which does not exist"
     )
-    assert linhas[1].startswith("docs/plans/unidades/ut-a.md: AVISO: texto: commit anchor")
-    assert linhas[-1] == "1 documents (unit 1); 1 errors, 1 warnings"
+    assert lines[1].startswith("docs/plans/unidades/ut-a.md: WARNING: text: commit anchor")
+    assert lines[-1] == "1 documents (unit 1); 1 errors, 1 warnings"
 
 
-def test_so_aviso_sai_0_e_com_strict_sai_1(projeto, capsys):
+def test_warning_exits_0_and_strict_exits_1(projeto, capsys):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n\n`abcdef1`\n")
-    assert rodar(projeto) == 0
-    assert rodar(projeto, "--strict") == 1
+    assert run(projeto) == 0
+    assert run(projeto, "--strict") == 1
     capsys.readouterr()
 
 
-def test_json_traz_achados_e_contagens(projeto, capsys):
+def test_json_output_has_findings_and_counts(projeto, capsys):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n\n`abcdef1`\n")
-    assert rodar(projeto, "--json") == 0
-    dados = json.loads(capsys.readouterr().out)
-    assert dados["documentos"] == {"unit": 1} and dados["erros"] == 0 and dados["avisos"] == 1
-    assert dados["por_regra"] == {"aviso:anchor-sha": 1}
-    (a,) = dados["achados"]
-    assert (a["nivel"], a["caminho"], a["regra"]) == (
-        "aviso", "docs/plans/unidades/ut-a.md", "anchor-sha",
+    assert run(projeto, "--json") == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["documents"] == {"unit": 1} and data["errors"] == 0 and data["warnings"] == 1
+    assert data["by_rule"] == {"warning:anchor-sha": 1}
+    (a,) = data["findings"]
+    assert (a["level"], a["path"], a["rule"]) == (
+        "warning", "docs/plans/unidades/ut-a.md", "anchor-sha",
     )  # fmt: skip
 
 
-def test_caminhos_dados_na_linha_de_comando(projeto, capsys):
+def test_paths_given_on_command_line(projeto, capsys):
     a = doc(projeto, f"+++\n{UNIDADE}\n+++\n", "ut-a.md")
     doc(projeto, '+++\nid = "pjc-2"\nkind = "unit"\nfoo = 1\n+++\n', "ut-b.md")
-    assert rodar(projeto, str(a)) == 0
+    assert run(projeto, str(a)) == 0
     assert capsys.readouterr().out.splitlines()[-1].startswith("1 documents (unit 1); 0 errors")
 
 
-def test_fase_mesclada_no_banco_do_bifrost_vira_aviso(projeto, tmp_path, capsys):
+def test_phase_merged_in_bifrost_db_becomes_warning(projeto, tmp_path, capsys):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n")
-    con = core.abrir(tmp_path / "estado.db")
-    fase(con, "pjc-1")
-    assert rodar(projeto) == 0 and "merged" not in capsys.readouterr().out
+    con = core.open_db(tmp_path / "estado.db")
+    phase(con, "pjc-1")
+    assert run(projeto) == 0 and "merged" not in capsys.readouterr().out
     con.execute("UPDATE phases SET merged_sha='abc1234' WHERE id='pjc-1'")
     con.commit()
     con.close()
-    assert rodar(projeto) == 0
+    assert run(projeto) == 0
     assert "already merged in bifrost" in capsys.readouterr().out
 
 
-def test_sem_banco_nao_cria_o_banco(projeto, tmp_path):
+def test_without_db_does_not_create_db(projeto, tmp_path):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n")
-    rodar(projeto)
+    run(projeto)
     assert not (tmp_path / "estado.db").exists()
 
 
-def test_chave_desconhecida_em_docs_e_erro_com_o_arquivo(projeto, capsys):
+def test_unknown_key_in_docs_is_error_with_file(projeto, capsys):
     (projeto / ".bifrost").mkdir()
     (projeto / ".bifrost/config.toml").write_text('[docs]\nfoo = "x"\n')
-    assert rodar(projeto) == 1
+    assert run(projeto) == 1
     err = capsys.readouterr().err
     assert "docs.foo" in err and "config.toml" in err
 
 
-def test_nao_escreve_nada_no_repositorio(projeto):
+def test_does_not_write_anything_in_repo(projeto):
     doc(projeto, f"+++\n{UNIDADE}\n+++\n\n`abcdef1` [x](y.md)\n")
-    antes = {p: p.read_bytes() for p in projeto.rglob("*") if p.is_file()}
-    rodar(projeto, "--strict", "--json")
-    assert {p: p.read_bytes() for p in projeto.rglob("*") if p.is_file()} == antes
+    before = {p: p.read_bytes() for p in projeto.rglob("*") if p.is_file()}
+    run(projeto, "--strict", "--json")
+    assert {p: p.read_bytes() for p in projeto.rglob("*") if p.is_file()} == before
 
 
-def test_specs_check_continua_funcionando(projeto, capsys):
+def test_specs_check_keeps_working(projeto, capsys):
     doc(projeto, '+++\nid = "t-a"\ntitulo = "A"\n+++\n')
     assert (
         cli.main(["--repo", str(projeto), "specs", "check", str(projeto / "docs/plans/unidades")])

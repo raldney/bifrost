@@ -12,42 +12,42 @@ from pathlib import Path
 from typing import Any, cast
 
 from bifrost import config
-from bifrost.erros import ErroBifrost
+from bifrost.errors import BifrostError
 
-LINHA_IGNORADA = ".claude/worktrees/"
+IGNORED_LINE = ".claude/worktrees/"
 
 # One description per Config key; the test requires every dataclass key to be here.
-_DESCRICOES: dict[str, str] = {
-    "criticos": (
+_DESCRIPTIONS: dict[str, str] = {
+    "critical_paths": (
         "Paths that make a review critical (the merge requires --user-ok). An item with a trailing "
         '"/" = directory prefix; without a trailing "/" = exact file.'
     ),
-    "branches_protegidas": "Branches request_review refuses to ask a review from.",
-    "integrar": (
+    "protected_branches": "Branches request_review refuses to ask a review from.",
+    "integration_script": (
         "Integration script used by `bifrost merge` (relative to the repo, without ..). "
         "No default; "
         "example:"
     ),
-    "fichas_glob": "Pattern of the ficha files read by `bifrost plan`.",
+    "units_glob": "Pattern of the unit files read by `bifrost plan`.",
     "specs_glob": "Pattern of the spec files read by `bifrost plan`.",
-    "comum": "Common execution rules, relative to the fichas directory.",
-    "branch_padrao": "Regex of the phase branch; the named group (?P<fase>...) is required.",
-    "limite_agentes": "Phases in progress at the same time (integer >= 1).",
-    "max_rodadas": "Returns per phase before calling the owner (integer >= 1).",
-    "touches_vazio": (
-        'Phase without `touches` and with files in the review: "recusar" (safe) or "livre" '
+    "common_rules": "Common execution rules, relative to the units directory.",
+    "branch_pattern": "Regex of the phase branch; the named group (?P<phase>...) is required.",
+    "max_agents": "Phases in progress at the same time (integer >= 1).",
+    "max_rounds": "Returns per phase before calling the owner (integer >= 1).",
+    "empty_touches": (
+        'Phase without `touches` and with files in the review: "refuse" (safe) or "allow" '
         "(no check)."
     ),
     "review_gate": (
-        "Quality gate run by request_review over the changed files: a table with `comandos` "
-        "(each with {arquivos}), `cwd`, `extensoes`, `timeout_s`. Absent = runs nothing."
+        "Quality gate run by request_review over the changed files: a table with `commands` "
+        "(each with {files}), `cwd`, `extensions`, `timeout_s`. Absent = runs nothing."
     ),
     "merge": (
         "Native `bifrost merge`: `checks` (commands run in the phase's worktree), `cwd`, "
-        "`worktree` (integration checkout), `depois` (hooks after the merge). Absent = plain merge."
+        "`worktree` (integration checkout), `after` (hooks after the merge). Absent = plain merge."
     ),
     "specs": (
-        "Project rules for `bifrost specs check` (proibir_padroes, exigir_caminhos_existentes)."
+        "Project rules for `bifrost specs check` (forbidden_patterns, required_existing_paths)."
     ),
     "docs": (
         "Where `bifrost docs check` finds each kind of document (globs from the repo root, a "
@@ -55,29 +55,29 @@ _DESCRICOES: dict[str, str] = {
         "`runbooks_glob`, and `path_roots` (roots whose cited paths must exist)."
     ),
     "sync": (
-        "Native backup/sync of the state database: `destino` (`s3://bucket/prefix` or "
-        "`dir:/abs/path`, required), `nome` (stable repository key), `intervalo` (seconds between "
-        "automatic pushes, 0 = manual), `reter` (snapshots kept). Absent = off."
+        "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
+        "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "
+        "automatic pushes, 0 = manual), `keep` (snapshots kept). Absent = off."
     ),
 }
-_EXEMPLOS = {
-    "integrar": "tools/integrar.sh",
-    "review_gate": '{ comandos = ["ruff check {arquivos}"], cwd = ".", timeout_s = 300 }',
-    "sync": '{ destino = "dir:/mnt/backup/bifrost", intervalo = 60, reter = 30 }',
+_EXAMPLES = {
+    "integration_script": "tools/integrate.sh",
+    "review_gate": '{ commands = ["ruff check {files}"], cwd = ".", timeout_s = 300 }',
+    "sync": '{ destination = "dir:/mnt/backup/bifrost", interval = 60, keep = 30 }',
     "docs": (
         '{ plans_glob = ["docs/plans/*.md"], units_glob = ["docs/plans/unidades/ut-*.md"], '
         'specs_glob = ["docs/specs/*/SPEC-*.md"], decisions_glob = ["docs/decisions/*.md"], '
         'runbooks_glob = ["docs/runbooks/*.md"], '
         'path_roots = ["backend", "frontend", "docs", "infra"] }'
     ),
-    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integracao", depois = [] }',
+    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integration", after = [] }',
 }
-_BRUTOS = frozenset(
+_RAW = frozenset(
     {"review_gate", "merge", "sync", "docs"}
 )  # TOML tables: the example is already TOML text
 
 
-def _valor(v: Any) -> str:
+def _value(v: Any) -> str:
     if isinstance(v, frozenset):
         return json.dumps(sorted(cast(frozenset[str], v)))
     if isinstance(v, tuple):
@@ -85,33 +85,33 @@ def _valor(v: Any) -> str:
     return json.dumps(str(v)) if isinstance(v, Path) else json.dumps(v)
 
 
-def modelo_config() -> str:
+def config_template() -> str:
     """config.toml text: every key, commented out, with the default (or an example)."""
-    padroes = config.Config()
-    linhas = [
+    defaults = config.Config()
+    lines = [
         "# bifrost configuration for this repository.",
         "# Everything below is commented out and shows the defaults; uncomment what to change.",
         "# An unknown key or an invalid value is an error (bifrost does not ignore it silently).",
         "",
     ]
-    for campo in dataclasses.fields(config.Config):
-        atual = getattr(padroes, campo.name)
-        exemplo = _EXEMPLOS.get(campo.name)
-        valor = (
-            exemplo
-            if campo.name in _BRUTOS
-            else _valor(_EXEMPLOS[campo.name] if atual is None else atual)
+    for field_name in dataclasses.fields(config.Config):
+        current = getattr(defaults, field_name.name)
+        example = _EXAMPLES.get(field_name.name)
+        value = (
+            example
+            if field_name.name in _RAW
+            else _value(_EXAMPLES[field_name.name] if current is None else current)
         )
-        linhas += [f"# {_DESCRICOES[campo.name]}", f"# {campo.name} = {valor}", ""]
-    return "\n".join(linhas)
+        lines += [f"# {_DESCRIPTIONS[field_name.name]}", f"# {field_name.name} = {value}", ""]
+    return "\n".join(lines)
 
 
 @dataclass
-class Resultado:
+class Result:
     repo: Path
-    config_criada: bool = False
-    gitignore_alterado: bool = False
-    avisos: list[str] = field(default_factory=list[str])
+    config_created: bool = False
+    gitignore_changed: bool = False
+    warnings: list[str] = field(default_factory=list[str])
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -120,32 +120,32 @@ def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _acrescentar_gitignore(repo: Path) -> bool:
-    arquivo = repo / ".gitignore"
-    texto = arquivo.read_text(encoding="utf-8") if arquivo.is_file() else ""
-    if any(x.strip().strip("/") == LINHA_IGNORADA.strip("/") for x in texto.splitlines()):
+def _append_gitignore(repo: Path) -> bool:
+    file = repo / ".gitignore"
+    text = file.read_text(encoding="utf-8") if file.is_file() else ""
+    if any(x.strip().strip("/") == IGNORED_LINE.strip("/") for x in text.splitlines()):
         return False
-    separador = "" if not texto or texto.endswith("\n") else "\n"
-    arquivo.write_text(f"{texto}{separador}{LINHA_IGNORADA}\n", encoding="utf-8")
+    separator = "" if not text or text.endswith("\n") else "\n"
+    file.write_text(f"{text}{separator}{IGNORED_LINE}\n", encoding="utf-8")
     return True
 
 
-def iniciar(repo: Path, *, forcar: bool = False) -> Resultado:
-    """Prepares `repo`. Idempotent: does not overwrite the existing config without `forcar`."""
+def start(repo: Path, *, force: bool = False) -> Result:
+    """Prepares `repo`. Idempotent: does not overwrite the existing config without `force`."""
     if not repo.is_dir() or _git(repo, "rev-parse", "--git-dir").returncode != 0:
-        raise ErroBifrost(f"{repo} is not a git repository (run `git init` first)")
-    topo = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
-    raiz = Path(topo) if topo else repo
-    r = Resultado(repo=raiz)
-    if _git(raiz, "remote", "get-url", "origin").returncode != 0:
-        r.avisos.append(
+        raise BifrostError(f"{repo} is not a git repository (run `git init` first)")
+    toplevel = _git(repo, "rev-parse", "--show-toplevel").stdout.strip()
+    root = Path(toplevel) if toplevel else repo
+    r = Result(repo=root)
+    if _git(root, "remote", "get-url", "origin").returncode != 0:
+        r.warnings.append(
             "the repository has no `origin`: bifrost needs a published integration branch "
             "(base_branch); set it up with `git remote add origin <url>`"
         )
-    arquivo = raiz / config.ARQUIVO
-    if forcar or not arquivo.exists():
-        arquivo.parent.mkdir(parents=True, exist_ok=True)
-        arquivo.write_text(modelo_config(), encoding="utf-8")
-        r.config_criada = True
-    r.gitignore_alterado = _acrescentar_gitignore(raiz)
+    file = root / config.FILE
+    if force or not file.exists():
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(config_template(), encoding="utf-8")
+        r.config_created = True
+    r.gitignore_changed = _append_gitignore(root)
     return r

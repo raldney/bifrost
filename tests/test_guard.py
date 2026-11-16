@@ -1,4 +1,4 @@
-"""`bifrost guard` e `bifrost install-hook`: o escopo (`touches`) checado já no commit."""
+"""`bifrost guard` and `bifrost install-hook`: the scope (`touches`) checked at commit time."""
 
 import os
 import stat
@@ -7,82 +7,82 @@ from pathlib import Path
 
 import pytest
 
-from bifrost import cli, core, guarda
+from bifrost import cli, core, guard
 from bifrost.config import Config
-from bifrost.erros import ErroBifrost
-from tests.conftest import fase, git
+from bifrost.errors import BifrostError
+from tests.conftest import git, phase
 
 T0 = 1_000_000.0
 
 
 @pytest.fixture
 def wt(con, repo) -> Path:
-    fase(con, "a", touches=["src/**"])
-    core.start_phase(con, repo, "g1", "a", agora=T0)
+    phase(con, "a", touches=["src/**"])
+    core.start_phase(con, repo, "g1", "a", now=T0)
     return repo / ".claude/worktrees/feat-t-a"
 
 
-def _stage(cwd: Path, nome: str) -> None:
-    arquivo = cwd / nome
-    arquivo.parent.mkdir(parents=True, exist_ok=True)
-    arquivo.write_text("x\n")
-    git(cwd, "add", nome)
+def _stage(cwd: Path, name: str) -> None:
+    file = cwd / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text("x\n")
+    git(cwd, "add", name)
 
 
-def test_arquivo_dentro_do_escopo_passa(con, wt):
+def test_file_inside_scope_passes(con, wt):
     _stage(wt, "src/ok.py")
-    guarda.verificar(con, wt, Config())
+    guard.verify(con, wt, Config())
 
 
-def test_arquivo_fora_do_escopo_falha_listando_arquivo_e_fase(con, wt):
+def test_file_outside_scope_fails_listing_file_and_phase(con, wt):
     _stage(wt, "src/ok.py")
     _stage(wt, "docs/fora.md")
-    with pytest.raises(ErroBifrost, match=r"'a'.*docs/fora\.md") as e:
-        guarda.verificar(con, wt, Config())
+    with pytest.raises(BifrostError, match=r"'a'.*docs/fora\.md") as e:
+        guard.verify(con, wt, Config())
     assert "src/ok.py" not in str(e.value)
 
 
-def test_branch_sem_fase_sai_sem_fazer_nada(con, repo):
-    _stage(repo, "qualquer/coisa.txt")  # branch main: não é de nenhuma fase
-    guarda.verificar(con, repo, Config())
+def test_branch_without_phase_exits_without_checking(con, repo):
+    _stage(repo, "qualquer/coisa.txt")  # branch main: belongs to no phase
+    guard.verify(con, repo, Config())
 
 
-def test_nada_em_stage_passa(con, wt):
-    guarda.verificar(con, wt, Config())
+def test_nothing_in_stage_passes(con, wt):
+    guard.verify(con, wt, Config())
 
 
-def test_touches_vazio_recusa_por_padrao_e_livre_libera(con, repo):
-    fase(con, "b", touches=())
-    core.start_phase(con, repo, "g1", "b", agora=T0)
+def test_empty_touches_refuses_by_default_and_free_allows(con, repo):
+    phase(con, "b", touches=())
+    core.start_phase(con, repo, "g1", "b", now=T0)
     wt_b = repo / ".claude/worktrees/feat-t-b"
     _stage(wt_b, "qualquer.txt")
-    with pytest.raises(ErroBifrost, match="touches"):
-        guarda.verificar(con, wt_b, Config())
-    guarda.verificar(con, wt_b, Config(touches_vazio="livre"))
+    with pytest.raises(BifrostError, match="touches"):
+        guard.verify(con, wt_b, Config())
+    guard.verify(con, wt_b, Config(empty_touches="allow"))
 
 
-def test_nome_com_espaco_e_acento(con, wt):
+def test_name_with_space_and_accent(con, wt):
     _stage(wt, "src/relatório final é.txt")
-    guarda.verificar(con, wt, Config())
+    guard.verify(con, wt, Config())
     _stage(wt, "ação café.txt")
-    with pytest.raises(ErroBifrost, match=r"ação café\.txt"):
-        guarda.verificar(con, wt, Config())
+    with pytest.raises(BifrostError, match=r"ação café\.txt"):
+        guard.verify(con, wt, Config())
 
 
-def test_arquivo_removido_fora_do_escopo_tambem_conta(con, wt):
+def test_file_removed_outside_scope_also_counts(con, wt):
     git(wt, "rm", "-q", "README.md")
-    with pytest.raises(ErroBifrost, match=r"README\.md"):
-        guarda.verificar(con, wt, Config())
+    with pytest.raises(BifrostError, match=r"README\.md"):
+        guard.verify(con, wt, Config())
 
 
-def test_renomear_de_fora_para_dentro_do_escopo_conta_a_origem(con, wt):
+def test_rename_from_outside_into_scope_counts_origin(con, wt):
     (wt / "src").mkdir()
     git(wt, "mv", "README.md", "src/readme.md")
-    with pytest.raises(ErroBifrost, match=r"README\.md"):
-        guarda.verificar(con, wt, Config())
+    with pytest.raises(BifrostError, match=r"README\.md"):
+        guard.verify(con, wt, Config())
 
 
-def test_cli_guard_codigo_de_saida(wt, tmp_path, monkeypatch, capsys):
+def test_cli_guard_exit_code_and_output(wt, tmp_path, monkeypatch, capsys):
     db = tmp_path / "estado" / "state.db"
     monkeypatch.chdir(wt)
     _stage(wt, "src/ok.py")
@@ -100,24 +100,24 @@ def _hook(repo: Path) -> Path:
     return Path(r) / "pre-commit"
 
 
-def test_install_hook_cria_executavel_com_assinatura(repo):
+def test_install_hook_creates_executable_with_signature(repo):
     assert cli.main(["--repo", str(repo), "install-hook"]) == 0
     hook = _hook(repo)
-    assert guarda.ASSINATURA in hook.read_text()
+    assert guard.SIGNATURE in hook.read_text()
     assert "guard" in hook.read_text()
     assert hook.stat().st_mode & stat.S_IXUSR
 
 
-def test_install_hook_e_idempotente(repo, capsys):
+def test_install_hook_is_idempotent(repo, capsys):
     cli.main(["--repo", str(repo), "install-hook"])
-    antes = _hook(repo).read_text()
+    before = _hook(repo).read_text()
     capsys.readouterr()
     assert cli.main(["--repo", str(repo), "install-hook"]) == 0
     assert "already installed" in capsys.readouterr().out
-    assert _hook(repo).read_text() == antes
+    assert _hook(repo).read_text() == before
 
 
-def test_install_hook_nao_sobrescreve_hook_alheio(repo, capsys):
+def test_install_hook_does_not_overwrite_foreign_hook(repo, capsys):
     hook = _hook(repo)
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text("#!/bin/sh\necho meu hook\n")
@@ -126,12 +126,12 @@ def test_install_hook_nao_sobrescreve_hook_alheio(repo, capsys):
     assert "pre-commit" in capsys.readouterr().err
 
 
-def test_install_hook_num_worktree_grava_no_hooks_do_git_comum(con, repo, wt):
+def test_install_hook_in_worktree_writes_to_git_common_hooks(con, repo, wt):
     assert cli.main(["--repo", str(wt), "install-hook"]) == 0
-    assert guarda.ASSINATURA in _hook(repo).read_text()
+    assert guard.SIGNATURE in _hook(repo).read_text()
 
 
-def test_hook_instalado_bloqueia_commit_fora_do_escopo(con, repo, wt, tmp_path):
+def test_installed_hook_blocks_commit_outside_scope(con, repo, wt, tmp_path):
     cli.main(["--repo", str(repo), "install-hook"])
     env = {**os.environ, "BIFROST_DB": str(tmp_path / "estado" / "state.db")}
     _stage(wt, "fora.txt")
@@ -148,11 +148,11 @@ def test_hook_instalado_bloqueia_commit_fora_do_escopo(con, repo, wt, tmp_path):
     assert r.returncode == 0, r.stderr
 
 
-def test_install_hook_reconhece_o_hook_antigo_com_assinatura_em_portugues(repo):
+def test_install_hook_recognizes_old_hook_signature(repo):
     hook = _hook(repo)
     hook.parent.mkdir(parents=True, exist_ok=True)
     hook.write_text(
         "#!/bin/sh\n# ponte-hook: gerenciado por `ponte install-hook`\nexec ponte guard\n"
     )
     assert cli.main(["--repo", str(repo), "install-hook"]) == 0
-    assert guarda.ASSINATURA in hook.read_text()
+    assert guard.SIGNATURE in hook.read_text()

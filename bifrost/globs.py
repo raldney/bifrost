@@ -9,22 +9,22 @@ from functools import lru_cache
 
 
 @lru_cache(maxsize=512)
-def _compilar(padrao: str) -> re.Pattern[str]:
-    partes = padrao.split("/")
+def _compile(pattern: str) -> re.Pattern[str]:
+    parts = pattern.split("/")
     regex = ""
-    for i, parte in enumerate(partes):
-        ultima = i == len(partes) - 1
-        if parte == "**":
-            regex += ".*" if ultima else "(?:[^/]+/)*"
+    for i, part in enumerate(parts):
+        last = i == len(parts) - 1
+        if part == "**":
+            regex += ".*" if last else "(?:[^/]+/)*"
             continue
         regex += "".join(
-            "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in parte
+            "[^/]*" if c == "*" else "[^/]" if c == "?" else re.escape(c) for c in part
         )
-        if not ultima:
+        if not last:
             regex += "/"
     return re.compile(regex)
 
 
-def casa(caminho: str, padrao: str) -> bool:
-    """True if `caminho` (relative, with `/`) matches `padrao`."""
-    return _compilar(padrao).fullmatch(caminho) is not None
+def matches(path: str, pattern: str) -> bool:
+    """True if `path` (relative, with `/`) matches `pattern`."""
+    return _compile(pattern).fullmatch(path) is not None
