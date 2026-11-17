@@ -239,7 +239,7 @@ def test_the_event_strip_shows_from_100_columns(tmp_path: Path, width: int, visi
 
 
 @pytest.mark.parametrize(
-    ("theme", "label"), [(NORDIC, "Gjallarhorn · events"), (NEUTRAL, "Events")]
+    ("theme", "label"), [(NORDIC, "\u16b7 Gjallarhorn · events"), (NEUTRAL, "Events")]
 )
 def test_the_strip_title_comes_from_the_theme(tmp_path: Path, theme: str, label: str):
     make_project(tmp_path, ALPHA)

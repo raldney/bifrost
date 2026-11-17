@@ -46,9 +46,10 @@ from textual.worker import Worker, WorkerState
 from bifrost import config as config_module
 from bifrost import core, overview
 from bifrost.errors import BifrostError
-from bifrost.tui import actions, dialogs, load, themes
+from bifrost.tui import actions, dialogs, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.actions import REPO_UNKNOWN, Done
+from bifrost.tui.bridge import Bridge
 from bifrost.tui.dialogs import Field
 from bifrost.tui.screens import HelpScreen, PhaseScreen
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
@@ -153,25 +154,30 @@ class BifrostApp(App[None]):
         self._filter = ""
         self._wide = True
         self._write_ctx: tuple[str, int, frozenset[str], bool] | None = None  # the write running
+        self._queue_empty = False  # the queue shows its empty text: the Norse arc may show above it
         for theme in themes.build_textual_themes():
             self.register_theme(theme)
         self.theme = appearance.theme
 
     def compose(self) -> ComposeResult:
         yield Header()
+        yield Bridge(id="bridge", ascii_only=self._appearance.ascii_only)
         with Horizontal(id="body"):
             yield OptionList(id="projects")
             with TabbedContent(id="tabs"):
                 with (
                     TabPane(themes.label(self.theme, "queue"), id="queue"),
-                    Vertical(classes="pane"),
+                    Vertical(classes="pane", id="queue-pane"),
                 ):
+                    with Vertical(id="queue-art"):
+                        for index, row in enumerate(norse.ARC):
+                            yield Static(row, classes=f"arc-{index}")
                     yield Static("", id="queue-state", classes="state")
                     yield Input(placeholder="filter: id, title or lane", id="queue-filter")
                     yield DataTable(id="queue-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "reviews"), id="reviews"),
-                    VerticalScroll(classes="pane"),
+                    VerticalScroll(classes="pane", id="reviews-pane"),
                 ):
                     yield Static(
                         themes.label(self.theme, "waiting"),
@@ -189,19 +195,19 @@ class BifrostApp(App[None]):
                     yield DataTable(id="verdicts-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "agents"), id="agents"),
-                    Vertical(classes="pane"),
+                    Vertical(classes="pane", id="agents-pane"),
                 ):
                     yield Static("", id="agents-state", classes="state")
                     yield DataTable(id="agents-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "memory"), id="memory"),
-                    Vertical(classes="pane"),
+                    Vertical(classes="pane", id="memory-pane"),
                 ):
                     yield Static("", id="memory-state", classes="state")
                     yield DataTable(id="memory-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "events"), id="events"),
-                    Vertical(classes="pane"),
+                    Vertical(classes="pane", id="events-pane"),
                 ):
                     yield Static("", id="events-state", classes="state")
                     yield DataTable(id="events-table", cursor_type="row")
@@ -358,6 +364,8 @@ class BifrostApp(App[None]):
         self._clear_tables()
         self._set_link(False)
         self._render_strip(self.size.width)
+        self._render_bridge()
+        self._show_watch()
         if project is None:
             for key in DATA_KEYS:
                 self._settle(key, rows=0)
@@ -443,8 +451,29 @@ class BifrostApp(App[None]):
             return
         self._last_id = poll.last_id
         if poll.data is not None:
+            previous = self._data
             self._data = load.merge(self._data, poll.data, poll.tabs)
             self._render_tabs(poll.tabs)
+            self._flash_if_news(previous)
+
+    def _flash_if_news(self, previous: load.TabData) -> None:
+        """Gjallarhorn: a review that was not waiting, or a phase that just merged, shimmers the bar
+        once. Only in nordic, and never with reduced motion or animation level `none`."""
+        if not norse.motion_allowed(
+            self.theme,
+            ascii_only=self._appearance.ascii_only,
+            reduced_motion=self._appearance.reduced_motion,
+            animation_level=self.animation_level,
+        ):
+            return
+        news = norse.arrived(
+            (review.review for review in previous.pending),
+            (review.review for review in self._data.pending),
+            norse.crossed_ids(previous.queue),
+            norse.crossed_ids(self._data.queue),
+        )
+        if news:
+            self.query_one(Bridge).sweep()
 
     async def poll_now(self) -> None:
         """One poll now, and wait for it. The timer runs the same poll every `poll_interval`."""
@@ -501,6 +530,7 @@ class BifrostApp(App[None]):
             self._render_memory(self._data.memory)
         if "events" in tabs:
             self._render_events(self._data.events)
+        self._render_bridge()
 
     @contextmanager
     def _cursor_kept(self, table: DataTable[Text], *, follow_tail: bool = False) -> Generator[None]:
@@ -603,6 +633,7 @@ class BifrostApp(App[None]):
                     key=agent.session,
                 )
         self._settle("agents", rows=len(agents))
+        self._show_watch()
 
     def _render_memory(self, facts: tuple[overview.MemoryFact, ...]) -> None:
         table = self._table("#memory-table")
@@ -637,6 +668,15 @@ class BifrostApp(App[None]):
     def _settle(self, key: str, *, rows: int, hint: str | None = None) -> None:
         """The one place that decides a tab's message: no project, not initialized, an error,
         nothing when there are rows, the hint for this tab, then the empty text."""
+        if key == "queue":
+            self._queue_empty = (
+                rows == 0
+                and hint is None
+                and self.selected is not None
+                and self.selected.has_db
+                and "queue" not in self._data.errors
+            )
+            self._sync_art(self.size.width, self.size.height)
         if self.selected is None:
             self._set_state(key, self._no_selection_text())
         elif key in DATABASE_KEYS and not self.selected.has_db:
@@ -1080,17 +1120,55 @@ class BifrostApp(App[None]):
 
     def _relabel(self) -> None:
         name = self.theme
-        self.title = themes.app_title(name, ascii_only=self._appearance.ascii_only)
-        self.query_one("#projects", OptionList).border_title = themes.label(name, "projects")
+        ascii_only = self._appearance.ascii_only
+
+        def frame(panel: str) -> str:
+            return norse.frame_title(panel, themes.label(name, panel), name, ascii_only=ascii_only)
+
+        self._apply_look(self.size.width, self.size.height)
+        self.query_one("#projects", OptionList).border_title = frame("projects")
         tabs = self.query_one(TabbedContent)
         for key in TABS:
             tabs.get_tab(key).label = themes.label(name, key)
+            self.query_one(f"#{key}-pane").border_title = frame(key)
         self.query_one("#pending-heading", Static).update(Text(themes.label(name, "waiting")))
         self.query_one("#verdicts-heading", Static).update(Text(themes.label(name, "verdicts")))
-        self.query_one("#event-strip", Static).border_title = themes.label(name, "events")
+        self.query_one("#event-strip", Static).border_title = frame("events")
+        self._show_watch()
+        self._render_bridge()
         for screen in self.screen_stack:
             if isinstance(screen, PhaseScreen):
                 screen.relabel(name)
+
+    def _apply_look(self, width: int, height: int) -> None:
+        """The screen classes and the header title of the Norse effects, from the theme and size."""
+        name = self.theme
+        ascii_only = self._appearance.ascii_only
+        nordic = norse.is_nordic(name, ascii_only=ascii_only)
+        self.screen.set_class(nordic, "-nordic")
+        self.screen.set_class(nordic and norse.fits(width, height, norse.FRAMES_FROM), "-frames")
+        self.title = norse.header_title(name, ascii_only=ascii_only, width=width)
+        self._sync_art(width, height)
+
+    def _sync_art(self, width: int, height: int) -> None:
+        nordic = norse.is_nordic(self.theme, ascii_only=self._appearance.ascii_only)
+        shown = self._queue_empty and nordic and norse.fits(width, height, norse.ART_FROM)
+        self.query_one("#queue-art").display = shown
+
+    def _render_bridge(self) -> None:
+        merged, total = norse.progress(self._data.queue)
+        active = self.selected is not None and self.selected.has_db
+        palette = self.get_css_variables()
+        self.query_one(Bridge).set_progress(merged, total, active=active, palette=palette)
+
+    def _show_watch(self) -> None:
+        """Heimdall's count in the header: the agents connected to the selected project."""
+        if self.selected is None:
+            self.sub_title = ""
+            return
+        self.sub_title = norse.watch_label(
+            len(self._data.agents), self.theme, ascii_only=self._appearance.ascii_only
+        )
 
     def _sync_size(self, width: int, height: int) -> None:
         self.screen.set_class(width < MIN_WIDTH or height < MIN_HEIGHT, "-too-small")
@@ -1104,6 +1182,7 @@ class BifrostApp(App[None]):
         if wide != self._wide:
             self._wide = wide
             self._render_queue()
+        self._apply_look(width, height)
 
 
 def _key_tabs(action: str) -> str:

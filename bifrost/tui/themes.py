@@ -92,11 +92,13 @@ DEFAULT_POLL_INTERVAL = 1.0  # seconds between two reads of the event log
 
 @dataclass(frozen=True)
 class Appearance:
-    """The theme in use. `forced` means it cannot change at runtime (NO_COLOR, TERM=dumb)."""
+    """The theme in use. `forced` means it cannot change at runtime (NO_COLOR, TERM=dumb).
+    `reduced_motion` is set by BIFROST_REDUCED_MOTION: no shimmer, whatever the theme."""
 
     theme: str
     ascii_only: bool
     forced: bool
+    reduced_motion: bool = False
 
 
 def label(theme: str, key: str) -> str:
@@ -135,13 +137,15 @@ def resolve_appearance(
 ) -> Appearance:
     """Precedence: NO_COLOR (set at all) or TERM=dumb, then `--theme`, then the config file,
     then nordic."""
+    reduced = "BIFROST_REDUCED_MOTION" in env
     if "NO_COLOR" in env or env.get("TERM") == "dumb":
-        return Appearance(theme=NEUTRAL, ascii_only=True, forced=True)
+        return Appearance(NEUTRAL, ascii_only=True, forced=True, reduced_motion=reduced)
     if flag is not None:
-        return Appearance(theme=_known(flag), ascii_only=False, forced=False)
+        return Appearance(_known(flag), ascii_only=False, forced=False, reduced_motion=reduced)
     if config_theme is not None:
-        return Appearance(theme=_known(config_theme), ascii_only=False, forced=False)
-    return Appearance(theme=NORDIC, ascii_only=False, forced=False)
+        chosen = _known(config_theme)
+        return Appearance(chosen, ascii_only=False, forced=False, reduced_motion=reduced)
+    return Appearance(NORDIC, ascii_only=False, forced=False, reduced_motion=reduced)
 
 
 def default_config_path() -> Path:
@@ -216,6 +220,14 @@ def build_textual_themes() -> tuple[Theme, Theme]:
         surface="#3B4252",
         panel="#434C5E",
         dark=True,
+        # The bridge bands are the banner's (docs/assets/bifrost-banner.svg); unlit is nord3.
+        variables={
+            "bridge-red": "#e8553d",
+            "bridge-green": "#3fbf7f",
+            "bridge-blue": "#4d7cf0",
+            "bridge-unlit": "#4c566a",
+            "bridge-sweep": "#eceff4",
+        },
     )
     neutral = Theme(
         name=NEUTRAL,
@@ -230,6 +242,14 @@ def build_textual_themes() -> tuple[Theme, Theme]:
         surface="#262626",
         panel="#303030",
         dark=True,
+        # Neutral never draws the bridge: its variables are plain greys, so nothing is colored.
+        variables={
+            "bridge-red": "#7A7A7A",
+            "bridge-green": "#7A7A7A",
+            "bridge-blue": "#7A7A7A",
+            "bridge-unlit": "#3A3A3A",
+            "bridge-sweep": "#A8A8A8",
+        },
     )
     return nordic, neutral
 

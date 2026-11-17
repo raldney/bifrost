@@ -984,8 +984,8 @@ only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
 
 ### Themes
 
-- `nordic` (default) uses the saga names next to the technical ones (`Norns · queue`), and the ᛒ rune in the header.
-- `neutral` uses the technical names only, with a low-chroma palette.
+- `nordic` (default) uses the saga names next to the technical ones (`Norns · queue`), and the Norse effects below.
+- `neutral` uses the technical names only, with a low-chroma palette and none of the effects.
 
 The theme comes from, in order: `NO_COLOR` or `TERM=dumb` (forces `neutral` with ASCII glyphs, and `t` does
 nothing), then `--theme`, then `tui.toml`, then `nordic`.
@@ -996,6 +996,32 @@ nothing), then `--theme`, then `tui.toml`, then `nordic`.
 theme = "neutral"        # nordic | neutral
 poll_interval = 1.0      # seconds between two reads of the event log (positive number)
 ```
+
+### Norse effects (nordic only)
+
+`nordic` adds these to the saga names. Every one is drawn only in `nordic`: `neutral`, `NO_COLOR`, `TERM=dumb`
+and ASCII-only output draw none of them. Each effect repeats a word that is already on screen, so nothing is
+lost when it is off.
+
+- **Bifröst bar**: one line under the header, in the banner's three bands (red, green, blue). Its filled part is
+  the share of merged phases of the selected project, with the count at the end (`7/12 crossed`); the rest is
+  dotted. A project with no phases shows an unlit bar and no count. Hidden in `neutral`.
+- **Header**: from 80 columns, a rune band flanks the title: `ᚠᚢᚦᚨᚱᚲ ᛒ bifrost ᚲᚱᚨᚦᚢᚠ`. Below 80, `ᛒ bifrost`.
+- **Panels**: a double border around the projects list and around each tab's content, with a rune before each
+  border title: projects ᚱ (raidho, the road), queue ᚾ (naudiz, need), reviews ᛏ (tiwaz, judgement), agents
+  ᛉ (algiz, the watch), memory ᛟ (othala, what is kept), events ᚷ (gebo, the exchange). The frames need 80×20;
+  below that the panels keep their thin borders.
+- **Heimdall's watch**: the header counts the connected agents: `ᛉ 3 watching`. `neutral` says `3 agents`.
+- **Gjallarhorn**: when a poll brings a review that was not waiting, or a phase that just merged, the bar
+  shimmers once, for about 600 ms. No timer runs otherwise, and the owner's own reloads after a write do not
+  shimmer.
+- **The arc**: above the queue's empty text, a three-band arc of three lines, from 80×24. The text itself does
+  not change.
+
+They turn off in four ways. `t` switches to `neutral` at runtime. `--theme neutral` and `theme = "neutral"` in
+`tui.toml` choose it at start. `NO_COLOR` (set at all) or `TERM=dumb` force it, with ASCII glyphs. And
+`BIFROST_REDUCED_MOTION` (set at all) removes the motion only: the shimmer. The bar, the frames, the arc and the
+runes stay, since none of them moves.
 
 Status glyphs always come with a word in the table and the detail view, so the meaning does not depend on
 color. Without Unicode, `NO_COLOR` and `TERM=dumb` give the ASCII set: `o` ready, `*` working, `~` in review,

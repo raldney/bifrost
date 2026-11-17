@@ -98,6 +98,7 @@ Screen.-no-strip #event-strip {
 }
 
 Screen.-too-small Header,
+Screen.-too-small #bridge,
 Screen.-too-small #body,
 Screen.-too-small #link-state,
 Screen.-too-small #event-strip,
@@ -107,4 +108,56 @@ Screen.-too-small Footer {
 
 Screen.-too-small #too-small {
     display: block;
+}
+
+/* The Norse effects of `nordic` (bifrost/tui/norse.py). The app sets `-nordic` on the screen, and
+`-frames` when the terminal is wide enough for frames; neutral sets neither and keeps its look. */
+#bridge {
+    display: none;
+    height: 1;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+Screen.-nordic #bridge {
+    display: block;
+}
+
+Screen.-nordic #projects {
+    border: double $primary;
+}
+
+/* A double frame around each tab's content. Inside it there is no second border (the filter box
+drops its own), so the nesting stays one level deep. */
+Screen.-frames .pane {
+    border: double $primary;
+    border-title-color: $accent;
+}
+
+Screen.-frames #queue-filter {
+    border: none;
+    height: 1;
+    background: $surface;
+}
+
+/* The bridge arc above the empty queue; shown by the app only when the empty text is. */
+#queue-art {
+    height: auto;
+    align-horizontal: center;
+}
+
+#queue-art > Static {
+    width: auto;
+}
+
+.arc-0 {
+    color: $bridge-red;
+}
+
+.arc-1 {
+    color: $bridge-green;
+}
+
+.arc-2 {
+    color: $bridge-blue;
 }
