@@ -1,0 +1,41 @@
+/* Theme variables only: a literal color here would bypass the neutral theme and NO_COLOR. */
+
+Screen {
+    background: $background;
+}
+
+#body {
+    height: 1fr;
+}
+
+#projects {
+    width: 30;
+    border: round $primary;
+    border-title-color: $accent;
+    background: $surface;
+}
+
+#tabs {
+    width: 1fr;
+}
+
+.empty {
+    padding: 1 2;
+    color: $text-muted;
+}
+
+#too-small {
+    display: none;
+    padding: 1 2;
+    color: $error;
+}
+
+Screen.-too-small Header,
+Screen.-too-small #body,
+Screen.-too-small Footer {
+    display: none;
+}
+
+Screen.-too-small #too-small {
+    display: block;
+}

@@ -2,6 +2,7 @@
 
 import argparse
 import getpass
+import importlib.util
 import json
 import os
 import shutil
@@ -23,6 +24,7 @@ from bifrost import (
     memory,
     merge,
     migrate,
+    overview,
     plan,
     specs,
     state_mirror,
@@ -30,6 +32,7 @@ from bifrost import (
 )
 from bifrost import init as init_module
 from bifrost.log import log
+from bifrost.tui import themes as tui_themes
 
 
 def _interactive_terminal() -> bool:
@@ -853,7 +856,47 @@ def build_parser() -> argparse.ArgumentParser:
         help="the user authorizes the critical merge (asks for confirmation)",
     )
     v.add_argument("--no-fetch", "--sem-fetch", dest="no_fetch", action="store_true")
+    t = sub.add_parser("tui", help="opens the terminal UI (needs the `tui` extra)")
+    t.add_argument("--theme", choices=tui_themes.THEME_NAMES, help="nordic (default) or neutral")
+    t.add_argument("--project", metavar="NAME", help="preselects this project")
     return p
+
+
+def _textual_installed() -> bool:
+    return importlib.util.find_spec("textual") is not None
+
+
+def _known_project(name: str) -> bool:
+    return any(name in (project.id, project.name) for project in overview.discover())
+
+
+def _launch_tui(*, appearance: tui_themes.Appearance, project: str | None) -> None:
+    from bifrost.tui.app import run_tui  # lazy: Textual comes with the `tui` extra only
+
+    run_tui(appearance=appearance, project=project)
+
+
+def _tui(args: argparse.Namespace) -> int:
+    if not _textual_installed():
+        print(  # noqa: T201
+            "bifrost tui needs the tui extra; install with: uv sync --extra tui", file=sys.stderr
+        )
+        return 1
+    if not _interactive_terminal():
+        print(  # noqa: T201
+            "bifrost tui needs an interactive terminal (stdin and stdout must be a TTY)",
+            file=sys.stderr,
+        )
+        return 1
+    appearance = tui_themes.resolve_appearance(
+        flag=args.theme,
+        env=os.environ,
+        config_theme=tui_themes.read_config_theme(tui_themes.default_config_path()),
+    )
+    if args.project is not None and not _known_project(args.project):
+        raise core.BifrostError(f"unknown project: {args.project}", code="PROJECT_UNKNOWN")
+    _launch_tui(appearance=appearance, project=args.project)
+    return 0
 
 
 # Commands that never open the state database.
@@ -878,6 +921,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command in ("connect", "disconnect", "doctor"):
             return _manage(args)
+        if args.command == "tui":
+            return _tui(args)
         result = _execute(args)
     except _TimedOut:
         print("bifrost: timed out with nothing new", file=sys.stderr)  # noqa: T201
