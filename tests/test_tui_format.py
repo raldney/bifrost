@@ -261,3 +261,26 @@ def fmt_phase_statuses() -> list[str]:
         "OPEN", "IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED", "BLOCKED",
         "ABANDONED", "MERGED", "DROPPED",
     ]  # fmt: skip
+
+
+def _event(event_id: int, kind: str, ts: float) -> overview.Event:
+    return overview.Event(id=event_id, ts=ts, kind=kind, agent="claude-1", ref="p-001", data={})
+
+
+def test_strip_shows_the_two_newest_events_newest_first():
+    events = [_event(1, "phase_started", 1.0), _event(2, "review_claimed", 2.0),
+              _event(3, "review_decided", 3.0)]  # fmt: skip
+    lines = fmt.strip_lines(events, width=80, ascii_only=False)
+    assert len(lines) == 2
+    assert lines[0].startswith(fmt.clock(3.0))
+    assert "review_decided" in lines[0]
+    assert "review_claimed" in lines[1]
+
+
+def test_strip_lines_are_clipped_to_the_width():
+    lines = fmt.strip_lines([_event(1, "review_decided", 1.0)], width=12, ascii_only=True)
+    assert all(fmt.cell_width(line) <= 12 for line in lines)
+
+
+def test_strip_of_no_events_is_empty():
+    assert fmt.strip_lines([], width=80, ascii_only=False) == []

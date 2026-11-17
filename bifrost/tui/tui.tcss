@@ -57,6 +57,25 @@ Screen.-narrow.-picker #tabs {
     display: none;
 }
 
+/* The event strip (100 columns and wider) and the disconnected line sit between the body and the footer. */
+#link-state {
+    display: none;
+    padding: 0 1;
+    color: $error;
+}
+
+#event-strip {
+    height: 3;
+    padding: 0 1;
+    color: $text-muted;
+    border-top: round $primary;
+    border-title-color: $accent;
+}
+
+Screen.-no-strip #event-strip {
+    display: none;
+}
+
 #too-small {
     display: none;
     padding: 1 2;
@@ -65,6 +84,8 @@ Screen.-narrow.-picker #tabs {
 
 Screen.-too-small Header,
 Screen.-too-small #body,
+Screen.-too-small #link-state,
+Screen.-too-small #event-strip,
 Screen.-too-small Footer {
     display: none;
 }

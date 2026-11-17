@@ -385,6 +385,21 @@ def events_after(project: Project, last_id: int, limit: int = 100) -> list[Event
         con.close()
 
 
+def latest_event_id(project: Project) -> int:
+    """The newest event id, 0 when there is none. A poll starts here after a project switch, so the
+    history already in the log is not replayed."""
+    if not project.has_db:
+        return 0
+    con = open_read_only(project.db)
+    try:
+        if not _has(con, "events", _EVENT_COLUMNS):
+            return 0
+        row = con.execute("SELECT COALESCE(MAX(id), 0) FROM events").fetchone()
+    finally:
+        con.close()
+    return int(row[0])
+
+
 def recent_events(project: Project, limit: int = 50) -> list[Event]:
     """The last `limit` events (the tail of the log), oldest first. `events_after(project, 0)` gives
     the first events, which is the wrong end once the log is longer than one page."""

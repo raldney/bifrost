@@ -8,7 +8,7 @@ import time
 import unicodedata
 from collections.abc import Iterable, Sequence
 
-from bifrost.overview import Finding, PhaseDetail, QueueItem
+from bifrost.overview import Event, Finding, PhaseDetail, QueueItem
 from bifrost.tui import themes
 
 SEVERITIES: tuple[str, ...] = ("BLOCKER", "MAJOR", "MINOR")
@@ -17,6 +17,7 @@ _HELD = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED", 
 _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3600
 _SECONDS_PER_DAY = 86400
+STRIP_LINES = 2  # the event strip under the tabs: the newest events, one per line
 
 
 def humanize_age(seconds: float) -> str:
@@ -142,3 +143,16 @@ def _yes_no(flag: bool) -> str:
 
 def _join(values: Sequence[str]) -> str:
     return ", ".join(values) if values else "none"
+
+
+def strip_lines(events: Sequence[Event], *, width: int, ascii_only: bool) -> list[str]:
+    """The newest events of the strip, newest first, one line each, clipped to `width` cells."""
+    newest = list(reversed(events))[:STRIP_LINES]
+    return [
+        clip(
+            f"{clock(event.ts)} {event.agent or '-'} {event.kind} {event.ref or '-'}",
+            width,
+            ascii_only=ascii_only,
+        )
+        for event in newest
+    ]

@@ -12,6 +12,7 @@ from bifrost.tui.themes import (
     app_title,
     label,
     read_config_theme,
+    read_poll_interval,
     resolve_appearance,
     status_glyph,
 )
@@ -143,3 +144,37 @@ def test_config_with_unknown_theme_is_an_error(tmp_path: Path):
     with pytest.raises(BifrostError) as info:
         read_config_theme(file_path)
     assert info.value.code == "TUI_CONFIG_INVALID"
+
+
+def test_poll_interval_defaults_to_one_second_without_a_file(tmp_path: Path):
+    assert read_poll_interval(tmp_path / "tui.toml") == 1.0
+
+
+def test_poll_interval_is_read_from_the_tui_table(tmp_path: Path):
+    file_path = tmp_path / "tui.toml"
+    file_path.write_text("[tui]\npoll_interval = 0.25\n", encoding="utf-8")
+    assert read_poll_interval(file_path) == 0.25
+
+
+def test_poll_interval_accepts_an_integer_and_returns_a_float(tmp_path: Path):
+    file_path = tmp_path / "tui.toml"
+    file_path.write_text("[tui]\npoll_interval = 2\n", encoding="utf-8")
+    value = read_poll_interval(file_path)
+    assert value == 2.0
+    assert isinstance(value, float)
+
+
+@pytest.mark.parametrize("value", ["0", "0.0", "-1", '"1"', "true", "nan", "inf"])
+def test_poll_interval_must_be_a_positive_finite_number(tmp_path: Path, value: str):
+    file_path = tmp_path / "tui.toml"
+    file_path.write_text(f"[tui]\npoll_interval = {value}\n", encoding="utf-8")
+    with pytest.raises(BifrostError) as caught:
+        read_poll_interval(file_path)
+    assert caught.value.code == "TUI_CONFIG_INVALID"
+
+
+def test_poll_interval_and_theme_share_one_table(tmp_path: Path):
+    file_path = tmp_path / "tui.toml"
+    file_path.write_text('[tui]\ntheme = "neutral"\npoll_interval = 3\n', encoding="utf-8")
+    assert read_config_theme(file_path) == NEUTRAL
+    assert read_poll_interval(file_path) == 3.0

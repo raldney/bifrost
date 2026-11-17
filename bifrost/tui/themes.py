@@ -5,6 +5,7 @@ Themes are data. `nordic` is the default and uses the saga names next to the tec
 force `neutral` with ASCII glyphs, and nothing else overrides that.
 """
 
+import math
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -86,6 +87,8 @@ _PHASE_KEYS: Mapping[str, str] = {
 
 _TITLE_RUNE = "ᛒ"
 
+DEFAULT_POLL_INTERVAL = 1.0  # seconds between two reads of the event log
+
 
 @dataclass(frozen=True)
 class Appearance:
@@ -148,6 +151,33 @@ def default_config_path() -> Path:
 def read_config_theme(path: Path) -> str | None:
     """`[tui] theme` from the config file. A missing file or table gives None; a broken file
     is an error."""
+    table = _read_tui_table(path)
+    value = None if table is None else table.get("theme")
+    if value is None:
+        return None
+    if not isinstance(value, str) or value not in THEME_NAMES:
+        raise BifrostError(
+            f"invalid {path}: [tui] theme must be one of {', '.join(THEME_NAMES)}",
+            code="TUI_CONFIG_INVALID",
+        )
+    return value
+
+
+def read_poll_interval(path: Path) -> float:
+    """`[tui] poll_interval` in seconds: a positive, finite number. Missing gives the default."""
+    table = _read_tui_table(path)
+    value = None if table is None else table.get("poll_interval")
+    if value is None:
+        return DEFAULT_POLL_INTERVAL
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _bad_interval(path)
+    if not math.isfinite(value) or value <= 0:
+        raise _bad_interval(path)
+    return float(value)
+
+
+def _read_tui_table(path: Path) -> dict[str, object] | None:
+    """The `[tui]` table of the config file, or None when the file or the table is missing."""
     if not path.is_file():
         return None
     try:
@@ -159,15 +189,14 @@ def read_config_theme(path: Path) -> str | None:
         return None
     if not _is_table(table):
         raise BifrostError(f"invalid {path}: [tui] must be a table", code="TUI_CONFIG_INVALID")
-    value = table.get("theme")
-    if value is None:
-        return None
-    if not isinstance(value, str) or value not in THEME_NAMES:
-        raise BifrostError(
-            f"invalid {path}: [tui] theme must be one of {', '.join(THEME_NAMES)}",
-            code="TUI_CONFIG_INVALID",
-        )
-    return value
+    return table
+
+
+def _bad_interval(path: Path) -> BifrostError:
+    return BifrostError(
+        f"invalid {path}: [tui] poll_interval must be a positive number of seconds",
+        code="TUI_CONFIG_INVALID",
+    )
 
 
 def build_textual_themes() -> tuple[Theme, Theme]:

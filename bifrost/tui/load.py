@@ -1,12 +1,15 @@
 """The reads behind the tabs of one project, gathered in one place so the app can run them in a
 thread worker. No Textual import.
 
-Each read is isolated: a read that fails with `BifrostError` or `sqlite3.Error` becomes that tab's
-error message, and the other tabs still get their data.
+Each read is isolated: a read that fails with `BifrostError`, `sqlite3.Error` or `ValueError` (a
+corrupted JSON cell) becomes that tab's error message, and the other tabs still get their data.
+
+A poll reads the event log after the last id seen and says which tabs the new events touch. Only
+those tabs are read again: one batch, one read.
 """
 
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
 from bifrost import overview
@@ -14,6 +17,28 @@ from bifrost.errors import BifrostError
 
 EVENTS_SHOWN = 50
 VERDICTS_SHOWN = 20
+
+ALL_TABS: frozenset[str] = frozenset({"queue", "reviews", "agents", "memory", "events"})
+# The data fields each tab fills. `reviews` fills two: the waiting list and the verdicts.
+TAB_FIELDS: Mapping[str, tuple[str, ...]] = {
+    "queue": ("queue",),
+    "reviews": ("pending", "verdicts"),
+    "agents": ("agents",),
+    "memory": ("memory",),
+    "events": ("events",),
+}
+# Event kind (`core._event`) -> the tabs that show what it changes. The events tab shows every kind.
+_KIND_TABS: Mapping[str, frozenset[str]] = {
+    "phase_started": frozenset({"queue"}),
+    "review_requested": frozenset({"queue", "reviews"}),
+    "review_claimed": frozenset({"queue", "reviews"}),
+    "review_decided": frozenset({"queue", "reviews"}),
+    "agent_connected": frozenset({"agents", "queue"}),
+    "agent_disconnected": frozenset({"agents", "queue"}),
+    "agent_lost": frozenset({"agents", "queue"}),
+}
+_ALWAYS = "events"
+_EVENTS_READ_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -27,25 +52,101 @@ class TabData:
     errors: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
-def load_tabs(project: overview.Project, now: float | None = None) -> TabData:
+@dataclass(frozen=True)
+class Poll:
+    """`last_id` is the cursor after the poll. `tabs` and `data` are set only when something was
+    read again: `data` holds the fresh fields of exactly `tabs`."""
+
+    last_id: int
+    tabs: frozenset[str]
+    data: TabData | None
+
+
+def tabs_for_kinds(kinds: Iterable[str]) -> frozenset[str]:
+    """The tabs a batch of events touches. An empty batch touches nothing; a kind not in the map
+    (a newer bifrost wrote it) reloads every tab, which is always correct, just slower."""
+    tabs: set[str] = set()
+    for kind in kinds:
+        mapped = _KIND_TABS.get(kind)
+        if mapped is None:
+            return ALL_TABS
+        tabs |= mapped
+    if not tabs:
+        return frozenset()
+    return frozenset(tabs | {_ALWAYS})
+
+
+def load_tabs(
+    project: overview.Project, now: float | None = None, tabs: frozenset[str] = ALL_TABS
+) -> TabData:
     errors: dict[str, str] = {}
-    queue = _attempt(errors, "queue", lambda: overview.queue(project, now))
-    pending = _attempt(errors, "pending", lambda: overview.pending_reviews(project, now))
-    verdicts = _attempt(
-        errors, "verdicts", lambda: overview.latest_verdicts(project, VERDICTS_SHOWN)
+    reviews = "reviews" in tabs
+    queue = _read(errors, "queue" in tabs, "queue", lambda: overview.queue(project, now))
+    pending = _read(errors, reviews, "pending", lambda: overview.pending_reviews(project, now))
+    verdicts = _read(
+        errors, reviews, "verdicts", lambda: overview.latest_verdicts(project, VERDICTS_SHOWN)
     )
-    agents = _attempt(errors, "agents", lambda: overview.agents(project))
-    memory = _attempt(errors, "memory", lambda: overview.memory_facts(project))
-    events = _attempt(errors, "events", lambda: overview.recent_events(project, EVENTS_SHOWN))
+    agents = _read(errors, "agents" in tabs, "agents", lambda: overview.agents(project))
+    memory = _read(errors, "memory" in tabs, "memory", lambda: overview.memory_facts(project))
+    events = _read(
+        errors, "events" in tabs, "events", lambda: overview.recent_events(project, EVENTS_SHOWN)
+    )
     return TabData(
-        queue=tuple(queue), pending=tuple(pending), verdicts=tuple(verdicts),
-        agents=tuple(agents), memory=tuple(memory), events=tuple(events), errors=errors,
-    )  # fmt: skip
+        queue=queue,
+        pending=pending,
+        verdicts=verdicts,
+        agents=agents,
+        memory=memory,
+        events=events,
+        errors=errors,
+    )
 
 
-def _attempt[T](errors: dict[str, str], tab: str, read: Callable[[], list[T]]) -> list[T]:
+def merge(previous: TabData, fresh: TabData, tabs: frozenset[str]) -> TabData:
+    """`previous` with the fields of `tabs` taken from `fresh`; the other tabs keep their data and
+    their errors."""
+    fields = {name for tab in tabs for name in TAB_FIELDS[tab]}
+    errors = {k: v for k, v in previous.errors.items() if k not in fields}
+    errors.update({k: v for k, v in fresh.errors.items() if k in fields})
+    return TabData(
+        queue=fresh.queue if "queue" in fields else previous.queue,
+        pending=fresh.pending if "pending" in fields else previous.pending,
+        verdicts=fresh.verdicts if "verdicts" in fields else previous.verdicts,
+        agents=fresh.agents if "agents" in fields else previous.agents,
+        memory=fresh.memory if "memory" in fields else previous.memory,
+        events=fresh.events if "events" in fields else previous.events,
+        errors=errors,
+    )
+
+
+def poll(project: overview.Project, last_id: int | None) -> Poll:
+    """One read of the event log after `last_id`. Without a cursor (the first read of a project
+    that could not seed one) it seeds the cursor and reads everything. A log that is now shorter
+    than the cursor was replaced: start over and reload everything. Raises the read errors; the
+    app turns them into the disconnected indicator."""
+    if last_id is None:
+        return Poll(overview.latest_event_id(project), ALL_TABS, load_tabs(project))
+    batch = overview.events_after(project, last_id, _EVENTS_READ_LIMIT)
+    if not batch:
+        latest = overview.latest_event_id(project)
+        if latest < last_id:
+            return Poll(latest, ALL_TABS, load_tabs(project))
+        return Poll(last_id, frozenset(), None)
+    tabs = tabs_for_kinds(event.kind for event in batch)
+    return Poll(batch[-1].id, tabs, load_tabs(project, tabs=tabs))
+
+
+def _read[T](
+    errors: dict[str, str], enabled: bool, key: str, read: Callable[[], list[T]]
+) -> tuple[T, ...]:
+    if not enabled:
+        return ()
+    return tuple(_attempt(errors, key, read))
+
+
+def _attempt[T](errors: dict[str, str], key: str, read: Callable[[], list[T]]) -> list[T]:
     try:
         return read()
-    except (BifrostError, sqlite3.Error) as exc:
-        errors[tab] = str(exc)
+    except (BifrostError, sqlite3.Error, ValueError) as exc:
+        errors[key] = str(exc)
         return []

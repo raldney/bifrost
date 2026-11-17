@@ -870,10 +870,12 @@ def _known_project(name: str) -> bool:
     return any(name in (project.id, project.name) for project in overview.discover())
 
 
-def _launch_tui(*, appearance: tui_themes.Appearance, project: str | None) -> None:
+def _launch_tui(
+    *, appearance: tui_themes.Appearance, project: str | None, poll_interval: float
+) -> None:
     from bifrost.tui.app import run_tui  # lazy: Textual comes with the `tui` extra only
 
-    run_tui(appearance=appearance, project=project)
+    run_tui(appearance=appearance, project=project, poll_interval=poll_interval)
 
 
 def _tui(args: argparse.Namespace) -> int:
@@ -888,14 +890,16 @@ def _tui(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    config = tui_themes.default_config_path()
     appearance = tui_themes.resolve_appearance(
         flag=args.theme,
         env=os.environ,
-        config_theme=tui_themes.read_config_theme(tui_themes.default_config_path()),
+        config_theme=tui_themes.read_config_theme(config),
     )
+    poll_interval = tui_themes.read_poll_interval(config)
     if args.project is not None and not _known_project(args.project):
         raise core.BifrostError(f"unknown project: {args.project}", code="PROJECT_UNKNOWN")
-    _launch_tui(appearance=appearance, project=args.project)
+    _launch_tui(appearance=appearance, project=args.project, poll_interval=poll_interval)
     return 0
 
 

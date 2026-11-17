@@ -11,11 +11,17 @@ Launch = tuple[Appearance, str | None]
 
 
 @pytest.fixture
-def launches(monkeypatch: pytest.MonkeyPatch) -> list[Launch]:
+def intervals() -> list[float]:
+    return []
+
+
+@pytest.fixture
+def launches(monkeypatch: pytest.MonkeyPatch, intervals: list[float]) -> list[Launch]:
     calls: list[Launch] = []
 
-    def fake_launch(*, appearance: Appearance, project: str | None) -> None:
+    def fake_launch(*, appearance: Appearance, project: str | None, poll_interval: float) -> None:
         calls.append((appearance, project))
+        intervals.append(poll_interval)
 
     monkeypatch.setattr(cli, "_textual_installed", lambda: True)
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
@@ -71,3 +77,17 @@ def test_no_color_beats_the_theme_flag(monkeypatch: pytest.MonkeyPatch, launches
     monkeypatch.setenv("NO_COLOR", "1")
     assert cli.main(["tui", "--theme", "nordic"]) == 0
     assert launches == [(Appearance(theme="neutral", ascii_only=True, forced=True), None)]
+
+
+def test_poll_interval_from_the_config_reaches_the_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    launches: list[Launch],
+    intervals: list[float],
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / ".config" / "bifrost"
+    config.mkdir(parents=True)
+    (config / "tui.toml").write_text("[tui]\npoll_interval = 0.5\n", encoding="utf-8")
+    assert cli.main(["tui"]) == 0
+    assert intervals == [0.5]

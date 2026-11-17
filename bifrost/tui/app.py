@@ -1,12 +1,21 @@
-"""The Textual app: projects on the left, five tabs on the right, footer with key hints.
+"""The Textual app: projects on the left, five tabs on the right, the event strip at the bottom and
+footer with key hints.
 
-Every read runs in a thread worker (`load.load_tabs`); the UI loop only renders the result. A result
-that arrives after another project was selected is dropped. Each tab has designed states: loading,
-empty (with the command that fills it), error (the core's message; the app stays up), and not
-initialized (a project with no database gets no database from us).
+Every read runs in a thread worker (`load.load_tabs`, `load.poll`); the UI loop only renders the
+result. A result that arrives after another project was selected is dropped. Each tab has designed
+states: loading, empty (with the command that fills it), error (the core's message; the app stays
+up), and not initialized (a project with no database gets no database from us).
+
+Live: a poll reads the event log every `poll_interval` seconds. A batch of events reloads only the
+tabs it touches, once. The 5 s tick refreshes the relative ages without reading. A database that
+cannot be read shows a non-modal "disconnected" line; the poll keeps trying and reloads everything
+when it is back.
 """
 
+import sqlite3
 import time
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -28,17 +37,21 @@ from textual.widgets import (
 )
 from textual.widgets.data_table import RowKey
 from textual.widgets.option_list import Option
+from textual.worker import Worker
 
 from bifrost import overview
 from bifrost.errors import BifrostError
 from bifrost.tui import format as fmt
 from bifrost.tui import load, themes
 from bifrost.tui.screens import PhaseScreen
-from bifrost.tui.themes import NEUTRAL, NORDIC, Appearance
+from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
 
 MIN_WIDTH = 60
 MIN_HEIGHT = 16
 WIDE_FROM = 80  # below this the project list is a picker (`p`) and statuses show the glyph only
+STRIP_FROM = 100  # below this the event strip is hidden; the Events tab stays
+STRIP_PADDING = 2  # the strip's side padding, in cells
+AGE_TICK_SECONDS = 5.0  # relative ages refresh on this tick, from the rows already read
 TOO_SMALL = f"terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
 TABS = ("queue", "reviews", "agents", "memory", "events")
 TABLE_IDS = (
@@ -60,6 +73,9 @@ REPO_UNKNOWN = (
 NO_PROJECTS = "no projects on this machine"
 NO_SELECTION = "pick a project on the left (enter)"
 LOADING = "loading..."
+DISCONNECTED = "disconnected: the state database cannot be read; retrying"
+# What a read of the database can raise when the file is gone, locked, corrupted or unreadable.
+_UNREADABLE = (BifrostError, OSError, sqlite3.Error, ValueError)
 _EMPTY = {
     "queue": "no phases yet: run `bifrost plan sync`",
     "pending": "no reviews waiting",
@@ -83,25 +99,31 @@ class BifrostApp(App[None]):
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         *,
         state_root: Path | None,
         registry: Path | None,
         appearance: Appearance,
         project: str | None = None,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         super().__init__()
         self._state_dir = state_root
         self._project_registry = registry
         self._appearance = appearance
         self._preselect = project
+        self._poll_interval = poll_interval
+        self._clock = clock
         self.projects: list[overview.Project] = []
         self.selected: overview.Project | None = None
         self._projects_loaded = False
         self._generation = 0
-        self._errors: dict[str, str] = {}
-        self._queue: list[overview.QueueItem] = []
+        self._data = load.TabData()
+        self._last_id: int | None = None  # the newest event this project's screen reflects
+        self._disconnected = False
+        self._poll_worker: Worker[None] | None = None
         self._filter = ""
         self._wide = True
         for theme in themes.build_textual_themes():
@@ -156,6 +178,8 @@ class BifrostApp(App[None]):
                 ):
                     yield Static("", id="events-state", classes="state")
                     yield DataTable(id="events-table", cursor_type="row")
+        yield Static(DISCONNECTED, id="link-state")
+        yield Static("", id="event-strip")
         yield Static(TOO_SMALL, id="too-small")
         yield Footer()
 
@@ -164,6 +188,8 @@ class BifrostApp(App[None]):
         self._relabel()
         self._sync_size(self.size.width, self.size.height)
         self.run_worker(self._load_projects, thread=True, exclusive=True, group="projects")
+        self.set_interval(self._poll_interval, self._tick_poll)
+        self.set_interval(AGE_TICK_SECONDS, self.refresh_ages)
 
     def on_resize(self, event: events.Resize) -> None:
         self._sync_size(event.size.width, event.size.height)
@@ -278,17 +304,25 @@ class BifrostApp(App[None]):
             return
         self.selected = project
         self._generation += 1
-        self._errors = {}
-        self._queue = []
+        self._data = load.TabData()
+        self._last_id = None
         self._filter = ""
         self._clear_filter_box()
         self._clear_tables()
+        self._set_link(False)
+        self._render_strip(self.size.width)
         if project is None:
             for key in DATA_KEYS:
                 self._settle(key, rows=0)
             return
         for key in DATA_KEYS:
             self._set_state(key, LOADING)
+        self._start_full_load()
+
+    def _start_full_load(self) -> None:
+        project = self.selected
+        if project is None:
+            return
         generation = self._generation
         self.run_worker(
             lambda: self._read_tabs(project, generation),
@@ -296,19 +330,81 @@ class BifrostApp(App[None]):
         )  # fmt: skip
 
     def _read_tabs(self, project: overview.Project, generation: int) -> None:
-        self.call_from_thread(self._show_tabs, generation, load.load_tabs(project))
+        # The cursor is read before the tabs: an event that lands in between is shown and polled
+        # again, never missed.
+        try:
+            last_id: int | None = overview.latest_event_id(project)
+        except _UNREADABLE:
+            last_id = None  # the poll seeds the cursor once the log is readable
+        self.call_from_thread(self._show_tabs, generation, load.load_tabs(project), last_id)
 
-    def _show_tabs(self, generation: int, data: load.TabData) -> None:
+    def _show_tabs(self, generation: int, data: load.TabData, last_id: int | None) -> None:
         if generation != self._generation:
             return
-        self._errors = dict(data.errors)
-        self._queue = list(data.queue)
-        self._render_queue()
-        self._render_pending(data.pending)
-        self._render_verdicts(data.verdicts)
-        self._render_agents(data.agents, data.queue)
-        self._render_memory(data.memory)
-        self._render_events(data.events)
+        self._data = data
+        self._last_id = last_id
+        self._set_link(last_id is None)
+        self._render_tabs(load.ALL_TABS)
+
+    # ── live refresh ──────────────────────────────────────────────────────────────────────────
+
+    def _tick_poll(self) -> None:
+        worker = self._poll_worker
+        if worker is not None and not worker.is_finished:
+            return  # the last read has not come back yet: never two polls at once
+        self._poll_worker = self._start_poll()
+
+    def _start_poll(self) -> Worker[None] | None:
+        project = self.selected
+        if project is None or (self._last_id is None and not self._disconnected):
+            return None  # the first read of this project is still running
+        generation, last_id = self._generation, self._last_id
+        return self.run_worker(
+            lambda: self._poll_project(project, generation, last_id),
+            thread=True, group="poll", exclusive=True,
+        )  # fmt: skip
+
+    def _poll_project(
+        self, project: overview.Project, generation: int, last_id: int | None
+    ) -> None:
+        try:
+            poll = load.poll(project, last_id)
+        except _UNREADABLE:
+            self.call_from_thread(self._show_unreadable, generation)
+            return
+        self.call_from_thread(self._apply_poll, generation, poll)
+
+    def _show_unreadable(self, generation: int) -> None:
+        if generation == self._generation:
+            self._set_link(True)
+
+    def _apply_poll(self, generation: int, poll: load.Poll) -> None:
+        if generation != self._generation:
+            return  # the project changed while the read ran
+        if self._disconnected:
+            self._set_link(False)
+            self._start_full_load()  # the database is back: read all of it, not only this batch
+            return
+        self._last_id = poll.last_id
+        if poll.data is not None:
+            self._data = load.merge(self._data, poll.data, poll.tabs)
+            self._render_tabs(poll.tabs)
+
+    async def poll_now(self) -> None:
+        """One poll now, and wait for it. The timer runs the same poll every `poll_interval`."""
+        self._tick_poll()
+        worker = self._poll_worker
+        if worker is not None:
+            await worker.wait()
+
+    def refresh_ages(self) -> None:
+        """The 5 s tick: the relative ages of the agents, from the rows already on screen."""
+        if self._data.agents:
+            self._render_agents(self._data.agents, self._data.queue)
+
+    def _set_link(self, disconnected: bool) -> None:
+        self._disconnected = disconnected
+        self.query_one("#link-state", Static).display = disconnected
 
     # ── rendering ─────────────────────────────────────────────────────────────────────────────
 
@@ -336,103 +432,151 @@ class BifrostApp(App[None]):
         box.value = ""
         box.display = False
 
+    def _render_tabs(self, tabs: frozenset[str]) -> None:
+        """Renders the tabs that changed, from the data on hand. Nothing here reads the database."""
+        if "queue" in tabs:
+            self._render_queue()
+        if "queue" in tabs or "agents" in tabs:
+            self._render_agents(self._data.agents, self._data.queue)  # HOLDS reads the queue
+        if "reviews" in tabs:
+            self._render_pending(self._data.pending)
+            self._render_verdicts(self._data.verdicts)
+        if "memory" in tabs:
+            self._render_memory(self._data.memory)
+        if "events" in tabs:
+            self._render_events(self._data.events)
+
+    @contextmanager
+    def _cursor_kept(self, table: DataTable[Text], *, follow_tail: bool = False) -> Generator[None]:
+        """Keeps the highlighted row across a rebuild of `table`: the same row key if the row is
+        still there, else the same position, clamped. With `follow_tail`, a cursor on the last row
+        (or on an empty table) moves to the new last row."""
+        before = [str(row.key.value) for row in table.ordered_rows]
+        index = table.cursor_row
+        key = before[index] if index < len(before) else None
+        at_tail = index >= len(before) - 1
+        yield
+        count = table.row_count
+        if count == 0:
+            return
+        if follow_tail and at_tail:
+            table.move_cursor(row=count - 1)
+            return
+        after = [str(row.key.value) for row in table.ordered_rows]
+        target = after.index(key) if key in after else min(index, count - 1)
+        table.move_cursor(row=target)
+
+    def _render_strip(self, width: int) -> None:
+        lines = fmt.strip_lines(
+            self._data.events,
+            width=max(1, width - STRIP_PADDING),
+            ascii_only=self._appearance.ascii_only,
+        )
+        self.query_one("#event-strip", Static).update(Text("\n".join(lines)))
+
     def _render_queue(self) -> None:
         table = self._table("#queue-table")
-        visible = fmt.filter_queue(self._queue, self._filter)
+        visible = fmt.filter_queue(self._data.queue, self._filter)
         ascii_only = self._appearance.ascii_only
-        table.clear()
-        for item in visible:
-            status = themes.status_cell(
-                themes.phase_status_key(item.status), wide=self._wide, ascii_only=ascii_only
-            )
-            table.add_row(
-                Text(item.id),
-                Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
-                Text(item.lane or "-"),
-                Text(status),
-                Text(item.agent or "-"),
-                key=item.id,
-            )
+        with self._cursor_kept(table):
+            table.clear()
+            for item in visible:
+                status = themes.status_cell(
+                    themes.phase_status_key(item.status), wide=self._wide, ascii_only=ascii_only
+                )
+                table.add_row(
+                    Text(item.id),
+                    Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
+                    Text(item.lane or "-"),
+                    Text(status),
+                    Text(item.agent or "-"),
+                    key=item.id,
+                )
         hint = None
-        if self._queue and not visible:
+        if self._data.queue and not visible:
             hint = f"no phase matches {self._filter.strip()!r}; esc clears"
         self._settle("queue", rows=len(visible), hint=hint)
 
     def _render_pending(self, rows: tuple[overview.PendingReview, ...]) -> None:
         table = self._table("#pending-table")
-        table.clear()
         ascii_only = self._appearance.ascii_only
-        for review in rows:
-            table.add_row(
-                Text(str(review.review)),
-                Text(review.phase),
-                Text(fmt.clip(review.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
-                Text(review.implemented_by),
-                Text(review.criticality),
-                key=f"p{review.review}",
-            )
+        with self._cursor_kept(table):
+            table.clear()
+            for review in rows:
+                table.add_row(
+                    Text(str(review.review)),
+                    Text(review.phase),
+                    Text(fmt.clip(review.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
+                    Text(review.implemented_by),
+                    Text(review.criticality),
+                    key=f"p{review.review}",
+                )
         self._settle("pending", rows=len(rows))
 
     def _render_verdicts(self, rows: tuple[overview.Verdict, ...]) -> None:
         table = self._table("#verdicts-table")
-        table.clear()
         ascii_only = self._appearance.ascii_only
-        for verdict in rows:
-            counts = fmt.count_findings(verdict.findings)
-            status = themes.status_cell(verdict.verdict, wide=self._wide, ascii_only=ascii_only)
-            table.add_row(
-                Text(str(verdict.review)),
-                Text(verdict.phase),
-                Text(status),
-                Text(verdict.implemented_by),
-                *(Text(str(counts[s])) for s in fmt.SEVERITIES),
-                key=f"v{verdict.review}",
-            )
+        with self._cursor_kept(table):
+            table.clear()
+            for verdict in rows:
+                counts = fmt.count_findings(verdict.findings)
+                status = themes.status_cell(verdict.verdict, wide=self._wide, ascii_only=ascii_only)
+                table.add_row(
+                    Text(str(verdict.review)),
+                    Text(verdict.phase),
+                    Text(status),
+                    Text(verdict.implemented_by),
+                    *(Text(str(counts[s])) for s in fmt.SEVERITIES),
+                    key=f"v{verdict.review}",
+                )
         self._settle("verdicts", rows=len(rows))
 
     def _render_agents(
         self, agents: tuple[overview.AgentSession, ...], queue: tuple[overview.QueueItem, ...]
     ) -> None:
         table = self._table("#agents-table")
-        table.clear()
-        now = time.time()
-        for agent in agents:
-            table.add_row(
-                Text(agent.agent),
-                Text(agent.client or "-"),
-                Text(fmt.humanize_age(now - agent.last_seen)),
-                Text(fmt.held_phase(agent.agent, queue) or "-"),
-                key=agent.session,
-            )
+        now = self._clock()
+        with self._cursor_kept(table):
+            table.clear()
+            for agent in agents:
+                table.add_row(
+                    Text(agent.agent),
+                    Text(agent.client or "-"),
+                    Text(fmt.humanize_age(now - agent.last_seen)),
+                    Text(fmt.held_phase(agent.agent, queue) or "-"),
+                    key=agent.session,
+                )
         self._settle("agents", rows=len(agents))
 
     def _render_memory(self, facts: tuple[overview.MemoryFact, ...]) -> None:
         table = self._table("#memory-table")
-        table.clear()
         ascii_only = self._appearance.ascii_only
-        for fact in facts:
-            table.add_row(
-                Text(fact.tag or "general"),
-                Text(fmt.clip(fact.text, _MEMORY_TEXT_WIDTH, ascii_only=ascii_only)),
-                Text(fact.id),
-                key=fact.id,
-            )
+        with self._cursor_kept(table):
+            table.clear()
+            for fact in facts:
+                table.add_row(
+                    Text(fact.tag or "general"),
+                    Text(fmt.clip(fact.text, _MEMORY_TEXT_WIDTH, ascii_only=ascii_only)),
+                    Text(fact.id),
+                    key=fact.id,
+                )
         repo_known = self.selected is None or self.selected.repo is not None
         self._settle("memory", rows=len(facts), hint=None if repo_known else REPO_UNKNOWN)
 
     def _render_events(self, events: tuple[overview.Event, ...]) -> None:
         table = self._table("#events-table")
-        table.clear()
-        for event in events:
-            table.add_row(
-                Text(fmt.clock(event.ts)),
-                Text(event.agent or "-"),
-                Text(event.kind),
-                Text(event.ref or "-"),
-            )
-        if events:
-            table.move_cursor(row=len(events) - 1)
+        with self._cursor_kept(table, follow_tail=True):
+            table.clear()
+            for event in events:
+                table.add_row(
+                    Text(fmt.clock(event.ts)),
+                    Text(event.agent or "-"),
+                    Text(event.kind),
+                    Text(event.ref or "-"),
+                    key=str(event.id),
+                )
         self._settle("events", rows=len(events))
+        self._render_strip(self.size.width)
 
     def _settle(self, key: str, *, rows: int, hint: str | None = None) -> None:
         """The one place that decides a tab's message: no project, not initialized, an error,
@@ -441,8 +585,8 @@ class BifrostApp(App[None]):
             self._set_state(key, self._no_selection_text())
         elif key in DATABASE_KEYS and not self.selected.has_db:
             self._set_state(key, NOT_INITIALIZED)
-        elif key in self._errors:
-            self._set_state(key, f"error: {self._errors[key]}", error=True)
+        elif key in self._data.errors:
+            self._set_state(key, f"error: {self._data.errors[key]}", error=True)
         elif rows:
             self._set_state(key, None)
         else:
@@ -470,6 +614,7 @@ class BifrostApp(App[None]):
             tabs.get_tab(key).label = themes.label(name, key)
         self.query_one("#pending-heading", Static).update(Text(themes.label(name, "waiting")))
         self.query_one("#verdicts-heading", Static).update(Text(themes.label(name, "verdicts")))
+        self.query_one("#event-strip", Static).border_title = themes.label(name, "events")
         for screen in self.screen_stack:
             if isinstance(screen, PhaseScreen):
                 screen.relabel(name)
@@ -480,6 +625,8 @@ class BifrostApp(App[None]):
         self.screen.set_class(narrow, "-narrow")
         if not narrow:
             self.screen.set_class(False, "-picker")
+        self.screen.set_class(width < STRIP_FROM, "-no-strip")
+        self._render_strip(width)
         wide = not narrow
         if wide != self._wide:
             self._wide = wide
@@ -492,7 +639,12 @@ def run_tui(
     project: str | None = None,
     state_root: Path | None = None,
     registry: Path | None = None,
+    poll_interval: float = DEFAULT_POLL_INTERVAL,
 ) -> None:
     BifrostApp(
-        state_root=state_root, registry=registry, appearance=appearance, project=project
+        state_root=state_root,
+        registry=registry,
+        appearance=appearance,
+        project=project,
+        poll_interval=poll_interval,
     ).run()
