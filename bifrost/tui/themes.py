@@ -28,6 +28,9 @@ _LABELS: Mapping[str, Mapping[str, str]] = {
         "agents": "Watch · agents",
         "memory": "Runes · memory",
         "events": "Gjallarhorn · events",
+        "waiting": "Thing · waiting",
+        "verdicts": "Thing · verdicts",
+        "detail": "Norns · phase",
     },
     NEUTRAL: {
         "projects": "Projects",
@@ -36,16 +39,49 @@ _LABELS: Mapping[str, Mapping[str, str]] = {
         "agents": "Agents",
         "memory": "Memory",
         "events": "Events",
+        "waiting": "Waiting",
+        "verdicts": "Verdicts",
+        "detail": "Phase",
     },
 }
 
-# status -> (Unicode, ASCII fallback)
+# status -> (Unicode, ASCII fallback). Verdict names are keys too: approved, changes_requested,
+# blocked and merged mean the same thing in a review and in a phase.
 _GLYPHS: Mapping[str, tuple[str, str]] = {
     "ready": ("○", "o"),
     "working": ("●", "*"),
     "in_review": ("◐", "~"),
-    "merged": ("✓", "+"),
+    "changes_requested": ("↺", "<"),
+    "approved": ("◆", "^"),
     "blocked": ("✗", "x"),
+    "abandoned": ("⊘", "!"),
+    "merged": ("✓", "+"),
+    "dropped": ("·", "."),
+}
+
+_WORDS: Mapping[str, str] = {
+    "ready": "ready",
+    "working": "working",
+    "in_review": "in review",
+    "changes_requested": "changes requested",
+    "approved": "approved",
+    "blocked": "blocked",
+    "abandoned": "abandoned",
+    "merged": "merged",
+    "dropped": "dropped",
+}
+
+# phase status (`core.phase_status`) -> status key
+_PHASE_KEYS: Mapping[str, str] = {
+    "OPEN": "ready",
+    "IN_PROGRESS": "working",
+    "IN_REVIEW": "in_review",
+    "CHANGES_REQUESTED": "changes_requested",
+    "APPROVED": "approved",
+    "BLOCKED": "blocked",
+    "ABANDONED": "abandoned",
+    "MERGED": "merged",
+    "DROPPED": "dropped",
 }
 
 _TITLE_RUNE = "ᛒ"
@@ -69,6 +105,18 @@ def status_glyph(status: str, *, ascii_only: bool) -> str:
     """Status symbol: Unicode, or the ASCII fallback. Unknown statuses raise KeyError."""
     unicode_form, ascii_form = _GLYPHS[status]
     return ascii_form if ascii_only else unicode_form
+
+
+def phase_status_key(phase_status: str) -> str:
+    """The status key of a phase status from `core.phase_status`. Unknown ones raise KeyError."""
+    return _PHASE_KEYS[phase_status]
+
+
+def status_cell(key: str, *, wide: bool, ascii_only: bool) -> str:
+    """The status as shown in a table: glyph and word when wide, the glyph alone when narrow.
+    Meaning never rests on the color: the word (or the glyph, in narrow) always carries it."""
+    glyph = status_glyph(key, ascii_only=ascii_only)
+    return f"{glyph} {_WORDS[key]}" if wide else glyph
 
 
 def app_title(theme: str, *, ascii_only: bool) -> str:

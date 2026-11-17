@@ -19,9 +19,42 @@ Screen {
     width: 1fr;
 }
 
-.empty {
-    padding: 1 2;
+.pane {
+    height: 1fr;
+}
+
+.state {
+    padding: 0 1;
     color: $text-muted;
+}
+
+.state.-error {
+    color: $error;
+}
+
+.heading {
+    padding: 0 1;
+    text-style: bold;
+    color: $accent;
+}
+
+#queue-filter {
+    display: none;
+    margin: 0 1;
+}
+
+/* A narrow terminal (under 80 columns): the project list is a picker opened with `p`. */
+Screen.-narrow #projects {
+    display: none;
+}
+
+Screen.-narrow.-picker #projects {
+    display: block;
+    width: 1fr;
+}
+
+Screen.-narrow.-picker #tabs {
+    display: none;
 }
 
 #too-small {

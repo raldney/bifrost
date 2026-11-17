@@ -28,6 +28,7 @@ Reads
   needs gives that read's empty result, never an error.
 """
 
+import json
 import re
 import sqlite3
 import tomllib
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeIs
 
-from bifrost import core
+from bifrost import core, memory
 from bifrost.errors import BifrostError
 
 _HASH_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
@@ -56,6 +57,10 @@ _AGENT_COLUMNS = frozenset(
     {"session", "agent", "pid", "client", "cwd", "started_at", "last_seen", "ended_at"}
 )
 _EVENT_COLUMNS = frozenset({"id", "ts", "kind", "agent", "ref", "data"})
+_VERDICT_COLUMNS = frozenset({"id", "phase_id", "verdict", "implemented_by", "findings"})
+_DETAIL_REVIEW_COLUMNS = frozenset(
+    {"id", "verdict", "implemented_by", "summary", "findings", "phase_id"}
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +114,57 @@ class Event:
     agent: str | None
     ref: str | None
     data: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class Finding:
+    severity: str
+    where: str
+    problem: str
+
+
+@dataclass(frozen=True)
+class Verdict:
+    review: int
+    phase: str
+    verdict: str
+    implemented_by: str
+    findings: tuple[Finding, ...]
+
+
+@dataclass(frozen=True)
+class LastReview:
+    review: int
+    verdict: str | None
+    implemented_by: str
+    summary: str
+    findings: tuple[Finding, ...]
+
+
+@dataclass(frozen=True)
+class PhaseDetail:
+    id: str
+    title: str
+    status: str
+    lane: str | None
+    branch: str
+    base_branch: str
+    touches: tuple[str, ...]
+    blocked_by: tuple[str, ...]
+    agent: str | None
+    priority: int
+    critical: bool
+    instructions: str
+    last_review: LastReview | None
+
+
+@dataclass(frozen=True)
+class MemoryFact:
+    id: str
+    text: str
+    tag: str | None
+    author: str | None
+    updated_at: float
 
 
 def _default_state_root() -> Path:
@@ -175,11 +231,16 @@ def _read_registry(path: Path) -> dict[str, Path]:
 
 
 def _recover_repo(db: Path) -> Path | None:
-    con = open_read_only(db)
+    """A database that is not SQLite (or cannot be read) has no recoverable repository: its project
+    is still listed, and its reads report the error."""
     try:
-        candidates = [*_worktree_roots(con), *_cwd_roots(con)]
-    finally:
-        con.close()
+        con = open_read_only(db)
+        try:
+            candidates = [*_worktree_roots(con), *_cwd_roots(con)]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
     return next((p for p in candidates if p.exists()), None)
 
 
@@ -322,3 +383,157 @@ def events_after(project: Project, last_id: int, limit: int = 100) -> list[Event
         ]  # fmt: skip
     finally:
         con.close()
+
+
+def recent_events(project: Project, limit: int = 50) -> list[Event]:
+    """The last `limit` events (the tail of the log), oldest first. `events_after(project, 0)` gives
+    the first events, which is the wrong end once the log is longer than one page."""
+    if not project.has_db:
+        return []
+    con = open_read_only(project.db)
+    try:
+        if not _has(con, "events", _EVENT_COLUMNS):
+            return []
+        rows = con.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    finally:
+        con.close()
+    return [
+        Event(
+            id=r["id"],
+            ts=r["ts"],
+            kind=r["kind"],
+            agent=r["agent"],
+            ref=r["ref"],
+            data=json.loads(r["data"]),
+        )
+        for r in reversed(rows)
+    ]
+
+
+def latest_verdicts(project: Project, limit: int = 20) -> list[Verdict]:
+    """Reviews that have a verdict, newest first. Pending reviews are `pending_reviews`."""
+    if not project.has_db:
+        return []
+    con = open_read_only(project.db)
+    try:
+        if not _has(con, "reviews", _VERDICT_COLUMNS):
+            return []
+        rows = con.execute(
+            "SELECT id, phase_id, verdict, implemented_by, findings FROM reviews"
+            " WHERE verdict IS NOT NULL ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    finally:
+        con.close()
+    return [
+        Verdict(
+            review=r["id"],
+            phase=r["phase_id"],
+            verdict=r["verdict"],
+            implemented_by=r["implemented_by"],
+            findings=_findings(r["findings"]),
+        )
+        for r in rows
+    ]
+
+
+def phase_detail(project: Project, phase_id: str, now: float | None = None) -> PhaseDetail:
+    """One phase for the detail screen: `core.phase_card` (a pure read) plus its last review."""
+    if not project.has_db:
+        raise BifrostError(f"{project.name} is not initialized", code="NOT_INITIALIZED")
+    con = open_read_only(project.db)
+    try:
+        card = core.phase_card(con, phase_id, now)
+        last = _last_review(con, phase_id)
+    finally:
+        con.close()
+    return PhaseDetail(
+        id=card["id"], title=card["title"], status=card["status"], lane=card["lane"],
+        branch=card["branch"], base_branch=card["base_branch"],
+        touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
+        agent=card["agent"], priority=card["priority"], critical=card["critical"],
+        instructions=card["instructions"], last_review=last,
+    )  # fmt: skip
+
+
+def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
+    if not _has(con, "reviews", _DETAIL_REVIEW_COLUMNS):
+        return None
+    r = con.execute(
+        "SELECT id, verdict, implemented_by, summary, findings FROM reviews"
+        " WHERE phase_id=? ORDER BY id DESC LIMIT 1",
+        (phase_id,),
+    ).fetchone()
+    if r is None:
+        return None
+    return LastReview(
+        review=r["id"], verdict=r["verdict"], implemented_by=r["implemented_by"],
+        summary=str(r["summary"] or ""), findings=_findings(r["findings"]),
+    )  # fmt: skip
+
+
+def _findings(raw: str | None) -> tuple[Finding, ...]:
+    decoded: object = json.loads(raw or "[]")
+    if not _is_list(decoded):
+        return ()
+    return tuple(
+        Finding(
+            severity=core.finding_severity(a),
+            where=f"{a.get('file', '-')}:{a.get('line', '-')}",
+            problem=str(a.get("problem", "")),
+        )
+        for a in decoded
+        if _is_table(a)
+    )
+
+
+def memory_facts(project: Project) -> list[MemoryFact]:
+    """Durable facts from the repository's memory file (`memory.read_path`), read only. Empty when
+    the repository path is unknown or there is no file. Tombstones are dropped; for each id the
+    newest edit wins (the same rule as `memory.import_jsonl`); sorted by tag, then by edit time."""
+    if project.repo is None:
+        return []
+    path = memory.read_path(project.repo)
+    if not path.is_file():
+        return []
+    newest: dict[str, tuple[MemoryFact, bool]] = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip():
+            continue
+        fact, deleted = _memory_line(path, number, line)
+        known = newest.get(fact.id)
+        if known is None or fact.updated_at > known[0].updated_at:
+            newest[fact.id] = (fact, deleted)
+    facts = [fact for fact, deleted in newest.values() if not deleted]
+    return sorted(facts, key=lambda f: (f.tag or "", f.updated_at))
+
+
+def _memory_line(path: Path, number: int, line: str) -> tuple[MemoryFact, bool]:
+    try:
+        raw: object = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise _memory_invalid(path, number, exc) from exc
+    if not _is_table(raw):
+        raise _memory_invalid(path, number, None)
+    fid, text, updated = raw.get("id"), raw.get("text"), raw.get("updated_at")
+    if not isinstance(fid, str) or not isinstance(text, str) or not _is_number(updated):
+        raise _memory_invalid(path, number, None)
+    tag, author = raw.get("tag"), raw.get("author")
+    fact = MemoryFact(
+        id=fid, text=text, tag=tag if isinstance(tag, str) else None,
+        author=author if isinstance(author, str) else None, updated_at=float(updated),
+    )  # fmt: skip
+    return fact, bool(raw.get("deleted"))
+
+
+def _memory_invalid(path: Path, number: int, cause: Exception | None) -> BifrostError:
+    detail = "" if cause is None else f" ({cause})"
+    return BifrostError(f"{path.name}:{number}: invalid line{detail}", code="MEMORY_INVALID")
+
+
+def _is_list(value: object) -> TypeIs[list[object]]:
+    return isinstance(value, list)
+
+
+def _is_number(value: object) -> TypeIs[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool)
