@@ -1,4 +1,6 @@
-"""The reversible actions of the TUI: `claim`, `grant-round`, `ack` and `plan sync`. No Textual.
+"""The actions of the TUI. No Textual. The reversible ones: `claim`, `grant-round`, `ack` and
+`plan sync`. The critical ones: `merge` and `abandon`, which call the same core functions as the CLI
+and take the owner's answer as an `ask` callable (the app passes its modal; tests pass a fake).
 
 Each action makes the same core call the CLI makes (`cli._execute`, `cli._plan_command`) on its own
 connection, opened with `opener` (`core.open_db` in the app) and closed after. A write refused by
@@ -13,17 +15,22 @@ accepts. `grant-round` and `plan sync` have no identity in the CLI and none here
 import re
 import shlex
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from bifrost import config as config_module
-from bifrost import core, overview, plan
+from bifrost import core, overview, owner, plan
+from bifrost import merge as native_merge
 from bifrost.config import Config
 from bifrost.tui import load
 
 Opener = Callable[[Path], sqlite3.Connection]
+Ask = Callable[[str, "Preview"], bool]  # the question the CLI would print, and what it refers to
+Log = Callable[[str], None]
+Route = Literal["inprocess", "tmux_popup", "suspend"]
 
 NOT_INITIALIZED = "not initialized: this project has no database, and the TUI does not create one"
 REPO_UNKNOWN = (
@@ -32,6 +39,7 @@ REPO_UNKNOWN = (
 NO_REVIEW = "no review is waiting for a reviewer"
 NO_VERDICT = "no verdict to acknowledge"
 NO_PHASE = "no phase in the queue to grant on"
+NO_PHASE_TO_MERGE = "no phase selected in the queue"
 BUSY = "a change is already running; wait for it to finish"
 _COUNT = re.compile(r"[0-9]+")
 _CLAIM_HOURS = core.CLAIM_REVIEW_S // 3600
@@ -191,3 +199,86 @@ def blocker(project: overview.Project, *, needs_repo: bool) -> str | None:
     if needs_repo and project.repo is None:
         return REPO_UNKNOWN
     return None
+
+
+# ── critical actions: the owner's go-ahead, then the core's own checks ──────────────────────────
+
+
+def merge(  # noqa: PLR0913
+    db: Path,
+    repo: Path,
+    phase: str,
+    *,
+    ask: Ask,
+    opener: Opener = core.open_db,
+    log: Log = lambda _text: None,
+) -> Done:
+    """`bifrost merge PHASE` (native), in the CLI's order: the gate (exists, APPROVED, not critical
+    without `--user-ok`), the head check in git, the owner's answer through `ask`, then the core's
+    merge. Refusals are the core's `BifrostError`s; nothing is recorded before a yes."""
+    cfg = config_module.load(repo)
+    with closing(opener(db)) as con:
+        f, r = owner.merge_gate(con, phase, user_ok=False)
+        log(f"gate ok: {phase} is APPROVED by review {r['id']}")
+        preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
+        owner.confirm_merge(
+            con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
+            confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
+        )  # fmt: skip
+        log("owner answered yes; running the checks, the merge and the push")
+        native_merge.merge_phase(con, repo, cfg, phase)
+        log("git confirmed the commit is in the base; the phase is MERGED")
+    return Done(f"merged {phase} into {f['base_branch']}", load.ALL_TABS)
+
+
+def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db) -> Done:
+    """`bifrost abandon PHASE --reason`. The CLI has no owner check here; the TUI requires a
+    terminal at action time as well, and the modal's `y` is the go-ahead."""
+    if not owner.interactive_terminal():
+        raise core.BifrostError(owner.terminal_refusal("BIFROST_ERROR"))
+    with closing(opener(db)) as con:
+        core.abandon(con, phase, reason)
+    return Done(f"phase {phase} dropped: no review and no merge", load.ALL_TABS)
+
+
+def merge_preview(  # noqa: PLR0913
+    db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
+) -> Preview:
+    head = str(review["head_sha"])[:8]
+    effect = (
+        f"phase {phase}: {title}\n"
+        f"review {review['id']} · base {base} · head {head}\n"
+        f"Git merges the approved commit into {base} with --no-ff and pushes it. The phase is "
+        "marked MERGED only after git confirms the commit is in the base. A conflict or a failed "
+        "check changes nothing."
+    )
+    return Preview(effect, _cli_line(db, repo, "merge", phase))
+
+
+def abandon_preview(db: Path, repo: Path | None, phase: str, reason: str) -> Preview:
+    effect = (
+        f"Takes phase {phase} out of the plan for good (DROPPED): no review and no merge. "
+        "The core refuses it if the phase is merged or already dropped, is being worked on "
+        "(IN_PROGRESS, IN_REVIEW, APPROVED), or a live phase still depends on it."
+    )
+    return Preview(effect, _cli_line(db, repo, "abandon", phase, "--reason", reason))
+
+
+def not_approved(phase: str, status: str) -> str:
+    return f"phase {phase} is {status}; only APPROVED can be merged"
+
+
+def route(*, in_process: bool, environ: Mapping[str, str]) -> Route:
+    """Where a critical action runs: in the app when it can; otherwise in a tmux popup over the
+    app when inside tmux; otherwise by suspending the app. The fallbacks are not wired to any key
+    yet: every critical action runs in process."""
+    if in_process:
+        return "inprocess"
+    if environ.get("TMUX"):
+        return "tmux_popup"
+    return "suspend"
+
+
+def popup_argv(command: str) -> list[str]:
+    """The tmux call for the popup fallback: the CLI line runs in a popup over the TUI."""
+    return ["tmux", "display-popup", "-E", command]

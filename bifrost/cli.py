@@ -1,7 +1,6 @@
 """bifrost CLI: inspection, seed and the actions only the user takes (critical-phase go-ahead)."""
 
 import argparse
-import getpass
 import importlib.util
 import json
 import os
@@ -56,10 +55,7 @@ def _confirm_human_ok(
 
 
 def _system_user() -> str:
-    try:
-        return getpass.getuser()
-    except KeyError, OSError:
-        return "unknown"
+    return owner.system_user()
 
 
 _NOTIFY_KINDS = {

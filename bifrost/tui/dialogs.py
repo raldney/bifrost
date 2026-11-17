@@ -1,6 +1,8 @@
-"""The confirmation modal of the reversible actions. It shows the exact effect and the CLI line, and
-it re-renders them as the fields change. `enter` (or `y` where there is no field) confirms once the
-check passes; `esc` (or `n`) cancels. A cancelled dialog returns None and the caller writes nothing.
+"""The confirmation modal. It shows the exact effect and the CLI line, and re-renders them as the
+fields change. Reversible actions: `enter` (or `y` where there is no field) confirms once the check
+passes. Owner actions (`explicit_y`): only `y` confirms; `enter` in a field finishes the field and
+moves the focus off it, so that `y` is never typed into a field. `esc` (or `n`) cancels. A cancelled
+dialog returns None and the caller writes nothing.
 """
 
 from collections.abc import Callable, Mapping
@@ -68,20 +70,27 @@ class ConfirmScreen(ModalScreen[dict[str, str] | None]):
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("enter", "confirm", "confirm"),
+        Binding("enter", "submit", "confirm"),
         Binding("y", "confirm", "confirm", show=False),
         Binding("escape", "cancel", "cancel"),
         Binding("n", "cancel", "cancel", show=False),
     ]
 
     def __init__(
-        self, *, title: str, fields: tuple[Field, ...], describe: Describe, check: Check
+        self,
+        *,
+        title: str,
+        fields: tuple[Field, ...],
+        describe: Describe,
+        check: Check,
+        explicit_y: bool = False,
     ) -> None:
         super().__init__()
         self._title = title
         self._fields = fields
         self._describe = describe
         self._check = check
+        self._explicit_y = explicit_y
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
@@ -92,10 +101,16 @@ class ConfirmScreen(ModalScreen[dict[str, str] | None]):
             yield Static("", id="dialog-effect")
             yield Static("", id="dialog-command")
             yield Static("", id="dialog-error")
-            hint = (
-                "enter confirm · esc cancel" if self._fields else "y/enter confirm · n/esc cancel"
-            )
-            yield Static(hint, id="dialog-keys")
+            yield Static(self._hint(), id="dialog-keys")
+
+    def _hint(self) -> str:
+        if self._explicit_y:
+            if self._fields:
+                return "enter ends the field · y confirm · esc cancel"
+            return "y confirm · n/esc cancel"
+        if self._fields:
+            return "enter confirm · esc cancel"
+        return "y/enter confirm · n/esc cancel"
 
     def on_mount(self) -> None:
         self._render_preview()
@@ -107,7 +122,7 @@ class ConfirmScreen(ModalScreen[dict[str, str] | None]):
         self._render_preview()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        self.action_confirm()
+        self.action_submit()
 
     def _values(self) -> dict[str, str]:
         return {f.name: self.query_one(f"#field-{f.name}", Input).value for f in self._fields}
@@ -117,6 +132,18 @@ class ConfirmScreen(ModalScreen[dict[str, str] | None]):
         self.query_one("#dialog-effect", Static).update(preview.effect)
         self.query_one("#dialog-command", Static).update(preview.command)
 
+    def action_submit(self) -> None:
+        """`enter`. Reversible: confirms. Owner: only ends the field; `y` confirms."""
+        if not self._explicit_y:
+            self.action_confirm()
+            return
+        if not self._fields:
+            return
+        if self._check_error() is not None:
+            return
+        self.set_focus(None)
+        self.query_one("#dialog-keys", Static).update(self._hint())
+
     def action_confirm(self) -> None:
         values = self._values()
         error = self._check(values)
@@ -124,6 +151,11 @@ class ConfirmScreen(ModalScreen[dict[str, str] | None]):
             self.query_one("#dialog-error", Static).update(error)
             return
         self.dismiss(values)
+
+    def _check_error(self) -> str | None:
+        error = self._check(self._values())
+        self.query_one("#dialog-error", Static).update(error or "")
+        return error
 
     def action_cancel(self) -> None:
         self.dismiss(None)

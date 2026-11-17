@@ -13,6 +13,7 @@ when it is back.
 """
 
 import os
+import queue
 import sqlite3
 import time
 from collections.abc import Callable, Generator, Mapping
@@ -32,6 +33,7 @@ from textual.widgets import (
     Header,
     Input,
     OptionList,
+    RichLog,
     Static,
     TabbedContent,
     TabPane,
@@ -77,10 +79,12 @@ NO_SELECTION = "pick a project on the left (enter)"
 # The write keys, and the tab each one belongs to (None: any tab of the project).
 _WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
+    "merge": "queue", "abandon": "queue",
 }  # fmt: skip
 _CLAIM_TABS = frozenset({"queue", "reviews"})
 _ACK_TABS = frozenset({"reviews"})
 _GRANT_TABS = frozenset({"queue"})
+_ANSWER_POLL_S = 0.25  # how often a worker waiting for the owner checks that the app still runs
 LOADING = "loading..."
 DISCONNECTED = "disconnected: the state database cannot be read; retrying"
 # What a read of the database can raise when the file is gone, locked, corrupted or unreadable.
@@ -109,6 +113,8 @@ class BifrostApp(App[None]):
         Binding("g", "grant", "grant"),
         Binding("k", "ack", "ack"),
         Binding("s", "plan_sync", "sync"),
+        Binding("m", "merge", "merge"),
+        Binding("a", "abandon", "abandon"),
         Binding("q", "quit", "quit"),
     ]
 
@@ -197,6 +203,7 @@ class BifrostApp(App[None]):
                     yield DataTable(id="events-table", cursor_type="row")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
+        yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
         yield Static("", id="action-state")
         yield Static(TOO_SMALL, id="too-small")
         yield Footer()
@@ -775,6 +782,115 @@ class BifrostApp(App[None]):
             ),
         )
 
+    def action_merge(self) -> None:
+        """Merges the selected phase after the owner's yes (the modal, shown by the worker at the
+        point of the CLI's confirmation). Offered on the queue only."""
+        project = self._writable(needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        cells = self._cursor_cells("#queue-table")
+        if cells is None:
+            self._refuse(actions.NO_PHASE_TO_MERGE)
+            return
+        phase = cells[0]
+        status = self._queue_status(phase)
+        if status != "APPROVED":
+            self._refuse(actions.not_approved(phase, status))
+            return
+        repo = project.repo
+        self._open_log(f"merge {phase}")
+        self._start_write(
+            "merge",
+            lambda: actions.merge(
+                project.db,
+                repo,
+                phase,
+                ask=self._ask_owner,
+                opener=self._opener,
+                log=self._log_from_worker,
+            ),
+            load.ALL_TABS,
+            pane=True,
+        )
+
+    def action_abandon(self) -> None:
+        project = self._writable(needs_repo=False)
+        if project is None:
+            return
+        cells = self._cursor_cells("#queue-table")
+        if cells is None:
+            self._refuse(actions.NO_PHASE_TO_MERGE)
+            return
+        phase = cells[0]
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            return actions.abandon_preview(project.db, project.repo, phase, values["reason"])
+
+        def check(values: Mapping[str, str]) -> str | None:
+            return None if values["reason"].strip() else "the reason is required"
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"abandon phase {phase}? (no review, no merge)",
+            fields=(Field("reason", "reason (--reason, required)"),),
+            describe=describe,
+            check=check,
+            explicit_y=True,
+        )
+
+        def run(values: dict[str, str]) -> None:
+            reason = values["reason"].strip()
+            self._open_log(f"abandon {phase}")
+            self._start_write(
+                "abandon",
+                lambda: actions.abandon(project.db, phase, reason, opener=self._opener),
+                load.ALL_TABS,
+                pane=True,
+            )
+
+        self._ask(dialog, run)
+
+    def _queue_status(self, phase: str) -> str:
+        for item in self._data.queue:
+            if item.id == phase:
+                return item.status
+        return "unknown"
+
+    def _ask_owner(self, question: str, preview: actions.Preview) -> bool:
+        """The owner's answer, asked from a worker thread: the modal opens on the UI loop and the
+        worker waits for `y` (True) or a cancel (False). If the app stops meanwhile: False."""
+        answer: queue.SimpleQueue[bool] = queue.SimpleQueue()
+        self.call_from_thread(self._present_owner, question, preview, answer)
+        while True:
+            try:
+                return answer.get(timeout=_ANSWER_POLL_S)
+            except queue.Empty:
+                if not self.is_running:
+                    return False
+
+    def _present_owner(
+        self, question: str, preview: actions.Preview, answer: queue.SimpleQueue[bool]
+    ) -> None:
+        dialog = dialogs.ConfirmScreen(
+            title=question,
+            fields=(),
+            describe=lambda _values: preview,
+            check=lambda _values: None,
+            explicit_y=True,
+        )
+        self.push_screen(dialog, callback=lambda values: answer.put(values is not None))
+
+    def _open_log(self, header: str) -> None:
+        log = self.query_one("#action-log", RichLog)
+        log.clear()
+        log.display = True
+        log.write(Text(header))
+
+    def _log_line(self, text: str) -> None:
+        self.query_one("#action-log", RichLog).write(Text(text))
+
+    def _log_from_worker(self, text: str) -> None:
+        self.call_from_thread(self._log_line, text)
+
     def action_plan_sync(self) -> None:
         project = self._writable(needs_repo=True)
         if project is None or project.repo is None:
@@ -813,22 +929,48 @@ class BifrostApp(App[None]):
 
         self._ask(dialog, run)
 
-    def _start_write(self, label: str, operation: Callable[[], Done], tabs: frozenset[str]) -> None:
-        """One write at a time, in a thread worker with its own connection (`operation`)."""
+    def _start_write(
+        self,
+        label: str,
+        operation: Callable[[], Done],
+        tabs: frozenset[str],
+        *,
+        pane: bool = False,
+    ) -> None:
+        """One write at a time, in a thread worker with its own connection (`operation`). `pane`
+        shows the steps and the result in the output pane (the critical actions)."""
         self._writing = True
         generation = self._generation
         self.run_worker(
-            lambda: self._write(label, operation, generation, tabs), thread=True, group="write"
+            lambda: self._write(label, operation, generation, tabs, pane),
+            thread=True,
+            group="write",
         )
 
     def _write(
-        self, label: str, operation: Callable[[], Done], generation: int, tabs: frozenset[str]
+        self,
+        label: str,
+        operation: Callable[[], Done],
+        generation: int,
+        tabs: frozenset[str],
+        pane: bool,
     ) -> None:
         try:
             done = operation()
-        except (BifrostError, sqlite3.Error) as exc:
+        except BifrostError as exc:
+            message = str(exc)
+            tag = "" if exc.code in message else f" [{exc.code}]"
+            if pane:
+                self.call_from_thread(self._log_line, f"failed{tag}: {message}")
+            self.call_from_thread(self._finish_write, label, generation, tabs, None, message)
+            return
+        except sqlite3.Error as exc:
+            if pane:
+                self.call_from_thread(self._log_line, f"failed: {exc}")
             self.call_from_thread(self._finish_write, label, generation, tabs, None, str(exc))
             return
+        if pane:
+            self.call_from_thread(self._log_line, f"done: {done.message}")
         self.call_from_thread(self._finish_write, label, generation, tabs, done, None)
 
     def _finish_write(

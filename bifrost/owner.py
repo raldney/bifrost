@@ -11,6 +11,7 @@ CLI from a shell with no terminal; it is NOT a security boundary against whoever
 same system user (README, §10).
 """
 
+import getpass
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -28,6 +29,18 @@ _NO_TERMINAL = (
 
 def interactive_terminal() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def system_user() -> str:
+    try:
+        return getpass.getuser()
+    except KeyError, OSError:
+        return "unknown"
+
+
+def terminal_refusal(code: str) -> str:
+    """The message when there is no terminal; a code other than the default is shown first."""
+    return f"{'' if code == 'BIFROST_ERROR' else f'[{code}] '}{_NO_TERMINAL}"
 
 
 def question(action: str, review_id: int, phase_id: str) -> str:
@@ -48,9 +61,7 @@ def require_owner(  # noqa: PLR0913
     code: str = "BIFROST_ERROR",
 ) -> None:
     if not interactive:
-        raise core.BifrostError(
-            f"{'' if code == 'BIFROST_ERROR' else f'[{code}] '}{_NO_TERMINAL}", code=code
-        )
+        raise core.BifrostError(terminal_refusal(code), code=code)
     r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
     if r is None:
         raise core.BifrostError(f"review {review_id} does not exist")

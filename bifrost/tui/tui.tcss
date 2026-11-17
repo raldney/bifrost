@@ -39,6 +39,14 @@ Screen {
 }
 
 /* The reason a write key cannot run, above the footer. */
+#action-log {
+    display: none;
+    height: 8;
+    padding: 0 1;
+    color: $text;
+    border-top: round $primary;
+}
+
 #action-state {
     display: none;
     padding: 0 1;
