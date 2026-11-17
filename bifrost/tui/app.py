@@ -41,7 +41,7 @@ from textual.widgets import (
 )
 from textual.widgets.data_table import RowKey
 from textual.widgets.option_list import Option
-from textual.worker import Worker
+from textual.worker import Worker, WorkerState
 
 from bifrost import config as config_module
 from bifrost import core, overview
@@ -50,7 +50,7 @@ from bifrost.tui import actions, dialogs, load, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.actions import REPO_UNKNOWN, Done
 from bifrost.tui.dialogs import Field
-from bifrost.tui.screens import PhaseScreen
+from bifrost.tui.screens import HelpScreen, PhaseScreen
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
 
 MIN_WIDTH = 60
@@ -81,6 +81,8 @@ _WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
     "merge": "queue", "abandon": "queue",
 }  # fmt: skip
+# Keys that belong to one tab without a write (for the help screen).
+_VIEW_TABS: dict[str, str] = {"filter": "queue", "clear_filter": "queue"}
 _CLAIM_TABS = frozenset({"queue", "reviews"})
 _ACK_TABS = frozenset({"reviews"})
 _GRANT_TABS = frozenset({"queue"})
@@ -115,6 +117,7 @@ class BifrostApp(App[None]):
         Binding("s", "plan_sync", "sync"),
         Binding("m", "merge", "merge"),
         Binding("a", "abandon", "abandon"),
+        Binding("question_mark", "help", "help"),
         Binding("q", "quit", "quit"),
     ]
 
@@ -149,6 +152,7 @@ class BifrostApp(App[None]):
         self._poll_worker: Worker[None] | None = None
         self._filter = ""
         self._wide = True
+        self._write_ctx: tuple[str, int, frozenset[str], bool] | None = None  # the write running
         for theme in themes.build_textual_themes():
             self.register_theme(theme)
         self.theme = appearance.theme
@@ -212,7 +216,9 @@ class BifrostApp(App[None]):
         self._setup_tables()
         self._relabel()
         self._sync_size(self.size.width, self.size.height)
-        self.run_worker(self._load_projects, thread=True, exclusive=True, group="projects")
+        self.run_worker(
+            self._load_projects, thread=True, exclusive=True, group="projects", exit_on_error=False
+        )
         self.set_interval(self._poll_interval, self._tick_poll)
         self.set_interval(AGE_TICK_SECONDS, self.refresh_ages)
 
@@ -226,6 +232,21 @@ class BifrostApp(App[None]):
             return
         self.theme = NEUTRAL if self.theme == NORDIC else NORDIC
         self._relabel()
+
+    def action_help(self) -> None:
+        self.push_screen(HelpScreen("keys · every tab", self.help_rows()))
+
+    def help_rows(self) -> list[tuple[str, str, str]]:
+        """(key, action, tabs) for the help screen, read from `BINDINGS` and the write map, so the
+        screen cannot drift from the keys. Enter and esc belong to tables and the phase screen."""
+        rows = [
+            (fmt.help_key(binding.key), binding.description, _key_tabs(binding.action))
+            for binding in self.BINDINGS
+            if isinstance(binding, Binding)
+        ]
+        rows.append(("enter", "open the selected phase or review", "queue, reviews"))
+        rows.append(("esc", "back from the phase screen", "phase"))
+        return rows
 
     def action_toggle_picker(self) -> None:
         if self.screen.has_class("-narrow"):
@@ -293,9 +314,9 @@ class BifrostApp(App[None]):
         try:
             projects = overview.discover(self._state_dir, self._project_registry)
         except BifrostError as exc:
-            self.call_from_thread(self.notify, str(exc), severity="error")
+            self._post(self.notify, str(exc), severity="error")
             return
-        self.call_from_thread(self._show_projects, projects)
+        self._post(self._show_projects, projects)
 
     def _show_projects(self, projects: list[overview.Project]) -> None:
         self.projects = projects
@@ -352,7 +373,7 @@ class BifrostApp(App[None]):
         generation = self._generation
         self.run_worker(
             lambda: self._read_tabs(project, generation),
-            thread=True, exclusive=True, group="tabs",
+            thread=True, exclusive=True, group="tabs", exit_on_error=False,
         )  # fmt: skip
 
     def _read_tabs(self, project: overview.Project, generation: int) -> None:
@@ -362,7 +383,7 @@ class BifrostApp(App[None]):
             last_id: int | None = overview.latest_event_id(project)
         except _UNREADABLE:
             last_id = None  # the poll seeds the cursor once the log is readable
-        self.call_from_thread(self._show_tabs, generation, load.load_tabs(project), last_id)
+        self._post(self._show_tabs, generation, load.load_tabs(project, now=self._clock()), last_id)
 
     def _show_tabs(self, generation: int, data: load.TabData, last_id: int | None) -> None:
         if generation != self._generation:
@@ -373,6 +394,15 @@ class BifrostApp(App[None]):
         self._render_tabs(load.ALL_TABS)
 
     # ── live refresh ──────────────────────────────────────────────────────────────────────────
+
+    def _post(self, fn: Callable[..., object], *args: object, **kwargs: object) -> None:
+        """From a worker thread: run `fn` on the UI loop. A worker that finishes after the app has
+        stopped (the owner quit during a merge) drops its message instead of raising."""
+        try:
+            self.call_from_thread(fn, *args, **kwargs)
+        except RuntimeError:
+            if self.is_running:
+                raise
 
     def _tick_poll(self) -> None:
         worker = self._poll_worker
@@ -387,18 +417,18 @@ class BifrostApp(App[None]):
         generation, last_id = self._generation, self._last_id
         return self.run_worker(
             lambda: self._poll_project(project, generation, last_id),
-            thread=True, group="poll", exclusive=True,
+            thread=True, group="poll", exclusive=True, exit_on_error=False,
         )  # fmt: skip
 
     def _poll_project(
         self, project: overview.Project, generation: int, last_id: int | None
     ) -> None:
         try:
-            poll = load.poll(project, last_id)
+            poll = load.poll(project, last_id, now=self._clock())
         except _UNREADABLE:
-            self.call_from_thread(self._show_unreadable, generation)
+            self._post(self._show_unreadable, generation)
             return
-        self.call_from_thread(self._apply_poll, generation, poll)
+        self._post(self._apply_poll, generation, poll)
 
     def _show_unreadable(self, generation: int) -> None:
         if generation == self._generation:
@@ -859,7 +889,7 @@ class BifrostApp(App[None]):
         """The owner's answer, asked from a worker thread: the modal opens on the UI loop and the
         worker waits for `y` (True) or a cancel (False). If the app stops meanwhile: False."""
         answer: queue.SimpleQueue[bool] = queue.SimpleQueue()
-        self.call_from_thread(self._present_owner, question, preview, answer)
+        self._post(self._present_owner, question, preview, answer)
         while True:
             try:
                 return answer.get(timeout=_ANSWER_POLL_S)
@@ -889,7 +919,7 @@ class BifrostApp(App[None]):
         self.query_one("#action-log", RichLog).write(Text(text))
 
     def _log_from_worker(self, text: str) -> None:
-        self.call_from_thread(self._log_line, text)
+        self._post(self._log_line, text)
 
     def action_plan_sync(self) -> None:
         project = self._writable(needs_repo=True)
@@ -941,11 +971,38 @@ class BifrostApp(App[None]):
         shows the steps and the result in the output pane (the critical actions)."""
         self._writing = True
         generation = self._generation
+        self._write_ctx = (label, generation, tabs, pane)
         self.run_worker(
             lambda: self._write(label, operation, generation, tabs, pane),
             thread=True,
             group="write",
+            exit_on_error=False,
         )
+
+    def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
+        """A worker that raised does not exit the app: its group decides what the owner sees, and
+        the app stays up with the error on screen."""
+        if event.state is not WorkerState.ERROR:
+            return
+        # Textual types `StateChanged.worker` as a bare `Worker`: the one read that is untyped.
+        failed = event.worker  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+        message = str(failed.error)
+        group = failed.group
+        if group == "tabs":
+            for key in DATA_KEYS:
+                self._set_state(key, f"error: {message}", error=True)
+        elif group == "write":
+            self._write_failed(message)
+        else:
+            self.notify(f"{group} failed: {message}", title="bifrost", severity="error")
+
+    def _write_failed(self, message: str) -> None:
+        if self._write_ctx is None:
+            return
+        label, generation, tabs, pane = self._write_ctx
+        if pane:
+            self._log_line(f"failed: {message}")
+        self._finish_write(label, generation, tabs, None, message)
 
     def _write(
         self,
@@ -961,17 +1018,17 @@ class BifrostApp(App[None]):
             message = str(exc)
             tag = "" if exc.code in message else f" [{exc.code}]"
             if pane:
-                self.call_from_thread(self._log_line, f"failed{tag}: {message}")
-            self.call_from_thread(self._finish_write, label, generation, tabs, None, message)
+                self._post(self._log_line, f"failed{tag}: {message}")
+            self._post(self._finish_write, label, generation, tabs, None, message)
             return
         except sqlite3.Error as exc:
             if pane:
-                self.call_from_thread(self._log_line, f"failed: {exc}")
-            self.call_from_thread(self._finish_write, label, generation, tabs, None, str(exc))
+                self._post(self._log_line, f"failed: {exc}")
+            self._post(self._finish_write, label, generation, tabs, None, str(exc))
             return
         if pane:
-            self.call_from_thread(self._log_line, f"done: {done.message}")
-        self.call_from_thread(self._finish_write, label, generation, tabs, done, None)
+            self._post(self._log_line, f"done: {done.message}")
+        self._post(self._finish_write, label, generation, tabs, done, None)
 
     def _finish_write(
         self,
@@ -982,6 +1039,7 @@ class BifrostApp(App[None]):
         error: str | None,
     ) -> None:
         self._writing = False
+        self._write_ctx = None
         if done is None:
             self.notify(f"{label} failed: {error}", title="bifrost", severity="error", timeout=10)
         else:
@@ -1001,14 +1059,14 @@ class BifrostApp(App[None]):
         seq, generation = self._reload_seq, self._generation
         self.run_worker(
             lambda: self._read_affected(project, generation, seq, tabs),
-            thread=True, group="reload",
+            thread=True, group="reload", exit_on_error=False,
         )  # fmt: skip
 
     def _read_affected(
         self, project: overview.Project, generation: int, seq: int, tabs: frozenset[str]
     ) -> None:
-        data = load.load_tabs(project, tabs=tabs)
-        self.call_from_thread(self._show_affected, generation, seq, data, tabs)
+        data = load.load_tabs(project, now=self._clock(), tabs=tabs)
+        self._post(self._show_affected, generation, seq, data, tabs)
 
     def _show_affected(
         self, generation: int, seq: int, data: load.TabData, tabs: frozenset[str]
@@ -1046,6 +1104,11 @@ class BifrostApp(App[None]):
         if wide != self._wide:
             self._wide = wide
             self._render_queue()
+
+
+def _key_tabs(action: str) -> str:
+    tab = _WRITE_TAB.get(action) or _VIEW_TABS.get(action)
+    return tab or "all tabs"
 
 
 def run_tui(

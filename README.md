@@ -62,7 +62,8 @@ The names below are a mnemonic, not new commands. Every command and field in thi
 10. [Docs check](#10-docs-check)
 11. [Troubleshooting](#11-troubleshooting)
 12. [Known limitations](#12-known-limitations)
-13. [Development](#13-development)
+13. [Terminal UI](#13-terminal-ui)
+14. [Development](#14-development)
 
 ---
 
@@ -910,7 +911,10 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
 - **Self-declared identity.** `BIFROST_AGENT`/`--agent` carry no token. A registration's sub-agents all share
   its id; for separate identities, register another name.
 - **`--user-ok` and the terminal check are not a security boundary.** A process running as your user can fake
-  a terminal or write to SQLite directly. For a real guarantee, run agents in a sandbox without access to
+  a terminal or write to SQLite directly. The owner's go-ahead can be given at a terminal with the CLI or in the
+  [Terminal UI](#13-terminal-ui)'s confirmation modal, which itself refuses to run without a terminal. The same
+  caveat applies to both: they stop an agent that calls the CLI from a shell with no terminal, not a process that
+  already runs as your user. For a real guarantee, run agents in a sandbox without access to
   `~/.local/state/bifrost` and the CLI, or approve from another system user.
 - **No release or reassign.** A phase `IN_REVIEW`, `CHANGES_REQUESTED` or `BLOCKED` does not expire; today the
   implementer resolves it with a new `request_review`, or the database is reset.
@@ -924,7 +928,109 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
 
 ---
 
-## 13. Development
+## 13. Terminal UI
+
+*Watch the realms from one window.*
+
+`bifrost tui` opens a full-screen app over every bifrost project on this machine: the phase queue, the reviews
+waiting and their verdicts, the agents connected, the durable memory and the event log. The owner can act from
+it: claim a review, grant returns, acknowledge a verdict, sync the plan, and merge or abandon a phase. Reads
+never create a file or a directory; writes go through the same core functions as the CLI, and only for a project
+that already has a database.
+
+### Install and start
+
+```bash
+uv sync --extra tui                          # Textual 8.2.8, only for the TUI
+bifrost tui                                  # every project under ~/.local/state/bifrost
+bifrost tui --project sindipay --theme neutral
+```
+
+Without the extra, `bifrost tui` prints the install command and exits with status 1. Stdin and stdout must be
+a terminal; otherwise it exits with status 1 and a message. `--project` takes the project's name or id, and an
+unknown one exits with status 1 before anything opens.
+
+### Layout
+
+Wide (100 columns and more): the projects on the left, the tabs on the right, the event strip at the bottom.
+From 80 to 99 columns the project list is a picker (`p`). Below 100 columns the strip is hidden, and the Events
+tab shows the same events. Below **60×16** the app shows `terminal too small (needs 60x16)` and nothing else;
+it restores its state when the window grows again.
+
+Each tab shows its own states: loading, empty (with the command that fills it, such as `bifrost plan sync`),
+an error with the core's message, and "not initialized" for a project without a database. A database that
+cannot be read shows `disconnected` and the app keeps retrying.
+
+### Keys
+
+| Key | Tab | What it does |
+|---|---|---|
+| `enter` | queue, reviews | open the phase: its card, blockers, touches and last review (`esc` returns) |
+| `/` | queue | filter by id, title or lane (`esc` clears) |
+| `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
+| `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
+| `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
+| `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges |
+| `a` | queue | abandon the phase with a reason; only `y` abandons |
+| `s` | any | sync the queue with the plan (units folder and integration branch); `enter` confirms |
+| `p` | any, under 80 columns | show or hide the project picker |
+| `t` | any | switch the theme between `nordic` and `neutral` |
+| `?` | any | the keys above, read from the app's own bindings |
+| `q` | any | quit |
+
+Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
+(for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
+only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
+
+### Themes
+
+- `nordic` (default) uses the saga names next to the technical ones (`Norns · queue`), and the ᛒ rune in the header.
+- `neutral` uses the technical names only, with a low-chroma palette.
+
+The theme comes from, in order: `NO_COLOR` or `TERM=dumb` (forces `neutral` with ASCII glyphs, and `t` does
+nothing), then `--theme`, then `tui.toml`, then `nordic`.
+
+```toml
+# ~/.config/bifrost/tui.toml (both keys optional)
+[tui]
+theme = "neutral"        # nordic | neutral
+poll_interval = 1.0      # seconds between two reads of the event log (positive number)
+```
+
+Status glyphs always come with a word in the table and the detail view, so the meaning does not depend on
+color. Without Unicode, `NO_COLOR` and `TERM=dumb` give the ASCII set: `o` ready, `*` working, `~` in review,
+`<` changes requested, `^` approved, `x` blocked, `!` abandoned, `+` merged, `.` dropped.
+
+### Projects
+
+A project is a folder under `~/.local/state/bifrost/` that holds a `state.db`. Its repository is recovered from
+the database; a project whose repository cannot be found is still listed, and its git actions are disabled.
+To name a repository explicitly, or to list a project that has no database yet, use the registry
+`~/.config/bifrost/projects.toml`:
+
+```toml
+[projects.sindipay-1a2b3c4d]        # the folder name: sets or overrides the repository path
+path = "/home/me/code/sindipay"
+
+[projects.extrator]                 # no folder yet: shown as "not initialized", nothing is created
+path = "/home/me/code/extrator"
+```
+
+`path` is required and must be a string. A path that does not exist is ignored. An invalid file shows an error
+notice with `REGISTRY_INVALID`, and the app starts with no projects listed.
+
+### Terminal requirements
+
+- A terminal on stdin and stdout (a TTY), not a pipe or a script.
+- UTF-8, for the glyphs and the rune. Without it, use `NO_COLOR=1`, which switches to the ASCII set.
+- At least 60 columns and 16 rows.
+
+Checked in a pseudo-terminal (the smoke run). Other terminal emulators, tmux and SSH are not verified. Wide
+characters are cut by display width in the unit tests; they are not checked in a rendered screen.
+
+---
+
+## 14. Development
 
 *Forge new runes.*
 

@@ -5,14 +5,15 @@ shows its message here and the app stays up.
 """
 
 import sqlite3
+from collections.abc import Sequence
 from typing import ClassVar
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import VerticalScroll
-from textual.screen import Screen
-from textual.widgets import Footer, Header, Static
+from textual.containers import Vertical, VerticalScroll
+from textual.screen import ModalScreen, Screen
+from textual.widgets import DataTable, Footer, Header, Static
 from textual.worker import WorkerCancelled
 
 from bifrost import overview
@@ -65,3 +66,51 @@ class PhaseScreen(Screen[None]):
 
     def action_back(self) -> None:
         self.dismiss()
+
+
+class HelpScreen(ModalScreen[None]):
+    """The `?` screen: one row per key, from the app's own bindings (see `BifrostApp.help_rows`),
+    so it cannot drift from what the keys do. `?` or `esc` closes it."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "close", "close"),
+        Binding("question_mark", "close", "close", show=False),
+    ]
+    DEFAULT_CSS = """
+    HelpScreen {
+        align: center middle;
+    }
+
+    #help-dialog {
+        width: 76;
+        max-width: 100%;
+        height: auto;
+        max-height: 100%;
+        padding: 1 2;
+        border: round $primary;
+        background: $surface;
+    }
+
+    #help-table {
+        height: auto;
+        max-height: 20;
+    }
+    """
+
+    def __init__(self, title: str, rows: Sequence[tuple[str, str, str]]) -> None:
+        super().__init__()
+        self._title = title
+        self._rows = tuple(rows)
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="help-dialog"):
+            yield Static(self._title, classes="heading")
+            table: DataTable[Text] = DataTable(id="help-table", cursor_type="row")
+            table.add_columns("KEY", "ACTION", "TABS")
+            for key, action, tabs in self._rows:
+                table.add_row(Text(key), Text(action), Text(tabs))
+            yield table
+            yield Static("esc or ? closes this screen", classes="state")
+
+    def action_close(self) -> None:
+        self.dismiss(None)

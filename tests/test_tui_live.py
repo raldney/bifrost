@@ -313,9 +313,11 @@ def test_overlapping_polls_run_one_read(tmp_path: Path, monkeypatch: pytest.Monk
     reads: list[int | None] = []
     real_poll = load.poll
 
-    def counting_poll(project: overview.Project, last_id: int | None) -> load.Poll:
+    def counting_poll(
+        project: overview.Project, last_id: int | None, now: float | None = None
+    ) -> load.Poll:
         reads.append(last_id)
-        return real_poll(project, last_id)
+        return real_poll(project, last_id, now=now)
 
     monkeypatch.setattr(load, "poll", counting_poll)
 

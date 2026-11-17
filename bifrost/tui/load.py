@@ -119,21 +119,21 @@ def merge(previous: TabData, fresh: TabData, tabs: frozenset[str]) -> TabData:
     )
 
 
-def poll(project: overview.Project, last_id: int | None) -> Poll:
+def poll(project: overview.Project, last_id: int | None, now: float | None = None) -> Poll:
     """One read of the event log after `last_id`. Without a cursor (the first read of a project
     that could not seed one) it seeds the cursor and reads everything. A log that is now shorter
     than the cursor was replaced: start over and reload everything. Raises the read errors; the
     app turns them into the disconnected indicator."""
     if last_id is None:
-        return Poll(overview.latest_event_id(project), ALL_TABS, load_tabs(project))
+        return Poll(overview.latest_event_id(project), ALL_TABS, load_tabs(project, now))
     batch = overview.events_after(project, last_id, _EVENTS_READ_LIMIT)
     if not batch:
         latest = overview.latest_event_id(project)
         if latest < last_id:
-            return Poll(latest, ALL_TABS, load_tabs(project))
+            return Poll(latest, ALL_TABS, load_tabs(project, now))
         return Poll(last_id, frozenset(), None)
     tabs = tabs_for_kinds(event.kind for event in batch)
-    return Poll(batch[-1].id, tabs, load_tabs(project, tabs=tabs))
+    return Poll(batch[-1].id, tabs, load_tabs(project, now, tabs=tabs))
 
 
 def _read[T](

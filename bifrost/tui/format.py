@@ -6,7 +6,7 @@ Cell widths are measured in terminal cells (a CJK glyph takes two, a combining m
 
 import time
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from bifrost.overview import Event, Finding, PhaseDetail, QueueItem
 from bifrost.tui import themes
@@ -156,3 +156,11 @@ def strip_lines(events: Sequence[Event], *, width: int, ascii_only: bool) -> lis
         )
         for event in newest
     ]
+
+
+_KEY_NAMES: Mapping[str, str] = {"slash": "/", "question_mark": "?", "escape": "esc"}
+
+
+def help_key(key: str) -> str:
+    """A Textual key name as the user types it: `slash` is `/`, `escape` is `esc`."""
+    return _KEY_NAMES.get(key, key)
