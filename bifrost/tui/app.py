@@ -12,9 +12,10 @@ cannot be read shows a non-modal "disconnected" line; the poll keeps trying and 
 when it is back.
 """
 
+import os
 import sqlite3
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar, cast
@@ -24,6 +25,7 @@ from textual import events, on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.css.query import NoMatches
 from textual.widgets import (
     DataTable,
     Footer,
@@ -39,10 +41,13 @@ from textual.widgets.data_table import RowKey
 from textual.widgets.option_list import Option
 from textual.worker import Worker
 
-from bifrost import overview
+from bifrost import config as config_module
+from bifrost import core, overview
 from bifrost.errors import BifrostError
+from bifrost.tui import actions, dialogs, load, themes
 from bifrost.tui import format as fmt
-from bifrost.tui import load, themes
+from bifrost.tui.actions import REPO_UNKNOWN, Done
+from bifrost.tui.dialogs import Field
 from bifrost.tui.screens import PhaseScreen
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
 
@@ -67,11 +72,15 @@ DATABASE_KEYS = frozenset({"queue", "pending", "verdicts", "agents", "events"})
 NOT_INITIALIZED = (
     "not initialized: no state database yet (run `bifrost init`, then `bifrost plan sync`)"
 )
-REPO_UNKNOWN = (
-    "repository path is unknown: add it under [projects.<id>] in ~/.config/bifrost/projects.toml"
-)
 NO_PROJECTS = "no projects on this machine"
 NO_SELECTION = "pick a project on the left (enter)"
+# The write keys, and the tab each one belongs to (None: any tab of the project).
+_WRITE_TAB: dict[str, str | None] = {
+    "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
+}  # fmt: skip
+_CLAIM_TABS = frozenset({"queue", "reviews"})
+_ACK_TABS = frozenset({"reviews"})
+_GRANT_TABS = frozenset({"queue"})
 LOADING = "loading..."
 DISCONNECTED = "disconnected: the state database cannot be read; retrying"
 # What a read of the database can raise when the file is gone, locked, corrupted or unreadable.
@@ -96,6 +105,10 @@ class BifrostApp(App[None]):
         Binding("p", "toggle_picker", "projects"),
         Binding("slash", "filter", "filter"),
         Binding("escape", "clear_filter", "clear", show=False),
+        Binding("c", "claim", "claim"),
+        Binding("g", "grant", "grant"),
+        Binding("k", "ack", "ack"),
+        Binding("s", "plan_sync", "sync"),
         Binding("q", "quit", "quit"),
     ]
 
@@ -108,6 +121,7 @@ class BifrostApp(App[None]):
         project: str | None = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         clock: Callable[[], float] = time.time,
+        opener: actions.Opener = core.open_db,
     ) -> None:
         super().__init__()
         self._state_dir = state_root
@@ -116,6 +130,9 @@ class BifrostApp(App[None]):
         self._preselect = project
         self._poll_interval = poll_interval
         self._clock = clock
+        self._opener = opener  # the write connections; tests inject a shorter busy timeout
+        self._writing = False
+        self._reload_seq = 0
         self.projects: list[overview.Project] = []
         self.selected: overview.Project | None = None
         self._projects_loaded = False
@@ -180,6 +197,7 @@ class BifrostApp(App[None]):
                     yield DataTable(id="events-table", cursor_type="row")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
+        yield Static("", id="action-state")
         yield Static(TOO_SMALL, id="too-small")
         yield Footer()
 
@@ -304,6 +322,7 @@ class BifrostApp(App[None]):
             return
         self.selected = project
         self._generation += 1
+        self._clear_refusal()
         self._data = load.TabData()
         self._last_id = None
         self._filter = ""
@@ -602,6 +621,260 @@ class BifrostApp(App[None]):
         widget.display = text is not None
         widget.update(Text(text or ""))
         widget.set_class(error, "-error")
+
+    # ── writes: claim, grant, ack, plan sync ──────────────────────────────────────────────────
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        """A write key is offered (and runs) only on its tab, and never over another screen."""
+        if action not in _WRITE_TAB:
+            return super().check_action(action, parameters)
+        if len(self.screen_stack) > 1:
+            return False
+        tab_id = _WRITE_TAB[action]
+        return tab_id is None or self._active_tab() == tab_id
+
+    def _active_tab(self) -> str | None:
+        try:
+            return self.query_one(TabbedContent).active
+        except NoMatches:
+            return None
+
+    def _cursor_cells(self, selector: str) -> list[str] | None:
+        """The highlighted row of a table as text cells, or None when the table has no row."""
+        table = self._table(selector)
+        if not 0 <= table.cursor_row < table.row_count:
+            return None
+        row = table.ordered_rows[table.cursor_row]
+        return [str(cell.plain) for cell in table.get_row(row.key)]
+
+    def _refuse(self, reason: str) -> None:
+        """A key that cannot run says why: in the line above the footer and as a warning."""
+        line = self.query_one("#action-state", Static)
+        line.update(Text(reason))
+        line.display = True
+        self.notify(reason, severity="warning")
+
+    def _clear_refusal(self) -> None:
+        self.query_one("#action-state", Static).display = False
+
+    def _writable(self, *, needs_repo: bool) -> overview.Project | None:
+        if self._writing:
+            self._refuse(actions.BUSY)
+            return None
+        project = self.selected
+        if project is None:
+            self._refuse(NO_SELECTION)
+            return None
+        reason = actions.blocker(project, needs_repo=needs_repo)
+        if reason is not None:
+            self._refuse(reason)
+            return None
+        return project
+
+    def _ask(
+        self, dialog: dialogs.ConfirmScreen, on_confirm: Callable[[dict[str, str]], None]
+    ) -> None:
+        def answered(values: dict[str, str] | None) -> None:
+            if values is not None:  # cancelled: nothing is written
+                on_confirm(values)
+
+        self.push_screen(dialog, callback=answered)
+
+    def action_claim(self) -> None:
+        project = self._writable(needs_repo=False)
+        if project is None:
+            return
+        cells = self._cursor_cells("#pending-table")
+        if cells is None:
+            self._refuse(actions.NO_REVIEW)
+            return
+        review, phase = int(cells[0]), cells[1]
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            return actions.claim_preview(
+                project.db, project.repo, review, phase, values["agent"].strip()
+            )
+
+        def check(values: Mapping[str, str]) -> str | None:
+            return None if values["agent"].strip() else "the reviewing agent is required"
+
+        identity = os.environ.get("BIFROST_AGENT", "")
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"claim review {review}",
+            fields=(Field("agent", "reviewing agent (--agent)", identity),),
+            describe=describe,
+            check=check,
+        )  # fmt: skip
+
+        def run(values: dict[str, str]) -> None:
+            agent = values["agent"].strip()
+            self._start_write(
+                "claim",
+                lambda: actions.claim(project.db, agent, review, opener=self._opener),
+                _CLAIM_TABS,
+            )
+
+        self._ask(dialog, run)
+
+    def action_grant(self) -> None:
+        project = self._writable(needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        repo = project.repo
+        cells = self._cursor_cells("#queue-table")
+        if cells is None:
+            self._refuse(actions.NO_PHASE)
+            return
+        phase = cells[0]
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            return actions.grant_form_preview(project.db, repo, phase, values["n"])
+
+        def check(values: Mapping[str, str]) -> str | None:
+            return actions.count_error(values["n"])
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"grant returns on {phase}",
+            fields=(Field("n", "returns to allow (--n)", "1"),),
+            describe=describe,
+            check=check,
+        )
+
+        def run(values: dict[str, str]) -> None:
+            n = actions.parse_count(values["n"])
+            self._start_write(
+                "grant",
+                lambda: actions.grant(project.db, repo, phase, n, opener=self._opener),
+                _GRANT_TABS,
+            )
+
+        self._ask(dialog, run)
+
+    def action_ack(self) -> None:
+        project = self._writable(needs_repo=False)
+        if project is None:
+            return
+        cells = self._cursor_cells("#verdicts-table")
+        if cells is None:
+            self._refuse(actions.NO_VERDICT)
+            return
+        review, author = int(cells[0]), cells[3]
+        dialog = dialogs.ConfirmScreen(
+            title=f"acknowledge the verdict on review {review}",
+            fields=(),
+            describe=lambda _values: actions.ack_preview(project.db, author, review),
+            check=lambda _values: None,
+        )
+        self._ask(
+            dialog,
+            lambda _values: self._start_write(
+                "ack",
+                lambda: actions.ack(project.db, author, review, opener=self._opener),
+                _ACK_TABS,
+            ),
+        )
+
+    def action_plan_sync(self) -> None:
+        project = self._writable(needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        repo = project.repo
+        try:
+            default_units = actions.default_units_dir(repo, config_module.load(repo))
+        except BifrostError as exc:
+            self._refuse(str(exc))
+            return
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            units = actions.units_path(repo, values["units"])
+            return actions.plan_sync_preview(project.db, repo, units, values["base"].strip())
+
+        dialog = dialogs.ConfirmScreen(
+            title="sync the queue with the plan",
+            fields=(
+                Field(
+                    "units", "units folder (relative to the repository, or absolute)", default_units
+                ),
+                Field("base", "integration branch", "main"),
+            ),
+            describe=describe,
+            check=lambda values: actions.sync_error(repo, values["units"], values["base"]),
+        )
+
+        def run(values: dict[str, str]) -> None:
+            units = actions.units_path(repo, values["units"])
+            base = values["base"].strip()
+            self._start_write(
+                "plan sync",
+                lambda: actions.plan_sync(project.db, repo, units, base, opener=self._opener),
+                load.ALL_TABS,
+            )
+
+        self._ask(dialog, run)
+
+    def _start_write(self, label: str, operation: Callable[[], Done], tabs: frozenset[str]) -> None:
+        """One write at a time, in a thread worker with its own connection (`operation`)."""
+        self._writing = True
+        generation = self._generation
+        self.run_worker(
+            lambda: self._write(label, operation, generation, tabs), thread=True, group="write"
+        )
+
+    def _write(
+        self, label: str, operation: Callable[[], Done], generation: int, tabs: frozenset[str]
+    ) -> None:
+        try:
+            done = operation()
+        except (BifrostError, sqlite3.Error) as exc:
+            self.call_from_thread(self._finish_write, label, generation, tabs, None, str(exc))
+            return
+        self.call_from_thread(self._finish_write, label, generation, tabs, done, None)
+
+    def _finish_write(
+        self,
+        label: str,
+        generation: int,
+        tabs: frozenset[str],
+        done: Done | None,
+        error: str | None,
+    ) -> None:
+        self._writing = False
+        if done is None:
+            self.notify(f"{label} failed: {error}", title="bifrost", severity="error", timeout=10)
+        else:
+            self._clear_refusal()
+            self.notify(done.message, title="bifrost", severity="information")
+        # Shown data is reloaded even after a failure: a partial write must not look unchanged.
+        if generation == self._generation:
+            self._reload(tabs)
+
+    def _reload(self, tabs: frozenset[str]) -> None:
+        """The reload after a write: the tabs it touched, read again with the same reads as the
+        poll. A reload that is overtaken by a newer one is dropped."""
+        project = self.selected
+        if project is None:
+            return
+        self._reload_seq += 1
+        seq, generation = self._reload_seq, self._generation
+        self.run_worker(
+            lambda: self._read_affected(project, generation, seq, tabs),
+            thread=True, group="reload",
+        )  # fmt: skip
+
+    def _read_affected(
+        self, project: overview.Project, generation: int, seq: int, tabs: frozenset[str]
+    ) -> None:
+        data = load.load_tabs(project, tabs=tabs)
+        self.call_from_thread(self._show_affected, generation, seq, data, tabs)
+
+    def _show_affected(
+        self, generation: int, seq: int, data: load.TabData, tabs: frozenset[str]
+    ) -> None:
+        if generation != self._generation or seq != self._reload_seq:
+            return
+        self._data = load.merge(self._data, data, tabs)
+        self._render_tabs(tabs)
 
     # ── theme and size ────────────────────────────────────────────────────────────────────────
 

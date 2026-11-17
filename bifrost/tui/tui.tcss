@@ -38,6 +38,13 @@ Screen {
     color: $accent;
 }
 
+/* The reason a write key cannot run, above the footer. */
+#action-state {
+    display: none;
+    padding: 0 1;
+    color: $warning;
+}
+
 #queue-filter {
     display: none;
     margin: 0 1;
