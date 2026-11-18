@@ -20,6 +20,8 @@ from bifrost.tui import themes
 #   agents    ᛉ algiz: the guard, the watch (Heimdall's watch)
 #   memory    ᛟ othala: what is inherited and kept (durable facts)
 #   events    gebo (U+16B7): the exchange, the gift passed between parties (messages between agents)
+#   docs      ᚨ ansuz: the mouth of Odin, the spoken and written word (the Eddas are lore set
+#             down in writing). Ansuz also sits in the header band, which is ornament, not a panel.
 RUNES: Mapping[str, str] = {
     "projects": "ᚱ",
     "queue": "ᚾ",
@@ -27,6 +29,7 @@ RUNES: Mapping[str, str] = {
     "agents": "ᛉ",
     "memory": "ᛟ",
     "events": "\u16b7",
+    "docs": "ᚨ",
 }
 # The header band: fehu to kaunan. Reversed on the right it closes the ornament.
 BAND_RUNES = "ᚠᚢᚦᚨᚱᚲ"

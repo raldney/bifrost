@@ -33,12 +33,14 @@ from textual.widgets import (
     Footer,
     Header,
     Input,
+    MarkdownViewer,
     OptionList,
     RichLog,
     Static,
     TabbedContent,
     TabPane,
     Tabs,
+    Tree,
 )
 from textual.widgets.data_table import RowKey
 from textual.widgets.option_list import Option
@@ -62,7 +64,7 @@ STRIP_FROM = 100  # below this the event strip is hidden; the Events tab stays
 STRIP_PADDING = 2  # the strip's side padding, in cells
 AGE_TICK_SECONDS = 5.0  # relative ages refresh on this tick, from the rows already read
 TOO_SMALL = f"terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
-TABS = ("queue", "reviews", "agents", "memory", "events")
+TABS = ("queue", "reviews", "agents", "memory", "events", "docs")
 TABLE_IDS = (
     "queue-table",
     "pending-table",
@@ -84,7 +86,12 @@ _WRITE_TAB: dict[str, str | None] = {
     "merge": "queue", "abandon": "queue",
 }  # fmt: skip
 # Keys that belong to one tab without a write (for the help screen).
-_VIEW_TABS: dict[str, str] = {"filter": "queue", "clear_filter": "queue"}
+_VIEW_TABS: dict[str, str] = {
+    "filter": "queue, docs", "clear_filter": "queue, docs",
+    "reload_docs": "docs", "jump_to_queue": "docs",
+}  # fmt: skip
+_DOCS_ACTIONS = frozenset({"reload_docs", "jump_to_queue"})  # run only on the Docs tab
+_DOC_TITLE_WIDTH = 30
 _CLAIM_TABS = frozenset({"queue", "reviews"})
 _ACK_TABS = frozenset({"reviews"})
 _GRANT_TABS = frozenset({"queue"})
@@ -113,6 +120,8 @@ class BifrostApp(App[None]):
         Binding("p", "toggle_picker", "projects"),
         Binding("slash", "filter", "filter"),
         Binding("escape", "clear_filter", "clear", show=False),
+        Binding("r", "reload_docs", "reload docs"),
+        Binding("f", "jump_to_queue", "to queue"),
         Binding("c", "claim", "claim"),
         Binding("g", "grant", "grant"),
         Binding("k", "ack", "ack"),
@@ -156,6 +165,10 @@ class BifrostApp(App[None]):
         self._wide = True
         self._write_ctx: tuple[str, int, frozenset[str], bool] | None = None  # the write running
         self._queue_empty = False  # the queue shows its empty text: the Norse arc may show above it
+        self._docs: load.DocsRead | None = None  # None: not read yet for this project
+        self._docs_filter = ""
+        self._doc_shown: overview.Doc | None = None
+        self._body_error: str | None = None  # the shown document could not be read
         for theme in themes.build_textual_themes():
             self.register_theme(theme)
         self.theme = appearance.theme
@@ -212,6 +225,17 @@ class BifrostApp(App[None]):
                 ):
                     yield Static("", id="events-state", classes="state")
                     yield DataTable(id="events-table", cursor_type="row")
+                with (
+                    TabPane(themes.label(self.theme, "docs"), id="docs"),
+                    Vertical(classes="pane", id="docs-pane"),
+                ):
+                    yield Static("", id="docs-state", classes="state")
+                    yield Input(placeholder="filter: title or path", id="docs-filter")
+                    with Horizontal(id="docs-body"):
+                        yield Tree("Docs", id="docs-tree")
+                        with Vertical(id="docs-reader"):
+                            yield Static("", id="docs-meta", classes="state")
+                            yield MarkdownViewer(show_table_of_contents=False, id="docs-view")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
         yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
@@ -252,6 +276,8 @@ class BifrostApp(App[None]):
             if isinstance(binding, Binding)
         ]
         rows.append(("enter", "open the selected phase or review", "queue, reviews"))
+        rows.append(("enter", "show the selected document", "docs"))
+        rows.append(("o", "show the phase's document", "phase"))
         rows.append(("esc", "back from the phase screen", "phase"))
         return rows
 
@@ -260,12 +286,20 @@ class BifrostApp(App[None]):
             self.screen.set_class(not self.screen.has_class("-picker"), "-picker")
 
     def action_filter(self) -> None:
+        if self._docs_active():
+            self._show_docs_filter()
+            return
         self.query_one(TabbedContent).active = "queue"
         box = self.query_one("#queue-filter", Input)
         box.display = True
         box.focus()
 
     def action_clear_filter(self) -> None:
+        if self._docs_active() and self.query_one("#docs-filter", Input).display:
+            self._clear_docs_filter()
+            self._render_docs()
+            self._docs_tree().focus()
+            return
         box = self.query_one("#queue-filter", Input)
         if not box.display:
             return
@@ -281,6 +315,9 @@ class BifrostApp(App[None]):
         if event.input.id == "queue-filter" and event.value != self._filter:
             self._filter = event.value
             self._render_queue()
+        if event.input.id == "docs-filter" and event.value != self._docs_filter:
+            self._docs_filter = event.value
+            self._render_docs()
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         self._select(None if event.option_id is None else str(event.option_id))
@@ -294,6 +331,8 @@ class BifrostApp(App[None]):
         # (a write key such as `m`) must reach the table, not the box.
         if event.input.id == "queue-filter":
             self._table("#queue-table").focus()
+        if event.input.id == "docs-filter":
+            self._docs_tree().focus()
 
     @on(DataTable.RowSelected, "#queue-table")
     def _open_queue_phase(self, event: DataTable.RowSelected) -> None:
@@ -318,8 +357,16 @@ class BifrostApp(App[None]):
             PhaseScreen(
                 self.selected, phase_id, theme=self.theme,
                 ascii_only=self._appearance.ascii_only,
-            )
+            ),
+            callback=self._phase_closed,
         )  # fmt: skip
+
+    def _phase_closed(self, phase_id: str | None) -> None:
+        """`o` on the phase screen: the phase's document, in the Docs tab."""
+        if phase_id is not None:
+            self.query_one(TabbedContent).active = "docs"
+            self._clear_docs_filter()
+            self._load_docs(phase_id)
 
     # ── projects ──────────────────────────────────────────────────────────────────────────────
 
@@ -369,6 +416,7 @@ class BifrostApp(App[None]):
         self._filter = ""
         self._clear_filter_box()
         self._clear_tables()
+        self._reset_docs()
         self._set_link(False)
         self._render_strip(self.size.width)
         self._render_bridge()
@@ -507,6 +555,7 @@ class BifrostApp(App[None]):
         self._table("#agents-table").add_columns("AGENT", "CLIENT", "AGE", "HOLDS")
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
+        self._docs_tree().show_root = False
 
     def _setup_verdict_columns(self) -> None:
         """Below 80 columns the MINOR count goes: the verdict table must fit the 60-column floor."""
@@ -729,7 +778,10 @@ class BifrostApp(App[None]):
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         """A write key is always offered, so a key pressed on the wrong tab says where it works
-        (`_on_its_tab`). It never runs over another screen: a disabled key would be silent."""
+        (`_on_its_tab`). It never runs over another screen: a disabled key would be silent. The
+        Docs keys are offered only on the Docs tab."""
+        if action in _DOCS_ACTIONS:
+            return self._docs_active() and len(self.screen_stack) == 1
         if action not in _WRITE_TAB:
             return super().check_action(action, parameters)
         return len(self.screen_stack) == 1
@@ -1149,6 +1201,182 @@ class BifrostApp(App[None]):
             return
         self._data = load.merge(self._data, data, tabs)
         self._render_tabs(tabs)
+
+    # ── docs tab: files, read in workers, never the database ─────────────────────────────────
+
+    def _docs_active(self) -> bool:
+        return self._active_tab() == "docs"
+
+    def _docs_tree(self) -> Tree[overview.Doc | None]:
+        # The tree's node data is a document or nothing (a group); typed once, here.
+        return cast("Tree[overview.Doc | None]", self.query_one("#docs-tree", Tree))
+
+    def _reset_docs(self) -> None:
+        """A new project: the documents are read again when the Docs tab is shown."""
+        self._docs = None
+        self._doc_shown = None
+        self._body_error = None
+        self._docs_filter = ""
+        box = self.query_one("#docs-filter", Input)
+        box.value = ""
+        box.display = False
+        self._docs_tree().clear()
+        self.query_one("#docs-meta", Static).update(Text(""))
+        self.query_one("#docs-view", MarkdownViewer).document.update("")
+        self._refresh_docs_state()
+        if self._docs_active():
+            self._load_docs()
+
+    @on(TabbedContent.TabActivated, "#tabs")
+    def _tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if event.pane.id == "docs" and self._docs is None:
+            self._load_docs()
+
+    def _load_docs(self, phase_id: str | None = None) -> None:
+        project = self.selected
+        if project is None:
+            return
+        generation = self._generation
+        self.run_worker(
+            lambda: self._read_docs(project, generation, phase_id),
+            thread=True, group="docs", exclusive=True, exit_on_error=False,
+        )  # fmt: skip
+
+    def _read_docs(self, project: overview.Project, generation: int, phase_id: str | None) -> None:
+        self._post(self._show_docs, generation, load.read_docs(project, phase_id), phase_id)
+
+    def _show_docs(self, generation: int, read: load.DocsRead, phase_id: str | None) -> None:
+        if generation != self._generation:
+            return
+        self._docs = read
+        self._render_docs()
+        if phase_id is not None:
+            self._reveal_phase_doc(phase_id, read)
+            return
+        kept = next(
+            (d for d in read.docs if self._doc_shown and d.path == self._doc_shown.path), None
+        )
+        target = kept or (read.docs[0] if read.docs else None)
+        if target is not None:
+            self._show_doc(target)
+
+    def _reveal_phase_doc(self, phase_id: str, read: load.DocsRead) -> None:
+        if read.revealed is None:
+            self.notify(f"no document for phase {phase_id}", severity="warning")
+            return
+        self._show_doc(read.revealed)
+
+    def _render_docs(self) -> None:
+        tree = self._docs_tree()
+        read = self._docs
+        if read is None:
+            self._refresh_docs_state()
+            return
+        visible = fmt.filter_docs(read.docs, self._docs_filter)
+        tree.clear()
+        for label, items in fmt.doc_groups(visible):
+            group = tree.root.add(label, expand=True)
+            for doc in items:
+                title = fmt.clip(
+                    doc.title, _DOC_TITLE_WIDTH, ascii_only=self._appearance.ascii_only
+                )
+                group.add_leaf(title, data=doc)
+        if self._doc_shown is not None and any(d.path == self._doc_shown.path for d in visible):
+            self._select_doc_node(self._doc_shown)
+        self._refresh_docs_state()
+
+    def _refresh_docs_state(self) -> None:
+        """The one message of the Docs tab, in order: no project, loading, no repository, a
+        listing error, a document that could not be read, nothing found, no match, or nothing."""
+        read = self._docs
+        if self.selected is None:
+            text, error = self._no_selection_text(), False
+        elif read is None:
+            text, error = LOADING, False
+        elif self.selected.repo is None:
+            text, error = REPO_UNKNOWN, False
+        elif read.error is not None:
+            text, error = f"error: {read.error}", True
+        elif self._body_error is not None:
+            text, error = f"error: {self._body_error}", True
+        elif not read.docs:
+            text, error = f"no documents found in {read.globs}", False
+        elif not fmt.filter_docs(read.docs, self._docs_filter):
+            text, error = f"no document matches {self._docs_filter.strip()!r}; esc clears", False
+        else:
+            text, error = None, False
+        self._set_state("docs", text, error=error)
+
+    def _select_doc_node(self, doc: overview.Doc) -> None:
+        tree = self._docs_tree()
+        for group in tree.root.children:
+            for leaf in group.children:
+                if isinstance(leaf.data, overview.Doc) and leaf.data.path == doc.path:
+                    tree.move_cursor(leaf)
+                    return
+
+    @on(Tree.NodeSelected, "#docs-tree")
+    def _open_doc_node(self, event: Tree.NodeSelected[overview.Doc | None]) -> None:
+        if isinstance(event.node.data, overview.Doc):
+            self._show_doc(event.node.data)
+
+    def _show_doc(self, doc: overview.Doc) -> None:
+        self._doc_shown = doc
+        self._body_error = None
+        self.query_one("#docs-meta", Static).update(Text(fmt.doc_header(doc)))
+        self._select_doc_node(doc)
+        project = self.selected
+        if project is None:
+            return
+        generation = self._generation
+        self.run_worker(
+            lambda: self._read_body(project, generation, doc),
+            thread=True, group="doc", exclusive=True, exit_on_error=False,
+        )  # fmt: skip
+
+    def _read_body(self, project: overview.Project, generation: int, doc: overview.Doc) -> None:
+        self._post(self._show_body, generation, doc, load.read_body(project, doc.path))
+
+    def _show_body(self, generation: int, doc: overview.Doc, read: load.BodyRead) -> None:
+        if generation != self._generation or doc != self._doc_shown:
+            return  # the project changed, or another document was asked for meanwhile
+        self._body_error = read.error
+        self.query_one("#docs-view", MarkdownViewer).document.update(read.text)
+        self._refresh_docs_state()
+
+    def action_reload_docs(self) -> None:
+        if self._docs_active() and self.selected is not None:
+            self._load_docs()
+
+    def action_jump_to_queue(self) -> None:
+        if not self._docs_active():
+            return
+        doc = self._doc_shown
+        if doc is None or not doc.phases:
+            self._refuse("this document is not a unit: it has no phase to jump to")
+            return
+        phase = doc.phases[0]
+        if phase not in {item.id for item in self._data.queue}:
+            self._refuse(f"phase {phase} is not in the queue: run `bifrost plan sync`")
+            return
+        self._filter = ""
+        self._clear_filter_box()
+        self._render_queue()
+        self.query_one(TabbedContent).active = "queue"
+        table = self._table("#queue-table")
+        table.move_cursor(row=table.get_row_index(phase))
+        table.focus()
+
+    def _show_docs_filter(self) -> None:
+        box = self.query_one("#docs-filter", Input)
+        box.display = True
+        box.focus()
+
+    def _clear_docs_filter(self) -> None:
+        box = self.query_one("#docs-filter", Input)
+        box.value = ""
+        box.display = False
+        self._docs_filter = ""
 
     # ── theme and size ────────────────────────────────────────────────────────────────────────
 

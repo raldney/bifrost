@@ -30,6 +30,7 @@ def test_each_panel_has_one_elder_futhark_rune():
         "agents": "\u16c9",  # ᛉ
         "memory": "\u16df",  # ᛟ
         "events": "\u16b7",  # gebo
+        "docs": "\u16a8",  # ᚨ ansuz
     }
 
 

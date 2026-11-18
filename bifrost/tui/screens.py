@@ -22,8 +22,13 @@ from bifrost.tui import format as fmt
 from bifrost.tui import themes
 
 
-class PhaseScreen(Screen[None]):
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "back", "back")]
+class PhaseScreen(Screen[str | None]):
+    """Dismissed with the phase id when `o` asks for the phase's document; with None on `esc`."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "back", "back"),
+        Binding("o", "open_doc", "document"),
+    ]
 
     def __init__(
         self, project: overview.Project, phase_id: str, *, theme: str, ascii_only: bool
@@ -65,7 +70,10 @@ class PhaseScreen(Screen[None]):
         self.query_one("#detail-text", Static).update(Text(text))
 
     def action_back(self) -> None:
-        self.dismiss()
+        self.dismiss(None)
+
+    def action_open_doc(self) -> None:
+        self.dismiss(self._phase_id)
 
 
 class HelpScreen(ModalScreen[None]):

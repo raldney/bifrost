@@ -966,7 +966,11 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | Key | Tab | What it does |
 |---|---|---|
 | `enter` | queue, reviews | open the phase: its card, blockers, touches and last review (`esc` returns) |
-| `/` | queue | filter by id, title or lane (`esc` clears) |
+| `/` | queue, docs | filter the queue by id, title or lane; the docs tree by title or path (`esc` clears) |
+| `enter` | docs | show the selected document; after a filter, `enter` hands the keys back to the tree |
+| `r` | docs | read the documents again from the repository (they are files, not events) |
+| `f` | docs | jump to the unit's phase in the queue (a unit with a phase id only) |
+| `o` | phase | open the phase's document in the Docs tab (`esc` closes the phase first) |
 | `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
 | `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
 | `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
@@ -981,6 +985,26 @@ cannot be read shows `disconnected` and the app keeps retrying.
 Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
 (for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
 only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
+
+### Docs tab
+
+The Docs tab browses the repository's plans, units, specs, decisions and runbooks, and reads them. It is the
+only tab that reads files, not the database, and it writes nothing: no file, no database, no cache in the repository.
+
+- **What is listed.** The `[docs]` globs of `.bifrost/config.toml` (repository-relative; the defaults are in section 10).
+  Grouped as Plans, Units, Specs, Decisions and Runbooks, each with its count. A file that resolves outside the
+  repository (a symlink) is not listed.
+- **Titles.** The front matter `title`, else the first `# ` heading outside a code block, else the file name.
+  A broken front matter does not hide the document.
+- **Header.** The path, then `status`, `owner` and `updated_at` when the front matter gives them.
+- **Reading.** The body without the front matter, rendered as Markdown. A file over 1 MB is not shown; a path
+  outside the repository (`..` or a symlink) is refused; bytes that are not UTF-8 are refused.
+- **Units and phases.** A unit shows its phase id. From the phase screen, `o` opens the unit that defines the
+  phase; from a unit, `f` goes to the phase in the queue. A phase that is not in the queue says so.
+- **Unknown repository.** The tab says so and lists nothing; the project's registry entry (above) names the path.
+- **Narrow terminals.** Below 80 columns the tree is a short strip above the text; every row stays reachable.
+- **Theme.** `nordic` labels it `Eddas · docs` with the rune ᚨ (ansuz, the spoken and written word: the Eddas are
+  lore set down in writing); `neutral` labels it `Docs` with no rune.
 
 ### Themes
 

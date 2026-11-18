@@ -8,7 +8,7 @@ import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 
-from bifrost.overview import Event, Finding, PhaseDetail, QueueItem
+from bifrost.overview import Doc, Event, Finding, PhaseDetail, QueueItem
 from bifrost.tui import themes
 
 SEVERITIES: tuple[str, ...] = ("BLOCKER", "MAJOR", "MINOR")
@@ -164,3 +164,43 @@ _KEY_NAMES: Mapping[str, str] = {"slash": "/", "question_mark": "?", "escape": "
 def help_key(key: str) -> str:
     """A Textual key name as the user types it: `slash` is `/`, `escape` is `esc`."""
     return _KEY_NAMES.get(key, key)
+
+
+DOC_KIND_LABELS: Mapping[str, str] = {
+    "plan": "Plans",
+    "unit": "Units",
+    "spec": "Specs",
+    "decision": "Decisions",
+    "runbook": "Runbooks",
+}
+
+
+def doc_groups(docs: Sequence[Doc]) -> list[tuple[str, list[Doc]]]:
+    """(label with the count, documents) per kind, in kind order; a kind with no document is left
+    out of the tree."""
+    groups: list[tuple[str, list[Doc]]] = []
+    for kind, label in DOC_KIND_LABELS.items():
+        items = [doc for doc in docs if doc.kind == kind]
+        if items:
+            groups.append((f"{label} ({len(items)})", items))
+    return groups
+
+
+def filter_docs(docs: Sequence[Doc], text: str) -> list[Doc]:
+    """Substring match (case-insensitive) on title or path; a blank filter keeps everything."""
+    needle = text.strip().lower()
+    if not needle:
+        return list(docs)
+    return [doc for doc in docs if needle in doc.title.lower() or needle in doc.path.lower()]
+
+
+def doc_header(doc: Doc) -> str:
+    """The line above a document: its path, then the fields its front matter gives."""
+    parts = [doc.path]
+    if doc.status:
+        parts.append(f"status: {doc.status}")
+    if doc.owner:
+        parts.append(f"owner: {doc.owner}")
+    if doc.updated_at:
+        parts.append(f"updated: {doc.updated_at}")
+    return "  |  ".join(parts)

@@ -11,7 +11,9 @@ those tabs are read again: one batch, one read.
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 
+from bifrost import config as config_module
 from bifrost import overview
 from bifrost.errors import BifrostError
 
@@ -150,3 +152,55 @@ def _attempt[T](errors: dict[str, str], key: str, read: Callable[[], list[T]]) -
     except (BifrostError, sqlite3.Error, ValueError) as exc:
         errors[key] = str(exc)
         return []
+
+
+# ── the Docs tab: files, read on demand (never the database) ───────────────────────────────────
+
+
+@dataclass(frozen=True)
+class DocsRead:
+    """The documents of a project. `error` is set when the listing failed (an invalid config, a
+    directory that cannot be read); `revealed` is the document of the phase asked for, if any."""
+
+    docs: tuple[overview.Doc, ...] = ()
+    globs: str = ""  # the globs searched, for the empty message
+    error: str | None = None
+    revealed: overview.Doc | None = None
+
+
+@dataclass(frozen=True)
+class BodyRead:
+    text: str = ""
+    error: str | None = None
+
+
+def read_docs(project: overview.Project, phase_id: str | None = None) -> DocsRead:
+    if project.repo is None:
+        return DocsRead()  # the app says why: the repository is unknown
+    try:
+        docs = overview.documents(project)
+        revealed = (
+            None if phase_id is None else overview.document_for_phase(project, docs, phase_id)
+        )
+    except (BifrostError, OSError) as exc:
+        return DocsRead(error=str(exc))
+    return DocsRead(tuple(docs), _globs_text(project.repo), None, revealed)
+
+
+def _globs_text(repo: Path) -> str:
+    cfg = config_module.load(repo.resolve()).docs
+    patterns = (
+        *cfg.plans_glob,
+        *cfg.units_glob,
+        *cfg.specs_glob,
+        *cfg.decisions_glob,
+        *cfg.runbooks_glob,
+    )
+    return ", ".join(patterns)
+
+
+def read_body(project: overview.Project, path: str) -> BodyRead:
+    try:
+        return BodyRead(overview.read_document(project, path))
+    except (BifrostError, OSError) as exc:
+        return BodyRead(error=str(exc))

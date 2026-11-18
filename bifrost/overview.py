@@ -34,10 +34,12 @@ import sqlite3
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, TypeIs
 
-from bifrost import core, memory
+from bifrost import config as config_module
+from bifrost import core, frontmatter, memory
 from bifrost.errors import BifrostError
 
 _HASH_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
@@ -158,6 +160,7 @@ class PhaseDetail:
     critical: bool
     instructions: str
     last_review: LastReview | None
+    plan_path: str | None = None  # where the unit came from (`plan sync`), as written
 
 
 @dataclass(frozen=True)
@@ -490,6 +493,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
     try:
         card = core.phase_card(con, phase_id, now)
         last = _last_review(con, phase_id)
+        plan_path = _plan_path(con, phase_id)
     finally:
         con.close()
     return PhaseDetail(
@@ -497,8 +501,14 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         branch=card["branch"], base_branch=card["base_branch"],
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
-        instructions=card["instructions"], last_review=last,
+        instructions=card["instructions"], last_review=last, plan_path=plan_path,
     )  # fmt: skip
+
+
+def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
+    """Where the phase's unit came from, as `plan sync` wrote it (a read; the card has no field)."""
+    row = con.execute("SELECT plan_path FROM phases WHERE id = ?", (phase_id,)).fetchone()
+    return None if row is None or row[0] is None else str(row[0])
 
 
 def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
@@ -582,3 +592,139 @@ def _is_list(value: object) -> TypeIs[list[object]]:
 
 def _is_number(value: object) -> TypeIs[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool)
+
+
+# ── documents (the Docs tab) ───────────────────────────────────────────────────────────────────
+
+DOC_KINDS: tuple[str, ...] = ("plan", "unit", "spec", "decision", "runbook")
+MAX_DOC_BYTES = 1024 * 1024  # `read_document` refuses larger files
+_HEAD_BYTES = 64 * 1024  # the listing reads only the head: the front matter and the first heading
+_HEADING = re.compile(r"^# (.+?)\s*$")
+_FENCE = re.compile(r"^(```|~~~)")
+
+
+@dataclass(frozen=True)
+class Doc:
+    kind: str
+    path: str  # relative to the repository, POSIX separators
+    title: str
+    status: str | None
+    owner: str | None
+    updated_at: str | None
+    phases: tuple[str, ...]  # the phase ids a unit defines; empty for the other kinds
+
+
+def documents(project: Project) -> list[Doc]:
+    """Every document the `[docs]` globs of the repository find, grouped by kind (`DOC_KINDS`),
+    then by path. No repository: empty. An invalid config raises. Reads only: a file that resolves
+    outside the repository (a symlink) is not listed."""
+    if project.repo is None:
+        return []
+    repo = project.repo.resolve()
+    globs = config_module.load(repo).docs
+    patterns = {
+        "plan": globs.plans_glob, "unit": globs.units_glob, "spec": globs.specs_glob,
+        "decision": globs.decisions_glob, "runbook": globs.runbooks_glob,
+    }  # fmt: skip
+    listed: list[Doc] = []
+    seen: set[Path] = set()
+    for kind in DOC_KINDS:
+        found: list[Doc] = []
+        for pattern in patterns[kind]:
+            for file in repo.glob(pattern):
+                if not file.is_file() or not file.resolve().is_relative_to(repo):
+                    continue
+                if file.resolve() in seen:
+                    continue
+                seen.add(file.resolve())
+                found.append(_describe(kind, repo, file))
+        listed += sorted(found, key=lambda d: d.path)
+    return listed
+
+
+def _describe(kind: str, repo: Path, file: Path) -> Doc:
+    with file.open("rb") as handle:
+        head = handle.read(_HEAD_BYTES).decode("utf-8", errors="replace")
+    meta, _, body = frontmatter.split_front_matter(head)
+    fields = frontmatter.normalize(meta).meta if meta is not None else {}
+    unit_id = _text(fields.get("id"))
+    return Doc(
+        kind=kind,
+        path=file.relative_to(repo).as_posix(),
+        title=_text(fields.get("title")) or _heading(body) or file.name,
+        status=_text(fields.get("status")),
+        owner=_text(fields.get("owner")),
+        updated_at=_text(fields.get("updated_at")),
+        phases=(unit_id,) if kind == "unit" and unit_id else (),
+    )
+
+
+def _text(value: object) -> str | None:
+    if isinstance(value, str):
+        return value or None
+    if isinstance(value, date | datetime):
+        return value.isoformat()
+    return None
+
+
+def _heading(body: str) -> str | None:
+    """The first `# ` heading outside a fenced code block."""
+    fenced = False
+    for line in body.splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+            continue
+        match = None if fenced else _HEADING.match(line)
+        if match is not None:
+            return match.group(1)
+    return None
+
+
+def read_document(project: Project, path: str) -> str:
+    """The body of a document of the repository, without its front matter. Refused with a
+    `BifrostError`: no repository (`REPO_UNKNOWN`), a path that resolves outside it
+    (`DOC_OUTSIDE_REPO`, `..` and symlinks included), a missing or unreadable file, a file over
+    `MAX_DOC_BYTES`, and bytes that are not UTF-8. Reads only."""
+    if project.repo is None:
+        raise BifrostError(f"{project.name}: repository unknown", code="REPO_UNKNOWN")
+    repo = project.repo.resolve()
+    target = (repo / path).resolve()
+    if not target.is_relative_to(repo):
+        raise BifrostError(f"{path} is outside the repository", code="DOC_OUTSIDE_REPO")
+    try:
+        size = target.stat().st_size
+    except OSError as exc:
+        raise BifrostError(f"{path} not found", code="DOC_NOT_FOUND") from exc
+    if size > MAX_DOC_BYTES:
+        raise BifrostError(f"{path} is over 1 MB: not shown", code="DOC_TOO_LARGE")
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        raise BifrostError(f"{path} cannot be read", code="DOC_UNREADABLE") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise BifrostError(f"{path} is not UTF-8 text", code="DOC_NOT_UTF8") from exc
+    return frontmatter.split_front_matter(text)[2]
+
+
+def document_for_phase(project: Project, docs: list[Doc], phase_id: str) -> Doc | None:
+    """The document of a phase: the unit that defines its id, else the document its `plan_path`
+    names (when that path is a document inside the repository). Reads the phase only."""
+    for doc in docs:
+        if phase_id in doc.phases:
+            return doc
+    if project.repo is None or not project.has_db:
+        return None
+    try:
+        plan_path = phase_detail(project, phase_id).plan_path
+    except BifrostError, sqlite3.Error:
+        return None
+    if not plan_path:
+        return None
+    repo = project.repo.resolve()
+    target = (repo / plan_path).resolve()
+    if not target.is_relative_to(repo):
+        return None
+    rel = target.relative_to(repo).as_posix()
+    return next((doc for doc in docs if doc.path == rel), None)
