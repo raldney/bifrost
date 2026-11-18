@@ -51,7 +51,12 @@ def _sql(db: Path, statement: str, params: tuple[object, ...] = ()) -> int | Non
 
 
 def _review(
-    db: Path, phase_id: str, *, verdict: str | None, findings: list[dict[str, object]] | None
+    db: Path,
+    phase_id: str,
+    *,
+    verdict: str | None,
+    findings: list[dict[str, object]] | None,
+    by: str = "gemini-1",
 ) -> int:
     rid = _sql(
         db,
@@ -59,7 +64,7 @@ def _review(
         " commits, verdict, findings, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
         (
             phase_id,
-            "gemini-1",
+            by,
             "abc123",
             f"summary {phase_id}",
             "pytest ok",
@@ -247,6 +252,77 @@ def test_latest_verdicts_respects_the_limit(tmp_path: Path) -> None:
     assert len(overview.latest_verdicts(_project(db), limit=2)) == 2
 
 
+def test_a_verdict_names_its_author_and_its_reviewer(tmp_path: Path) -> None:
+    """Regression: the BY column showed the author, so 'approved ... claude-2' read as a
+    self-approval. The author (implemented_by) and the reviewer (claimed_by) are both kept."""
+    db = _db(tmp_path)
+    _phase(db, "holerite-h16")
+    rid = _review(db, "holerite-h16", verdict="approved", findings=None, by="claude-2")
+    _sql(db, "UPDATE reviews SET claimed_by=? WHERE id=?", ("claude-4", rid))
+
+    [verdict] = overview.latest_verdicts(_project(db))
+
+    assert verdict.implemented_by == "claude-2"
+    assert verdict.reviewer == "claude-4"
+
+
+def test_the_reviewer_falls_back_to_the_decision_event_when_the_claim_is_gone(
+    tmp_path: Path,
+) -> None:
+    db = _db(tmp_path)
+    _phase(db, "p-1")
+    rid = _review(db, "p-1", verdict="approved", findings=None, by="claude-2")
+    _sql(
+        db,
+        "INSERT INTO events (ts, kind, agent, ref, data) VALUES (?,?,?,?,?)",
+        (
+            1.0,
+            "review_decided",
+            "claude-4",
+            "p-1",
+            json.dumps({"review": rid, "verdict": "approved"}),
+        ),
+    )
+
+    [verdict] = overview.latest_verdicts(_project(db))
+
+    assert verdict.reviewer == "claude-4"
+
+
+def test_a_verdict_with_no_recorded_reviewer_has_none(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _phase(db, "p-1")
+    _review(db, "p-1", verdict="approved", findings=None, by="claude-2")
+
+    [verdict] = overview.latest_verdicts(_project(db))
+
+    assert verdict.reviewer is None
+
+
+def test_a_verdict_is_superseded_by_a_newer_review_of_its_phase(tmp_path: Path) -> None:
+    """Regression: review 111 (approved) stayed live after review 112 (changes requested) of the
+    same phase. Only the newest review of each phase is current; a pending newer one counts too."""
+    db = _db(tmp_path)
+    _phase(db, "p-1")
+    _phase(db, "p-2")
+    first = _review(db, "p-1", verdict="approved", findings=None)
+    second = _review(db, "p-1", verdict="changes_requested", findings=None)
+    other = _review(db, "p-2", verdict="approved", findings=None)
+    _review(db, "p-2", verdict=None, findings=None)  # pending, and the newest of p-2
+
+    verdicts = {v.review: v.superseded for v in overview.latest_verdicts(_project(db))}
+
+    assert verdicts == {second: False, first: True, other: True}
+
+
+def test_superseded_is_a_review_older_than_the_newest_of_its_phase() -> None:
+    newest = {"p-1": 112, "p-2": 113}
+
+    assert overview.is_superseded(111, "p-1", newest)
+    assert not overview.is_superseded(112, "p-1", newest)
+    assert not overview.is_superseded(113, "p-2", newest)
+
+
 # ── phase detail ──────────────────────────────────────────────────────────────────────────────
 
 
@@ -342,3 +418,19 @@ def test_a_corrupt_database_has_no_repo_and_its_reads_raise_a_sqlite_error(tmp_p
     assert project.repo is None
     with pytest.raises(sqlite3.DatabaseError):
         overview.queue(project)
+
+
+def test_a_repaired_superseded_review_is_not_listed_and_does_not_supersede_a_verdict(
+    tmp_path: Path,
+) -> None:
+    """core.repair_open_reviews marks an older open review with verdict='superseded'. It is not a
+    decision: it is not listed, and it does not make a real approved verdict look superseded."""
+    db = _db(tmp_path)
+    _phase(db, "p-1")
+    approved = _review(db, "p-1", verdict="approved", findings=None)
+    _review(db, "p-1", verdict="superseded", findings=None)
+
+    verdicts = overview.latest_verdicts(_project(db))
+
+    assert [v.review for v in verdicts] == [approved]
+    assert verdicts[0].superseded is False

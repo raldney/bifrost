@@ -121,7 +121,7 @@ def extra_rounds(db: Path) -> dict[str, int]:
 # ── keys per tab ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_each_key_is_offered_only_on_its_tab(world: dict[str, Path]) -> None:
+def test_each_key_is_offered_on_every_tab_and_refuses_off_its_tab(world: dict[str, Path]) -> None:
     async def scenario() -> dict[str, list[bool | None]]:
         app = make_app(world["alpha"].parents[2])
         async with app.run_test(size=(120, 30)) as pilot:
@@ -136,9 +136,11 @@ def test_each_key_is_offered_only_on_its_tab(world: dict[str, Path]) -> None:
 
     seen = run(scenario)
 
-    assert seen["claim"] == [False, True, False]  # queue, reviews, agents
-    assert seen["ack"] == [False, True, False]
-    assert seen["grant"] == [True, False, False]
+    # A write key is never silent: it is offered on every tab and refuses where it does not belong
+    # (see the refusal tests below). Only an open screen turns it off.
+    assert seen["claim"] == [True, True, True]  # queue, reviews, agents
+    assert seen["ack"] == [True, True, True]
+    assert seen["grant"] == [True, True, True]
     assert seen["plan_sync"] == [True, True, True]
 
 
@@ -477,16 +479,58 @@ def test_a_project_without_a_database_refuses_and_creates_no_database(
     assert not folder.exists()
 
 
-def test_a_write_key_on_a_tab_it_does_not_belong_to_does_nothing(world: dict[str, Path]) -> None:
-    async def scenario() -> bool:
+@pytest.mark.parametrize(
+    ("key", "pane", "action", "tab_name"),
+    [
+        ("c", "queue", "claim", "reviews"),
+        ("k", "queue", "ack", "reviews"),
+        ("g", "reviews", "grant", "queue"),
+        ("m", "reviews", "merge", "queue"),
+        ("a", "agents", "abandon", "queue"),
+    ],
+)
+def test_a_write_key_on_the_wrong_tab_says_where_it_works(
+    world: dict[str, Path], key: str, pane: str, action: str, tab_name: str
+) -> None:
+    async def scenario() -> tuple[str, bool]:
         app = make_app(world["alpha"].parents[2])
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
-            await pilot.press("c")  # the queue tab: claim belongs to the reviews tab
+            tab(app, pane)
             await pilot.pause()
-            return is_dialog(app)
+            await pilot.press(key)
+            await pilot.pause()
+            return state(app), is_dialog(app)
 
-    assert not run(scenario)
+    text, dialog = run(scenario)
+
+    assert text == f"{action} works on the {tab_name} tab"
+    assert not dialog
+
+
+def test_enter_in_the_filter_hands_the_keys_back_to_the_queue(world: dict[str, Path]) -> None:
+    """Regression: after `/`, a word and Enter the filter kept the focus, so `m` was typed into it
+    and nothing else happened (no dialog, no refusal). Enter now returns to the queue table."""
+
+    async def scenario() -> tuple[str, str, bool, bool]:
+        app = make_app(world["alpha"].parents[2])
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("/", "p", "enter", "m")
+            await pilot.pause()
+            return (
+                app.query_one("#queue-filter", Input).value,
+                state(app),
+                is_dialog(app),
+                isinstance(app.focused, DataTable),
+            )
+
+    value, text, dialog, on_table = run(scenario)
+
+    assert value == "p"
+    assert text == "phase p-1 is IN_REVIEW; only APPROVED can be merged"
+    assert not dialog
+    assert on_table
 
 
 def test_the_phase_detail_screen_offers_no_writes(world: dict[str, Path]) -> None:

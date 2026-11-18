@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import ClassVar, cast
 
+from rich.style import Style
 from rich.text import Text
 from textual import events, on
 from textual.app import App, ComposeResult
@@ -288,6 +289,12 @@ class BifrostApp(App[None]):
         self.screen.set_class(False, "-picker")
         self.query_one(Tabs).focus()
 
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        # Enter keeps the filter and hands the keys back to the queue: a letter typed afterwards
+        # (a write key such as `m`) must reach the table, not the box.
+        if event.input.id == "queue-filter":
+            self._table("#queue-table").focus()
+
     @on(DataTable.RowSelected, "#queue-table")
     def _open_queue_phase(self, event: DataTable.RowSelected) -> None:
         self._open_phase(str(event.row_key.value))
@@ -496,12 +503,18 @@ class BifrostApp(App[None]):
     def _setup_tables(self) -> None:
         self._table("#queue-table").add_columns("ID", "PHASE", "LANE", "STATUS", "AGENT")
         self._table("#pending-table").add_columns("REVIEW", "PHASE", "TITLE", "BY", "CRIT")
-        self._table("#verdicts-table").add_columns(
-            "REVIEW", "PHASE", "VERDICT", "BY", "BLOCKER", "MAJOR", "MINOR"
-        )
+        self._setup_verdict_columns()
         self._table("#agents-table").add_columns("AGENT", "CLIENT", "AGE", "HOLDS")
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
+
+    def _setup_verdict_columns(self) -> None:
+        """Below 80 columns the MINOR count goes: the verdict table must fit the 60-column floor."""
+        table = self._table("#verdicts-table")
+        table.clear(columns=True)
+        table.add_columns("REVIEW", "PHASE", "VERDICT", "AUTHOR", "REVIEWER", "BLOCKER", "MAJOR")
+        if self._wide:
+            table.add_column("MINOR")
 
     def _table(self, selector: str) -> DataTable[Text]:
         # Textual leaves DataTable's cell type unbound in `query_one`. Every cell this app writes is
@@ -602,20 +615,33 @@ class BifrostApp(App[None]):
     def _render_verdicts(self, rows: tuple[overview.Verdict, ...]) -> None:
         table = self._table("#verdicts-table")
         ascii_only = self._appearance.ascii_only
+        dimmed = Style(dim=True)  # no literal color: the words also say "(superseded)"
         with self._cursor_kept(table):
             table.clear()
             for verdict in rows:
                 counts = fmt.count_findings(verdict.findings)
-                status = themes.status_cell(verdict.verdict, wide=self._wide, ascii_only=ascii_only)
+                status = themes.verdict_cell(
+                    verdict.verdict,
+                    superseded=verdict.superseded,
+                    wide=self._wide,
+                    ascii_only=ascii_only,
+                )
+                cells = (
+                    str(verdict.review),
+                    verdict.phase,
+                    status,
+                    verdict.implemented_by,
+                    verdict.reviewer or "-",
+                    *(str(counts[s]) for s in self._severities_shown()),
+                )
+                style = dimmed if verdict.superseded else Style.null()
                 table.add_row(
-                    Text(str(verdict.review)),
-                    Text(verdict.phase),
-                    Text(status),
-                    Text(verdict.implemented_by),
-                    *(Text(str(counts[s])) for s in fmt.SEVERITIES),
-                    key=f"v{verdict.review}",
+                    *(Text(cell, style=style) for cell in cells), key=f"v{verdict.review}"
                 )
         self._settle("verdicts", rows=len(rows))
+
+    def _severities_shown(self) -> tuple[str, ...]:
+        return fmt.SEVERITIES if self._wide else fmt.SEVERITIES[:-1]
 
     def _render_agents(
         self, agents: tuple[overview.AgentSession, ...], queue: tuple[overview.QueueItem, ...]
@@ -702,13 +728,11 @@ class BifrostApp(App[None]):
     # ── writes: claim, grant, ack, plan sync ──────────────────────────────────────────────────
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """A write key is offered (and runs) only on its tab, and never over another screen."""
+        """A write key is always offered, so a key pressed on the wrong tab says where it works
+        (`_on_its_tab`). It never runs over another screen: a disabled key would be silent."""
         if action not in _WRITE_TAB:
             return super().check_action(action, parameters)
-        if len(self.screen_stack) > 1:
-            return False
-        tab_id = _WRITE_TAB[action]
-        return tab_id is None or self._active_tab() == tab_id
+        return len(self.screen_stack) == 1
 
     def _active_tab(self) -> str | None:
         try:
@@ -734,7 +758,17 @@ class BifrostApp(App[None]):
     def _clear_refusal(self) -> None:
         self.query_one("#action-state", Static).display = False
 
-    def _writable(self, *, needs_repo: bool) -> overview.Project | None:
+    def _on_its_tab(self, action: str) -> bool:
+        """True when the write key belongs to the active tab; otherwise it says where it works."""
+        tab_id = _WRITE_TAB[action]
+        if tab_id is None or self._active_tab() == tab_id:
+            return True
+        self._refuse(f"{action} works on the {tab_id} tab")
+        return False
+
+    def _writable(self, action: str, *, needs_repo: bool) -> overview.Project | None:
+        if not self._on_its_tab(action):
+            return None
         if self._writing:
             self._refuse(actions.BUSY)
             return None
@@ -758,7 +792,7 @@ class BifrostApp(App[None]):
         self.push_screen(dialog, callback=answered)
 
     def action_claim(self) -> None:
-        project = self._writable(needs_repo=False)
+        project = self._writable("claim", needs_repo=False)
         if project is None:
             return
         cells = self._cursor_cells("#pending-table")
@@ -795,7 +829,7 @@ class BifrostApp(App[None]):
         self._ask(dialog, run)
 
     def action_grant(self) -> None:
-        project = self._writable(needs_repo=True)
+        project = self._writable("grant", needs_repo=True)
         if project is None or project.repo is None:
             return
         repo = project.repo
@@ -829,7 +863,7 @@ class BifrostApp(App[None]):
         self._ask(dialog, run)
 
     def action_ack(self) -> None:
-        project = self._writable(needs_repo=False)
+        project = self._writable("ack", needs_repo=False)
         if project is None:
             return
         cells = self._cursor_cells("#verdicts-table")
@@ -855,7 +889,7 @@ class BifrostApp(App[None]):
     def action_merge(self) -> None:
         """Merges the selected phase after the owner's yes (the modal, shown by the worker at the
         point of the CLI's confirmation). Offered on the queue only."""
-        project = self._writable(needs_repo=True)
+        project = self._writable("merge", needs_repo=True)
         if project is None or project.repo is None:
             return
         cells = self._cursor_cells("#queue-table")
@@ -884,7 +918,7 @@ class BifrostApp(App[None]):
         )
 
     def action_abandon(self) -> None:
-        project = self._writable(needs_repo=False)
+        project = self._writable("abandon", needs_repo=False)
         if project is None:
             return
         cells = self._cursor_cells("#queue-table")
@@ -962,7 +996,7 @@ class BifrostApp(App[None]):
         self._post(self._log_line, text)
 
     def action_plan_sync(self) -> None:
-        project = self._writable(needs_repo=True)
+        project = self._writable("plan_sync", needs_repo=True)
         if project is None or project.repo is None:
             return
         repo = project.repo
@@ -1182,6 +1216,8 @@ class BifrostApp(App[None]):
         if wide != self._wide:
             self._wide = wide
             self._render_queue()
+            self._setup_verdict_columns()
+            self._render_verdicts(self._data.verdicts)
         self._apply_look(width, height)
 
 

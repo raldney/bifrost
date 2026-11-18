@@ -128,7 +128,9 @@ class Verdict:
     review: int
     phase: str
     verdict: str
-    implemented_by: str
+    implemented_by: str  # the author: who implemented the phase
+    reviewer: str | None  # who decided the review; None when nothing records it
+    superseded: bool  # a newer review of the same phase exists (the verdict is not current)
     findings: tuple[Finding, ...]
 
 
@@ -426,7 +428,8 @@ def recent_events(project: Project, limit: int = 50) -> list[Event]:
 
 
 def latest_verdicts(project: Project, limit: int = 20) -> list[Verdict]:
-    """Reviews that have a verdict, newest first. Pending reviews are `pending_reviews`."""
+    """Reviews that have a verdict, newest first. Pending reviews are `pending_reviews`. A verdict
+    is superseded when a newer review of its phase exists, pending or decided."""
     if not project.has_db:
         return []
     con = open_read_only(project.db)
@@ -434,10 +437,19 @@ def latest_verdicts(project: Project, limit: int = 20) -> list[Verdict]:
         if not _has(con, "reviews", _VERDICT_COLUMNS):
             return []
         rows = con.execute(
-            "SELECT id, phase_id, verdict, implemented_by, findings FROM reviews"
-            " WHERE verdict IS NOT NULL ORDER BY id DESC LIMIT ?",
+            "SELECT id, phase_id, verdict, implemented_by, findings, "
+            + _reviewer_sql(con)
+            + " FROM reviews r WHERE verdict IS NOT NULL AND verdict <> 'superseded'"
+            " ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
+        newest = {
+            str(r["phase_id"]): int(r["newest"])
+            for r in con.execute(
+                "SELECT phase_id, MAX(id) AS newest FROM reviews"
+                " WHERE verdict IS NULL OR verdict <> 'superseded' GROUP BY phase_id"
+            )
+        }
     finally:
         con.close()
     return [
@@ -446,10 +458,28 @@ def latest_verdicts(project: Project, limit: int = 20) -> list[Verdict]:
             phase=r["phase_id"],
             verdict=r["verdict"],
             implemented_by=r["implemented_by"],
+            reviewer=r["reviewer"],
+            superseded=is_superseded(r["id"], r["phase_id"], newest),
             findings=_findings(r["findings"]),
         )
         for r in rows
     ]
+
+
+def is_superseded(review: int, phase: str, newest: Mapping[str, int]) -> bool:
+    """True when `review` is not the newest review of `phase` (`newest` maps phase -> newest id)."""
+    return review < newest.get(phase, review)
+
+
+def _reviewer_sql(con: sqlite3.Connection) -> str:
+    """The reviewer of a review: its claim, else the agent of its `review_decided` event (the claim
+    is cleared by a supersede or by a claim that expired without a decision)."""
+    if not _has(con, "events", {"kind", "agent", "data"}):
+        return "r.claimed_by AS reviewer"
+    return (
+        "COALESCE(r.claimed_by, (SELECT e.agent FROM events e WHERE e.kind='review_decided'"
+        " AND json_extract(e.data, '$.review')=r.id ORDER BY e.id DESC LIMIT 1)) AS reviewer"
+    )
 
 
 def phase_detail(project: Project, phase_id: str, now: float | None = None) -> PhaseDetail:

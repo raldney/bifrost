@@ -357,7 +357,7 @@ def test_reviews_tab_lists_the_pending_review_and_the_verdicts(world: dict[str, 
 
     pending, verdicts = run(scenario)
     assert pending == [["1", "p-001", "auth: refresh token", "gemini-1", "normal"]]
-    assert verdicts == [["2", "p-002", "↺ changes requested", "gemini-1", "1", "0", "1"]]
+    assert verdicts == [["2", "p-002", "↺ changes requested", "gemini-1", "-", "1", "0", "1"]]
 
 
 def test_agents_tab_shows_the_age_and_the_phase_held(world: dict[str, Path]) -> None:
@@ -489,3 +489,84 @@ def test_without_a_project_flag_the_first_project_opens(world: dict[str, Path]) 
     rows, state = run(scenario)
     assert rows == ["p-001", "p-002", "p-003"]
     assert state != "no projects on this machine"
+
+
+# ── verdicts: author, reviewer, superseded ─────────────────────────────────────────────────────
+
+
+def _verdict(db: Path, review: int, verdict: str, phase: str = "p-002") -> None:
+    """A decided review, by the author claude-2 and the reviewer claude-4."""
+    _exec(
+        db,
+        "INSERT INTO reviews (id, phase_id, implemented_by, head_sha, summary, tests,"
+        " changed_files, commits, status, claimed_by, verdict, findings, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (review, phase, "claude-2", "abc123", "s", "t", "[]", 1, "DONE", "claude-4",
+         verdict, "[]", 1.0),
+    )  # fmt: skip
+
+
+def test_a_superseded_verdict_says_so_and_the_newest_does_not(world: dict[str, Path]) -> None:
+    alpha = world["state"] / ALPHA / "state.db"
+    _verdict(alpha, 111, "approved")
+    _verdict(alpha, 112, "changes_requested")
+    _verdict(alpha, 113, "approved", phase="p-003")  # another phase: its newest, not superseded
+
+    async def scenario() -> dict[str, str]:
+        app = make_app(world)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle(app, pilot)
+            return {row[0]: row[2] for row in table_rows(app, "#verdicts-table")}
+
+    verdicts = run(scenario)
+
+    assert "superseded" in verdicts["111"]
+    assert "superseded" not in verdicts["112"]
+    assert "superseded" not in verdicts["113"]
+
+
+def test_the_verdict_table_fits_60_columns_and_keeps_minor_when_wide(
+    world: dict[str, Path],
+) -> None:
+    async def scenario(width: int) -> tuple[int, list[str]]:
+        app = make_app(world)
+        async with app.run_test(size=(width, 30)) as pilot:
+            await settle(app, pilot)
+            table = app.query_one("#verdicts-table", DataTable)
+            return table.virtual_size.width, [str(c.label) for c in table.columns.values()]
+
+    narrow_width, narrow_labels = run(lambda: scenario(60))
+    wide_width, wide_labels = run(lambda: scenario(120))
+
+    assert narrow_width <= 60
+    assert "MINOR" not in narrow_labels
+    assert "MINOR" in wide_labels
+    assert wide_width > 60
+
+
+def test_a_repaired_superseded_review_does_not_break_or_appear_in_the_reviews_tab(
+    world: dict[str, Path],
+) -> None:
+    alpha = world["state"] / ALPHA / "state.db"
+    _verdict(alpha, 111, "approved")
+    _exec(
+        alpha,
+        "INSERT INTO reviews (id, phase_id, implemented_by, head_sha, summary, tests,"
+        " changed_files, commits, status, claimed_by, verdict, findings, created_at)"
+        " VALUES (114, 'p-002', 'claude-2', 'abc123', 's', 't', '[]', 1, 'SUPERSEDED',"
+        " NULL, 'superseded', '[]', 1.0)",
+    )
+
+    async def scenario() -> tuple[list[str], str]:
+        app = make_app(world)
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle(app, pilot)
+            return [row[0] for row in table_rows(app, "#verdicts-table")], text_of(
+                app, "#verdicts-state"
+            )
+
+    listed, state = run(scenario)
+
+    assert "114" not in listed
+    assert "111" in listed
+    assert "error" not in state

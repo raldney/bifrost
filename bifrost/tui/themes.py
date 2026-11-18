@@ -124,6 +124,23 @@ def status_cell(key: str, *, wide: bool, ascii_only: bool) -> str:
     return f"{glyph} {_WORDS[key]}" if wide else glyph
 
 
+_UNKNOWN_GLYPH: tuple[str, str] = ("·", ".")  # (unicode, ascii): a word with no status
+
+
+def verdict_cell(verdict: str, *, superseded: bool, wide: bool, ascii_only: bool) -> str:
+    """A verdict as a table cell. A word with no status shows as itself under a neutral glyph and
+    never raises. A superseded verdict keeps its word and says so in words, so the mark survives
+    without color: "(superseded)" when wide, "(old)" when narrow."""
+    known = verdict in _WORDS
+    glyph = status_glyph(verdict, ascii_only=ascii_only) if known else _UNKNOWN_GLYPH[ascii_only]
+    word = _WORDS[verdict] if known else verdict
+    if not superseded:
+        return f"{glyph} {word}" if wide else glyph
+    if not wide:
+        return f"{glyph} (old)"
+    return f"{glyph} {word} (superseded)"
+
+
 def app_title(theme: str, *, ascii_only: bool) -> str:
     """Header title. The rune appears only in `nordic`, and never with ASCII-only output."""
     name = "bifrost"

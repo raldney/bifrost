@@ -284,3 +284,53 @@ def test_strip_lines_are_clipped_to_the_width():
 
 def test_strip_of_no_events_is_empty():
     assert fmt.strip_lines([], width=80, ascii_only=False) == []
+
+
+@pytest.mark.parametrize(
+    ("verdict", "wide", "ascii_only", "expected"),
+    [
+        ("approved", True, False, "◆ approved"),
+        ("approved", True, True, "^ approved"),
+        ("approved", False, False, "◆"),
+        ("changes_requested", True, False, "↺ changes requested"),
+    ],
+)
+def test_a_current_verdict_has_no_superseded_mark(
+    verdict: str, wide: bool, ascii_only: bool, expected: str
+) -> None:
+    assert (
+        themes.verdict_cell(verdict, superseded=False, wide=wide, ascii_only=ascii_only) == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("verdict", "wide", "ascii_only", "expected"),
+    [
+        ("approved", True, False, "◆ approved (superseded)"),
+        ("changes_requested", True, True, "< changes requested (superseded)"),
+        ("approved", False, False, "◆ (old)"),
+        ("approved", False, True, "^ (old)"),
+    ],
+)
+def test_a_superseded_verdict_keeps_the_word_and_says_so_without_color(
+    verdict: str, wide: bool, ascii_only: bool, expected: str
+) -> None:
+    assert (
+        themes.verdict_cell(verdict, superseded=True, wide=wide, ascii_only=ascii_only) == expected
+    )
+
+
+def test_the_superseded_mark_is_plain_text() -> None:
+    for wide in (True, False):
+        assert themes.verdict_cell(
+            "approved", superseded=True, wide=wide, ascii_only=True
+        ).isascii()
+
+
+def test_an_unknown_verdict_word_renders_as_itself_and_never_raises() -> None:
+    for wide in (True, False):
+        for ascii_only in (True, False):
+            cell = themes.verdict_cell(
+                "superseded", superseded=False, wide=wide, ascii_only=ascii_only
+            )
+            assert "superseded" in cell or not wide
