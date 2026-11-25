@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from bifrost import connect, core
+from bifrost import brain_git, connect, core
 from bifrost.brain_config import SLUG_RE, BrainConfig, check_vault_path, load_config, set_vault_path
 from bifrost.errors import BifrostError
 
@@ -404,8 +404,23 @@ def write_note(vault: Path, project: str, draft: NoteDraft, *, now: datetime | N
     return rel
 
 
-def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> Path:
-    """Entry point for a repository: trusted config -> vault checks -> project binding -> write."""
+@dataclass(frozen=True)
+class NoteResult:
+    path: Path
+    committed: bool = False
+    commit_warning: str = ""
+
+
+def _auto_commit(vault: Path, ref: ProjectRef, draft: NoteDraft, rel: Path) -> NoteResult:
+    hub = Path("projects") / ref.slug / f"{ref.slug}.md"
+    targets = brain_git.untracked(vault, [rel.as_posix(), hub.as_posix()])
+    done, warning = brain_git.commit_targets(vault, ref.slug, draft.kind, draft.title, targets)
+    return NoteResult(rel, done, warning)
+
+
+def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> NoteResult:
+    """Entry point for a repository: trusted config -> vault checks -> project binding -> write,
+    all under `vault.lock`, then the surgical auto-commit when enabled."""
     cfg = load_config()
     if cfg.vault_path is None:
         raise _err("BRAIN_NOT_CONFIGURED", "set [brain].vault_path in the user config")
@@ -414,8 +429,18 @@ def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> P
     if not vault.is_dir():
         raise _err("BRAIN_VAULT_MISSING", f"vault directory does not exist: {vault}")
     check_draft(draft)
-    bind_project(vault, ref, cfg)
-    return write_note(vault, ref.slug, draft, now=now)
+    _brain_dir(vault)
+    with brain_git.vault_lock(vault):
+        bind_project(vault, ref, cfg)
+        rel = write_note(vault, ref.slug, draft, now=now)
+        if not cfg.auto_commit:
+            return NoteResult(rel)
+        return _auto_commit(vault, ref, draft, rel)
+
+
+def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> Path:
+    """`journal_note` returning only the vault-relative path."""
+    return journal_note(repo, draft, now=now).path
 
 
 # ------------------------------------------------------------------ vault initialization
@@ -489,11 +514,13 @@ def init_vault(vault: Path, repo: Path | None = None) -> Path:
 
 __all__ = [
     "NoteDraft",
+    "NoteResult",
     "ProjectRef",
     "bind_project",
     "check_draft",
     "dump_frontmatter",
     "init_vault",
+    "journal_note",
     "parse_frontmatter",
     "resolve_project",
     "safe_vault_path",
