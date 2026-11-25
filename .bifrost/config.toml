@@ -1,0 +1,34 @@
+# bifrost configuration for the bifrost repository itself.
+
+critical_paths = [
+  "bifrost/server.py",
+  "bifrost/core.py",
+  "bifrost/guard.py",
+]
+
+protected_branches = ["main", "master"]
+units_glob = "ut-*.md"
+specs_glob = "SPEC-*.md"
+common_rules = "_comum.md"
+branch_pattern = "feat/[a-z0-9]+-(?P<phase>.+)"
+max_agents = 3
+max_rounds = 3
+empty_touches = "refuse"
+
+[review_gate]
+commands = ["uv run ruff check {files}"]
+cwd = "."
+extensions = [".py"]
+timeout_s = 300
+
+[merge]
+checks = ["uv run pytest -q", "uv run --all-extras pyright", "uv run ruff check bifrost tests"]
+cwd = "."
+
+[docs]
+plans_glob = ["docs/plans/*.md"]
+units_glob = ["docs/plans/brain/ut-*.md", "docs/plans/unidades/ut-*.md"]
+specs_glob = ["docs/specs/*/SPEC-*.md"]
+decisions_glob = ["docs/decisions/*.md"]
+runbooks_glob = ["docs/runbooks/*.md"]
+path_roots = ["docs"]
