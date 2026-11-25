@@ -754,3 +754,91 @@ def test_reindex_wrapper_and_diagnostics_exposed_in_brain(world: tuple[Path, Pat
     put(vault, "projects/alpha/h.md", "# humano\n")
     assert brain.reindex(alpha, now=T0).indexed == 1
     assert brain.diagnostics(vault).index_readable is True
+
+
+# ---------------------------------------------------------------- review 4 fixes
+
+
+@pytest.fixture
+def twins(tmp_path: Path, vault: Path) -> tuple[Path, Path, brain.NoteResult]:
+    """Two different repos with the same folder name; /a/app owns the slug and has a note."""
+    configure(vault)
+    owner, intruder = make_repo(tmp_path / "a" / "app"), make_repo(tmp_path / "b" / "app")
+    return owner, intruder, brain.journal_note(owner, draft("privado", "so do dono"), now=T0)
+
+
+def test_untrusted_same_name_repo_cannot_read_bound_project(
+    twins: tuple[Path, Path, brain.NoteResult],
+) -> None:
+    owner, intruder, note = twins
+    calls = (
+        lambda: brain.recall(intruder, brain.RecallQuery("privado"), now=T0),
+        lambda: brain.recall(intruder, brain.RecallQuery(note_id=note.note_id), now=T0),
+        lambda: brain.recent_titles(intruder, 5, now=T0),
+        lambda: brain.digest(intruder, 7, now=T0),
+    )
+    for call in calls:
+        with pytest.raises(BifrostError) as exc:
+            call()
+        assert code_of(exc) == "BRAIN_PROJECT_COLLISION"
+    assert brain.recent_titles(owner, 5, now=T0) == ["privado"]
+
+
+def test_explicit_mapping_still_reads_bound_slug(
+    twins: tuple[Path, Path, brain.NoteResult], vault: Path
+) -> None:
+    _, intruder, _ = twins
+    path = brain_config.user_config_path()
+    path.write_text(path.read_text() + f'\n[brain.projects]\n"{intruder.resolve()}" = "app"\n')
+    assert brain.recent_titles(intruder, 5, now=T0) == ["privado"]
+
+
+def test_read_of_unbound_project_creates_no_binding_file(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, _ = world
+    assert brain.recall(alpha, now=T0).hits == ()
+    brain.recent_titles(alpha, 5, now=T0)
+    brain.digest(alpha, 7, now=T0)
+    assert not (vault / ".brain" / "projects.json").exists()
+
+
+def test_index_digest_without_project_spans_all_projects(vault: Path) -> None:
+    put(vault, "projects/alpha/a.md", note_text("um", nid="a1", created="2026-11-24T10:00:00"))
+    put(vault, "projects/beta/b.md", note_text("dois", nid="b1", created="2026-11-24T11:00:00"))
+    brain_index.reindex(vault, T0_TS)
+    assert [h.title for h in brain_index.digest(vault, None, 7, T0_TS)] == ["um", "dois"]
+    assert [h.title for h in brain_index.digest(vault, "beta", 7, T0_TS)] == ["dois"]
+
+
+def test_digest_across_projects_requires_cross_project_opt_in(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, beta = world
+    seed_beta(vault, beta)
+    brain.journal_note(alpha, draft("minha"), now=T0)
+    with pytest.raises(BifrostError) as exc:
+        brain.digest(alpha, 7, all_projects=True, now=T0)
+    assert code_of(exc) == "BRAIN_CROSS_PROJECT_DISABLED"
+    configure(vault, cross=True)
+    assert len(brain.digest(alpha, 7, all_projects=True, now=T0)) == 2
+
+
+def test_recall_rejects_unknown_kind(world: tuple[Path, Path, Path]) -> None:
+    _, alpha, _ = world
+    with pytest.raises(BifrostError) as exc:
+        brain.recall(alpha, brain.RecallQuery("x", kind="bogus"), now=T0)
+    assert code_of(exc) == "BRAIN_INVALID_KIND"
+
+
+def test_integrity_error_does_not_trigger_rebuild(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    brain_index.reindex(vault, T0_TS)
+    rebuilt: list[bool] = []
+    monkeypatch.setattr(brain_index, "_rebuild", lambda *a, **k: rebuilt.append(True))
+
+    def violate(conn: sqlite3.Connection) -> None:
+        raise sqlite3.IntegrityError("UNIQUE constraint failed")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        brain_index.with_index(vault, violate, T0_TS)
+    assert rebuilt == []

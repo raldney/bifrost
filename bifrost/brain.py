@@ -442,8 +442,21 @@ def _epoch(when: datetime | None) -> float:
     return brain_index.epoch(when) if when is not None else time.time()
 
 
+def _check_binding(vault: Path, ref: ProjectRef, cfg: BrainConfig) -> None:
+    """Read-only twin of `bind_project`: never creates files (B-02)."""
+    path = safe_vault_path(vault, Path(".brain") / "projects.json")
+    bound = _load_bindings(path).get(ref.slug)
+    if bound is None or bound == str(ref.root) or cfg.projects.get(str(ref.root)) == ref.slug:
+        return
+    raise _err(
+        "BRAIN_PROJECT_COLLISION",
+        f"project '{ref.slug}' is already bound to another repository; "
+        "map this one to a distinct slug in [brain.projects]",
+    )
+
+
 def _open_vault(repo: Path) -> tuple[BrainConfig, ProjectRef, Path]:
-    """Trusted config -> project -> vault directory checks."""
+    """Trusted config -> project -> vault directory -> binding checks."""
     cfg = load_config()
     if cfg.vault_path is None:
         raise _err("BRAIN_NOT_CONFIGURED", "set [brain].vault_path in the user config")
@@ -451,6 +464,7 @@ def _open_vault(repo: Path) -> tuple[BrainConfig, ProjectRef, Path]:
     vault = check_vault_path(cfg.vault_path, ref.root)
     if not vault.is_dir():
         raise _err("BRAIN_VAULT_MISSING", f"vault directory does not exist: {vault}")
+    _check_binding(vault, ref, cfg)
     return cfg, ref, vault
 
 
@@ -563,6 +577,8 @@ def recall(
     from bifrost import brain_index
 
     q = q or RecallQuery()
+    if q.kind is not None and q.kind not in KINDS:
+        raise _err("BRAIN_INVALID_KIND", f"kind must be one of {', '.join(KINDS)}")
     cfg, ref, vault = _open_vault(repo)
     project = _scope(cfg, ref, q.all_projects)
     ts = _epoch(now)
@@ -584,15 +600,25 @@ def recent_titles(repo: Path, limit: int = 5, *, now: datetime | None = None) ->
 
 
 def digest(
-    repo: Path, days: int = 7, project: str | None = None, *, now: datetime | None = None
+    repo: Path,
+    days: int = 7,
+    project: str | None = None,
+    *,
+    all_projects: bool = False,
+    now: datetime | None = None,
 ) -> list[Hit]:
-    """Notes of the last `days` days, oldest first; another project needs the cross opt-in."""
+    """Notes of the last `days` days, oldest first. Another project, or all of them, needs the
+    cross-project opt-in (B-01)."""
     from bifrost import brain_index
 
     cfg, ref, vault = _open_vault(repo)
-    if project is not None and project != ref.slug:
-        _scope(cfg, ref, True)
-    return brain_index.digest(vault, project or ref.slug, days, _epoch(now))
+    if all_projects:
+        scope = _scope(cfg, ref, True)
+    else:
+        scope = project or ref.slug
+        if scope != ref.slug:
+            _scope(cfg, ref, True)
+    return brain_index.digest(vault, scope, days, _epoch(now))
 
 
 def reindex(repo: Path, *, now: datetime | None = None) -> ReindexStats:

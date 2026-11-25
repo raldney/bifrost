@@ -123,7 +123,7 @@ def _connect(path: Path, *, wal: bool = True) -> sqlite3.Connection:
 
 
 def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
-    return not isinstance(exc, sqlite3.OperationalError)
+    return type(exc) is sqlite3.DatabaseError
 
 
 def _rebuild(vault: Path, *, locked: bool, now_ts: float) -> None:
@@ -417,12 +417,15 @@ def recent_titles(vault: Path, project: str, limit: int, now_ts: float) -> list[
     return _read(vault, now_ts, run)
 
 
-def digest(vault: Path, project: str, days: int, now_ts: float) -> list[Hit]:
+def digest(vault: Path, project: str | None, days: int, now_ts: float) -> list[Hit]:
+    """Notes of the last `days` days, oldest first; `project=None` spans every project."""
+
     def run(conn: sqlite3.Connection) -> list[Hit]:
+        where, args = _where(SearchQuery(project=project))
         rows = conn.execute(
-            f"SELECT {_COLUMNS} FROM notes n WHERE n.project = ? AND n.created_ts >= ? "
+            f"SELECT {_COLUMNS} FROM notes n WHERE n.created_ts >= ?{where} "
             "ORDER BY n.created_ts, n.path",
-            (project, now_ts - days * 86400),
+            [now_ts - days * 86400, *args],
         ).fetchall()
         return [_hit(r) for r in rows]
 
