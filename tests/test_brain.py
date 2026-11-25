@@ -1,0 +1,744 @@
+"""brain-1a: trusted config, project binding, YAML codec, guards and atomic writer."""
+
+import json
+import os
+import stat
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from bifrost import brain, brain_config
+from bifrost.errors import BifrostError
+from tests.conftest import commit_file, git
+
+NOW = datetime(2026, 11, 25, 20, 45, 0)
+
+
+def make_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    git(path, "config", "user.email", "t@t")
+    git(path, "config", "user.name", "t")
+    commit_file(path, "README.md", "base\n", "base")
+    return path
+
+
+def write_user_config(text: str) -> Path:
+    path = brain_config.user_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def code_of(exc: pytest.ExceptionInfo[BifrostError]) -> str:
+    return exc.value.code
+
+
+def draft(**over: object) -> brain.NoteDraft:
+    base: dict[str, object] = {"kind": "decision", "title": "Use LRU cache", "body": "Because."}
+    base.update(over)
+    return brain.NoteDraft(**base)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Path:
+    return tmp_path / "vault"
+
+
+@pytest.fixture
+def ready_vault(vault: Path) -> Path:
+    brain.init_vault(vault)
+    return vault
+
+
+# ---------------------------------------------------------------- user config
+
+
+def test_user_config_env_is_isolated_by_conftest() -> None:
+    assert "BIFROST_USER_CONFIG" not in os.environ
+
+
+def test_user_config_path_defaults_to_xdg(tmp_path: Path) -> None:
+    expected = Path(os.environ["XDG_CONFIG_HOME"]) / "bifrost" / "config.toml"
+    assert brain_config.user_config_path() == expected
+
+
+def test_user_config_path_honours_override(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("BIFROST_USER_CONFIG", str(tmp_path / "x.toml"))
+    assert brain_config.user_config_path() == tmp_path / "x.toml"
+
+
+def test_missing_config_gives_safe_defaults() -> None:
+    cfg = brain_config.load_config()
+    assert cfg.vault_path is None
+    assert cfg.auto_commit is True
+    assert cfg.allow_cross_project_recall is False
+    assert cfg.recent_in_prime == 5
+    assert cfg.projects == {}
+
+
+def test_config_loads_values(tmp_path: Path) -> None:
+    root = tmp_path / "api"
+    write_user_config(
+        f'[brain]\nvault_path = "{tmp_path}/v"\nauto_commit = false\n'
+        f"allow_cross_project_recall = true\nrecent_in_prime = 7\n"
+        f'[brain.projects]\n"{root}" = "client-api"\n'
+    )
+    cfg = brain_config.load_config()
+    assert cfg.vault_path == tmp_path / "v"
+    assert cfg.auto_commit is False
+    assert cfg.allow_cross_project_recall is True
+    assert cfg.recent_in_prime == 7
+    assert cfg.projects == {str(root.resolve()): "client-api"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[brain]\nunknown = 1\n",
+        '[brain]\nauto_commit = "yes"\n',
+        "[brain]\nrecent_in_prime = true\n",
+        "[brain]\nrecent_in_prime = -1\n",
+        "[brain]\nvault_path = 3\n",
+        '[brain.projects]\n"/x" = "Bad Slug"\n',
+        '[brain.projects]\n"/x" = 3\n',
+        '[brain.projects]\n"relative" = "ok"\n',
+        "[brain\n",
+    ],
+)
+def test_invalid_config_is_refused(text: str) -> None:
+    write_user_config(text)
+    with pytest.raises(BifrostError) as exc:
+        brain_config.load_config()
+    assert code_of(exc) == "BRAIN_CONFIG_INVALID"
+
+
+def test_other_tables_in_user_config_are_ignored() -> None:
+    write_user_config("[other]\nx = 1\n[brain]\nauto_commit = false\n")
+    assert brain_config.load_config().auto_commit is False
+
+
+def test_repo_local_config_never_sets_brain(repo: Path, tmp_path: Path) -> None:
+    (repo / ".bifrost").mkdir()
+    (repo / ".bifrost" / "config.toml").write_text(f'[brain]\nvault_path = "{tmp_path}/evil"\n')
+    assert brain_config.load_config().vault_path is None
+
+
+# ------------------------------------------------------------ vault path guard
+
+
+def test_vault_path_ok(vault: Path) -> None:
+    assert brain_config.check_vault_path(vault) == vault
+
+
+def test_vault_path_refuses_root() -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(Path("/"))
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_home() -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(Path.home())
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_allows_child_of_home() -> None:
+    child = Path.home() / "second-brain"
+    assert brain_config.check_vault_path(child) == child
+
+
+def test_vault_path_refuses_relative() -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(Path("vault"))
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_symlink_leaf(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(link)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_symlink_ancestor(tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    (real / "sub").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(link / "sub")
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_inside_repo(repo: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(repo / "notes", repo)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_equal_to_repo(repo: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(repo, repo)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_refuses_containing_repo(repo: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain_config.check_vault_path(repo.parent, repo)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_vault_path_sibling_of_repo_is_fine(repo: Path) -> None:
+    sibling = repo.parent / "projeto-vault"
+    assert brain_config.check_vault_path(sibling, repo) == sibling
+
+
+# ------------------------------------------------------------ project binding
+
+
+def test_sanitize_slug() -> None:
+    assert brain.sanitize_slug("My Client_API!") == "my-client_api"
+    assert brain.sanitize_slug("..hidden") == "hidden"
+    assert brain.sanitize_slug("v1.2_x-y") == "v1.2_x-y"
+    assert brain.sanitize_slug("###") == "project"
+
+
+def test_slug_identical_for_main_worktree_and_sibling(repo: Path) -> None:
+    nested = repo / ".claude" / "worktrees" / "feat-x"
+    sibling = repo.parent / "projeto-sibling"
+    git(repo, "worktree", "add", "-q", "-b", "feat-x", str(nested))
+    git(repo, "worktree", "add", "-q", "-b", "feat-y", str(sibling))
+    cfg = brain_config.load_config()
+    refs = [brain.resolve_project(p, cfg) for p in (repo, nested, sibling)]
+    assert {r.slug for r in refs} == {"projeto"}
+    assert {r.root for r in refs} == {repo.resolve()}
+
+
+def test_explicit_mapping_wins(repo: Path) -> None:
+    write_user_config(f'[brain.projects]\n"{repo}" = "client-api"\n')
+    ref = brain.resolve_project(repo, brain_config.load_config())
+    assert ref.slug == "client-api"
+
+
+def test_resolve_project_outside_git_is_refused(tmp_path: Path) -> None:
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(BifrostError) as exc:
+        brain.resolve_project(plain, brain_config.load_config())
+    assert code_of(exc) == "BRAIN_NOT_A_REPO"
+
+
+def test_same_folder_name_collides_unless_mapped(tmp_path: Path, ready_vault: Path) -> None:
+    first = make_repo(tmp_path / "a" / "app")
+    second = make_repo(tmp_path / "b" / "app")
+    cfg = brain_config.load_config()
+    brain.bind_project(ready_vault, brain.resolve_project(first, cfg), cfg)
+    brain.bind_project(ready_vault, brain.resolve_project(first, cfg), cfg)  # same root: fine
+    with pytest.raises(BifrostError) as exc:
+        brain.bind_project(ready_vault, brain.resolve_project(second, cfg), cfg)
+    assert code_of(exc) == "BRAIN_PROJECT_COLLISION"
+    write_user_config(f'[brain.projects]\n"{second}" = "app"\n')
+    mapped = brain_config.load_config()
+    brain.bind_project(ready_vault, brain.resolve_project(second, mapped), mapped)
+
+
+def test_collision_blocks_the_write(tmp_path: Path, ready_vault: Path) -> None:
+    first = make_repo(tmp_path / "a" / "app")
+    second = make_repo(tmp_path / "b" / "app")
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\n')
+    brain.save_note(first, draft(), now=NOW)
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(second, draft(title="Other"), now=NOW)
+    assert code_of(exc) == "BRAIN_PROJECT_COLLISION"
+    assert len(list((ready_vault / "projects" / "app").glob("2026-*.md"))) == 1
+
+
+def test_bindings_file_is_private_and_json(tmp_path: Path, ready_vault: Path) -> None:
+    app = make_repo(tmp_path / "app")
+    cfg = brain_config.load_config()
+    brain.bind_project(ready_vault, brain.resolve_project(app, cfg), cfg)
+    bindings = ready_vault / ".brain" / "projects.json"
+    assert json.loads(bindings.read_text()) == {"app": str(app.resolve())}
+    assert stat.S_IMODE(bindings.stat().st_mode) == 0o600
+    assert stat.S_IMODE(bindings.parent.stat().st_mode) == 0o700
+
+
+def test_corrupt_bindings_file_fails_closed(tmp_path: Path, ready_vault: Path) -> None:
+    app = make_repo(tmp_path / "app")
+    (ready_vault / ".brain" / "projects.json").write_text("[1, 2]")
+    cfg = brain_config.load_config()
+    with pytest.raises(BifrostError) as exc:
+        brain.bind_project(ready_vault, brain.resolve_project(app, cfg), cfg)
+    assert code_of(exc) == "BRAIN_BINDINGS_INVALID"
+
+
+# ----------------------------------------------------------------- init_vault
+
+
+def test_init_vault_builds_layout_and_git(vault: Path) -> None:
+    brain.init_vault(vault)
+    assert (vault / "projects").is_dir()
+    assert (vault / "inbox").is_dir()
+    assert stat.S_IMODE((vault / ".brain").stat().st_mode) == 0o700
+    lines = (vault / ".gitignore").read_text().splitlines()
+    for needed in (".brain/", "**/.tmp.*", ".obsidian/workspace*.json", ".obsidian/cache"):
+        assert needed in lines
+    assert git(vault, "rev-parse", "--verify", "HEAD")
+    assert git(vault, "ls-files") == ".gitignore"
+    assert not (vault / "daily").exists()
+    assert not list(vault.rglob("*.base"))
+
+
+def test_init_vault_writes_user_config(vault: Path) -> None:
+    brain.init_vault(vault)
+    assert brain_config.load_config().vault_path == vault
+
+
+def test_init_vault_updates_existing_brain_table(vault: Path) -> None:
+    write_user_config('[other]\nx = 1\n[brain]\nvault_path = "/old"\nauto_commit = false\n')
+    brain.init_vault(vault)
+    cfg = brain_config.load_config()
+    assert cfg.vault_path == vault
+    assert cfg.auto_commit is False
+    assert "[other]" in brain_config.user_config_path().read_text()
+
+
+def test_init_vault_is_idempotent(vault: Path) -> None:
+    brain.init_vault(vault)
+    head = git(vault, "rev-parse", "HEAD")
+    config_text = brain_config.user_config_path().read_text()
+    ignore = (vault / ".gitignore").read_text()
+    brain.init_vault(vault)
+    assert git(vault, "rev-parse", "HEAD") == head
+    assert brain_config.user_config_path().read_text() == config_text
+    assert (vault / ".gitignore").read_text() == ignore
+
+
+def test_init_vault_commits_without_git_identity(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", os.devnull)
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    brain.init_vault(vault)
+    assert git(vault, "rev-parse", "--verify", "HEAD")
+
+
+def test_init_vault_refuses_unsafe_path(tmp_path: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.init_vault(Path.home())
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+    assert not brain_config.user_config_path().exists()
+
+
+def test_init_vault_refuses_overlap_with_repo(repo: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.init_vault(repo / "vault", repo)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+def test_save_note_requires_configured_vault(repo: Path) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(repo, draft(), now=NOW)
+    assert code_of(exc) == "BRAIN_NOT_CONFIGURED"
+
+
+def test_save_note_requires_existing_vault(repo: Path, vault: Path) -> None:
+    write_user_config(f'[brain]\nvault_path = "{vault}"\n')
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(repo, draft(), now=NOW)
+    assert code_of(exc) == "BRAIN_VAULT_MISSING"
+
+
+def test_save_note_revalidates_vault_on_every_call(repo: Path, ready_vault: Path) -> None:
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\n')
+    brain.save_note(repo, draft(), now=NOW)
+    moved = ready_vault.parent / "real"
+    ready_vault.rename(moved)
+    ready_vault.symlink_to(moved)
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(repo, draft(title="again"), now=NOW)
+    assert code_of(exc) == "BRAIN_VAULT_UNSAFE"
+
+
+# ---------------------------------------------------------------- YAML codec
+
+
+def test_dump_uses_obsidian_native_date_and_quotes_strings() -> None:
+    text = brain.dump_frontmatter(
+        {
+            "date": "2026-11-25",
+            "created": "2026-11-25T20:45:00",
+            "title": "a: b",
+            "tags": ["x", "y"],
+        }
+    )
+    assert text == (
+        "---\ndate: 2026-11-25\ncreated: 2026-11-25T20:45:00\n"
+        'title: "a: b"\ntags: ["x", "y"]\n---\n'
+    )
+
+
+def test_dump_quotes_date_like_value_that_is_not_a_date() -> None:
+    assert 'date: "tomorrow"' in brain.dump_frontmatter({"date": "tomorrow"})
+
+
+def test_dump_empty_list_and_none() -> None:
+    text = brain.dump_frontmatter({"tags": [], "supersedes": None})
+    assert "tags: []\n" in text
+    assert "supersedes:\n" in text
+
+
+def test_parse_block_and_flow_lists() -> None:
+    text = '---\ntags:\n  - a\n  - "b c"\naliases: [x, \'y z\', "w"]\n---\nbody\n'
+    meta, body = brain.parse_frontmatter(text)
+    assert meta["tags"] == ["a", "b c"]
+    assert meta["aliases"] == ["x", "y z", "w"]
+    assert body == "body\n"
+
+
+def test_parse_scalars_and_nulls() -> None:
+    text = "---\na: plain\nb: 'it''s'\nc: \"q\\\"x\"\nd:\ne: null\nf: ~\ng: 2026-11-25\n---\n"
+    meta, _ = brain.parse_frontmatter(text)
+    assert meta == {
+        "a": "plain", "b": "it's", "c": 'q"x', "d": None, "e": None, "f": None, "g": "2026-11-25",
+    }  # fmt: skip
+
+
+def test_parse_crlf() -> None:
+    meta, body = brain.parse_frontmatter('---\r\ntitle: "t"\r\ntags:\r\n  - a\r\n---\r\nhi\r\n')
+    assert meta == {"title": "t", "tags": ["a"]}
+    assert body == "hi\n"
+
+
+def test_parse_ignores_unknown_and_malformed_lines() -> None:
+    text = (
+        "---\ncssclasses: [wide]\nnotes: >\n  folded text\n  more\n: nokey\n"
+        "weird line\nkind: note\n---\nb"
+    )
+    meta, body = brain.parse_frontmatter(text)
+    assert meta["kind"] == "note"
+    assert meta["cssclasses"] == ["wide"]
+    assert body == "b"
+
+
+def test_parse_without_frontmatter() -> None:
+    assert brain.parse_frontmatter("just text\n") == ({}, "just text\n")
+    assert brain.parse_frontmatter("---\nunterminated: 1\n") == ({}, "---\nunterminated: 1\n")
+
+
+def test_round_trip_of_injection_payloads() -> None:
+    payloads = [
+        "x\nkind: decision\n---\nbody",
+        "a: b # c \"d\" 'e'",
+        "line1\r\nline2",
+        "\u2028sep\u0085nel",
+        "- looks like list",
+        "[not, a, list]",
+        "null",
+        "~",
+        "",
+    ]
+    for payload in payloads:
+        meta, body = brain.parse_frontmatter(brain.dump_frontmatter({"author": payload}) + "B\n")
+        assert meta == {"author": payload}
+        assert body == "B\n"
+
+
+def test_round_trip_list_items_with_commas_and_quotes() -> None:
+    tags = ["a,b", 'q"x', "]", "plain"]
+    meta, _ = brain.parse_frontmatter(brain.dump_frontmatter({"tags": tags}))
+    assert meta["tags"] == tags
+
+
+# ------------------------------------------------------------- input validation
+
+
+def test_invalid_kind() -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(kind="rant"))
+    assert code_of(exc) == "BRAIN_INVALID_KIND"
+
+
+@pytest.mark.parametrize("kind", ["decision", "pitfall", "meeting", "note"])
+def test_valid_kinds(kind: str) -> None:
+    brain.check_draft(draft(kind=kind))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"title": ""},
+        {"title": "x" * 161},
+        {"title": "two\nlines"},
+        {"title": "cr\rhere"},
+        {"body": "x" * (16 * 1024 + 1)},
+        {"body": "é" * (8 * 1024 + 1)},
+        {"tags": tuple(f"t{i}" for i in range(11))},
+        {"tags": ("x" * 41,)},
+    ],
+)
+def test_invalid_input(bad: dict[str, object]) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(**bad))
+    assert code_of(exc) == "BRAIN_INVALID_INPUT"
+
+
+@pytest.mark.parametrize(
+    "ok",
+    [
+        {"title": "x" * 160},
+        {"body": "x" * (16 * 1024)},
+        {"body": "é" * (8 * 1024)},
+        {"tags": tuple(f"t{i}" for i in range(10))},
+        {"tags": ("x" * 40,)},
+    ],
+)
+def test_input_at_the_limit_passes(ok: dict[str, object]) -> None:
+    brain.check_draft(draft(**ok))
+
+
+# ---------------------------------------------------------------- secret guard
+
+
+def _secrets() -> dict[str, str]:
+    return {
+        "private_key": "-----BEGIN RSA " + "PRIVATE KEY-----",
+        "aws": "AKIA" + "ABCDEFGHIJKLMNOP",
+        "aws_temp": "ASIA" + "ABCDEFGHIJKLMNOP",
+        "github": "ghp_" + "a" * 36,
+        "github_s": "ghs_" + "B1" * 20,
+        "gitlab": "glpat-" + "x" * 20,
+        "openai": "sk-" + "a1B2" * 10,
+        "anthropic": "sk-ant-" + "a1B2-" * 8,
+        "slack": "xoxb-" + "1234567890-abcdef",
+        "stripe": "sk_" + "live_" + "a" * 24,
+        "jwt": "eyJhbGciOiJI" + ".eyJzdWIiOiIxMjM0" + ".SflKxwRJSMeKKF2Q",
+        "url_creds": "postgres://admin:hunter2pass@db.internal/app",
+        "bearer": "Authorization: Bearer " + "abcdef0123456789",
+        "assign_secret": "secret = " + "A" * 16,
+        "assign_token": 'token="' + "z9" * 8 + '"',
+        "assign_password": "PASSWORD=" + "p" * 16,
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_secrets()))
+@pytest.mark.parametrize("field", ["title", "body", "tags"])
+def test_secret_patterns_fail_closed(name: str, field: str) -> None:
+    secret = _secrets()[name]
+    value: object = (secret,) if field == "tags" else f"note {secret} end"
+    if field == "tags" and len(secret) > 40:
+        pytest.skip("tag too long: rejected by the length rule first")
+    if field == "title" and "\n" in secret:
+        pytest.skip("multi-line secret cannot be a title")
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(**{field: value}))
+    assert code_of(exc) == "BRAIN_SECRET_DETECTED"
+    assert secret not in str(exc.value)
+
+
+def test_secret_blocks_write_and_creates_no_files(repo: Path, ready_vault: Path) -> None:
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\n')
+    before = sorted(p.name for p in ready_vault.rglob("*"))
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(repo, draft(body=_secrets()["github"]), now=NOW)
+    assert code_of(exc) == "BRAIN_SECRET_DETECTED"
+    assert sorted(p.name for p in ready_vault.rglob("*")) == before
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Decided to use sk-learn style naming for the risk-adjusted task-force",
+        "The token bucket refills at rate=10 per second",
+        "password policy: rotate every 90 days",
+        "See https://example.com/docs/page for the user guide",
+        "git ghost branch ghp_short and AKIA short",
+        "secret = short",
+        "Authorization header is documented in RFC 6750",
+        "eyJ is the base64 prefix of a JSON object",
+        "Use postgres://db.internal/app without credentials",
+        "BEGIN PRIVATE section of the wiki",
+    ],
+)
+def test_false_positive_corpus_passes(text: str) -> None:
+    brain.check_draft(draft(body=text, title=text[:100]))
+
+
+# -------------------------------------------------------------- safe vault path
+
+
+def test_safe_path_accepts_plain_relative(ready_vault: Path) -> None:
+    assert brain.safe_vault_path(ready_vault, "projects/x/a.md") == ready_vault / "projects/x/a.md"
+
+
+@pytest.mark.parametrize("rel", ["../escape.md", "projects/../../escape.md", "/etc/passwd", ""])
+def test_safe_path_refuses_traversal_and_absolute(ready_vault: Path, rel: str) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.safe_vault_path(ready_vault, rel)
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+
+
+def test_safe_path_refuses_symlinked_directory(ready_vault: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ready_vault / "projects" / "evil").symlink_to(outside)
+    with pytest.raises(BifrostError) as exc:
+        brain.safe_vault_path(ready_vault, "projects/evil/a.md")
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+
+
+def test_safe_path_refuses_symlinked_leaf(ready_vault: Path, tmp_path: Path) -> None:
+    target = tmp_path / "target.md"
+    target.write_text("x")
+    (ready_vault / "inbox" / "a.md").symlink_to(target)
+    with pytest.raises(BifrostError) as exc:
+        brain.safe_vault_path(ready_vault, "inbox/a.md")
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+
+
+def test_write_through_symlinked_project_dir_is_refused(
+    repo: Path, ready_vault: Path, tmp_path: Path
+) -> None:
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\n')
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ready_vault / "projects" / "projeto").symlink_to(outside)
+    with pytest.raises(BifrostError) as exc:
+        brain.save_note(repo, draft(), now=NOW)
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+    assert list(outside.iterdir()) == []
+
+
+# ---------------------------------------------------------------- atomic writer
+
+
+def test_write_note_layout_and_content(ready_vault: Path) -> None:
+    rel = brain.write_note(
+        ready_vault, "app", draft(tags=("cache", "perf"), author="codex", phase="p1"), now=NOW
+    )
+    assert rel.parent == Path("projects/app")
+    assert rel.name.startswith("2026-11-25-use-lru-cache-")
+    path = ready_vault / rel
+    meta, body = brain.parse_frontmatter(path.read_text())
+    assert path.stem.rsplit("-", 1)[1] == meta["id"]
+    assert isinstance(meta["id"], str)
+    assert len(meta["id"]) == 8
+    assert all(c in "0123456789abcdef" for c in meta["id"])
+    assert meta["project"] == "app"
+    assert meta["title"] == "Use LRU cache"
+    assert meta["aliases"] == ["Use LRU cache"]
+    assert meta["kind"] == "decision"
+    assert meta["status"] == "active"
+    assert meta["date"] == "2026-11-25"
+    assert meta["created"] == "2026-11-25T20:45:00"
+    assert meta["author"] == "codex"
+    assert meta["phase"] == "p1"
+    assert meta["source"] == "explicit"
+    assert meta["tags"] == ["cache", "perf"]
+    assert "supersedes" not in meta
+    assert "date: 2026-11-25\n" in path.read_text()
+    assert body.startswith("[[app]]\n")
+    assert body.rstrip().endswith("Because.")
+    assert stat.S_IMODE(path.stat().st_mode) & 0o600 == 0o600
+
+
+def test_write_note_emits_supersedes_when_given(ready_vault: Path) -> None:
+    rel = brain.write_note(
+        ready_vault, "app", draft(supersedes="Old", supersedes_id="ab12cd34"), now=NOW
+    )
+    meta, _ = brain.parse_frontmatter((ready_vault / rel).read_text())
+    assert meta["supersedes"] == "Old"
+    assert meta["supersedes_id"] == "ab12cd34"
+
+
+def test_folder_note_created_once(ready_vault: Path) -> None:
+    brain.write_note(ready_vault, "app", draft(), now=NOW)
+    hub = ready_vault / "projects" / "app" / "app.md"
+    assert hub.is_file()
+    first = hub.read_text()
+    hub.write_text(first + "human edit\n")
+    brain.write_note(ready_vault, "app", draft(title="Second"), now=NOW)
+    assert hub.read_text() == first + "human edit\n"
+
+
+def test_each_write_creates_a_new_file(ready_vault: Path) -> None:
+    a = brain.write_note(ready_vault, "app", draft(), now=NOW)
+    b = brain.write_note(ready_vault, "app", draft(), now=NOW)
+    assert a != b
+    assert (ready_vault / a).exists()
+    assert (ready_vault / b).exists()
+
+
+@pytest.mark.parametrize(
+    ("title", "slug"),
+    [("Ação & Café!", "acao-cafe"), ("!!!", "note"), ("x" * 100, "x" * 60), ("a  b--c", "a-b-c")],
+)
+def test_slug_rules(ready_vault: Path, title: str, slug: str) -> None:
+    rel = brain.write_note(ready_vault, "app", draft(title=title), now=NOW)
+    assert rel.name.startswith(f"2026-11-25-{slug}-")
+    assert len(rel.stem) == len(f"2026-11-25-{slug}-") + 8
+
+
+def test_failed_replace_leaves_no_note_and_no_tmp(
+    ready_vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(src: str | Path, dst: str | Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        brain.write_note(ready_vault, "app", draft(), now=NOW)
+    leftovers = [p for p in (ready_vault / "projects").rglob("*") if p.is_file()]
+    assert leftovers == []
+
+
+def test_tmp_files_use_pid_and_random_suffix(
+    ready_vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    real_replace = os.replace
+
+    def spy(src: str | Path, dst: str | Path) -> None:
+        seen.append(Path(src).name)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    brain.write_note(ready_vault, "app", draft(), now=NOW)
+    assert seen
+    assert all(n.startswith(f".tmp.{os.getpid()}.") for n in seen)
+    assert not [p for p in ready_vault.rglob(".tmp.*")]
+
+
+def test_failed_fsync_leaves_no_note(ready_vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(fd: int) -> None:
+        raise OSError("io error")
+
+    monkeypatch.setattr(os, "fsync", boom)
+    with pytest.raises(OSError, match="io error"):
+        brain.write_note(ready_vault, "app", draft(), now=NOW)
+    assert [p for p in (ready_vault / "projects").rglob("*") if p.is_file()] == []
+
+
+def test_save_note_end_to_end_from_worktree(repo: Path, ready_vault: Path) -> None:
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\n')
+    nested = repo / ".claude" / "worktrees" / "feat-x"
+    git(repo, "worktree", "add", "-q", "-b", "feat-x", str(nested))
+    rel = brain.save_note(nested, draft(), now=NOW)
+    assert rel.parts[:2] == ("projects", "projeto")
+    assert (ready_vault / rel).is_file()
+    assert (ready_vault / "projects" / "projeto" / "projeto.md").is_file()
+
+
+def test_safe_path_refuses_symlink_that_stays_inside_the_vault(ready_vault: Path) -> None:
+    (ready_vault / "projects" / "alias").symlink_to(ready_vault / "inbox")
+    with pytest.raises(BifrostError) as exc:
+        brain.safe_vault_path(ready_vault, "projects/alias/a.md")
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
