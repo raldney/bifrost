@@ -2,21 +2,28 @@
 
 Locking, auto-commit and the index live in later units."""
 
+import contextlib
 import json
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
+import time
 import unicodedata
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from bifrost import brain_git, connect, core
 from bifrost.brain_config import SLUG_RE, BrainConfig, check_vault_path, load_config, set_vault_path
 from bifrost.errors import BifrostError
+
+if TYPE_CHECKING:
+    from bifrost.brain_index import Diagnostics, Hit, ReindexStats
 
 KINDS = ("decision", "pitfall", "meeting", "note")
 SOURCES = ("explicit", "cli", "human")
@@ -27,6 +34,8 @@ MAX_TAG_LEN = 40
 MAX_SLUG = 60
 GITIGNORE_LINES = (".brain/", "**/.tmp.*", ".obsidian/workspace*.json", ".obsidian/cache")
 GIT_TIMEOUT = 30
+RATE_LIMITS = ((60.0, 10), (3600.0, 50))
+DEDUP_WINDOW_S = 300.0
 
 Value = str | list[str] | None
 
@@ -118,7 +127,7 @@ def safe_vault_path(vault_root: Path, rel_path: str | Path) -> Path:
     return vault_root / rel
 
 
-def _read_nofollow(path: Path) -> str:
+def read_nofollow(path: Path) -> str:
     """Read a vault file refusing a symlink at the leaf."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
@@ -126,6 +135,9 @@ def _read_nofollow(path: Path) -> str:
         raise _err("BRAIN_PATH_UNSAFE", f"cannot open {path.name} safely") from e
     with os.fdopen(fd, "rb") as f:
         return f.read().decode("utf-8")
+
+
+_read_nofollow = read_nofollow
 
 
 def _fsync_dir(path: Path) -> None:
@@ -409,18 +421,29 @@ class NoteResult:
     path: Path
     committed: bool = False
     commit_warning: str = ""
+    note_id: str = ""
+    deduplicated: bool = False
 
 
 def _auto_commit(vault: Path, ref: ProjectRef, draft: NoteDraft, rel: Path) -> NoteResult:
     hub = Path("projects") / ref.slug / f"{ref.slug}.md"
     targets = brain_git.untracked(vault, [rel.as_posix(), hub.as_posix()])
     done, warning = brain_git.commit_targets(vault, ref.slug, draft.kind, draft.title, targets)
-    return NoteResult(rel, done, warning)
+    return NoteResult(rel, done, warning, _id_of(rel))
 
 
-def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> NoteResult:
-    """Entry point for a repository: trusted config -> vault checks -> project binding -> write,
-    all under `vault.lock`, then the surgical auto-commit when enabled."""
+def _id_of(rel: Path) -> str:
+    return rel.stem.rsplit("-", 1)[-1]
+
+
+def _epoch(when: datetime | None) -> float:
+    from bifrost import brain_index
+
+    return brain_index.epoch(when) if when is not None else time.time()
+
+
+def _open_vault(repo: Path) -> tuple[BrainConfig, ProjectRef, Path]:
+    """Trusted config -> project -> vault directory checks."""
     cfg = load_config()
     if cfg.vault_path is None:
         raise _err("BRAIN_NOT_CONFIGURED", "set [brain].vault_path in the user config")
@@ -428,19 +451,162 @@ def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -
     vault = check_vault_path(cfg.vault_path, ref.root)
     if not vault.is_dir():
         raise _err("BRAIN_VAULT_MISSING", f"vault directory does not exist: {vault}")
+    return cfg, ref, vault
+
+
+def _check_rate(conn: sqlite3.Connection, author: str, now_ts: float) -> None:
+    from bifrost import brain_index
+
+    for window_s, limit in RATE_LIMITS:
+        if brain_index.count_writes(conn, author, now_ts - window_s) >= limit:
+            raise _err(
+                "BRAIN_RATE_LIMITED",
+                f"at most {limit} notes per {window_s:g}s per author; retry later",
+            )
+
+
+def _with_supersedes(conn: sqlite3.Connection, project: str, draft: NoteDraft) -> NoteDraft:
+    from bifrost import brain_index
+
+    target_id = draft.supersedes_id or draft.supersedes
+    if not target_id:
+        return draft
+    target = brain_index.find_by_id(conn, target_id, project)
+    if target is None:
+        raise _err("BRAIN_SUPERSEDES_NOT_FOUND", "supersedes target not found in this project")
+    return replace(draft, supersedes=f"[[{Path(target.path).stem}]]", supersedes_id=target.id)
+
+
+def _precheck(vault: Path, project: str, draft: NoteDraft, now_ts: float) -> NoteDraft | NoteResult:
+    """Under `vault.lock`: dedup, then rate limit, then supersedes validation."""
+    from bifrost import brain_index
+
+    def run(conn: sqlite3.Connection) -> NoteDraft | NoteResult:
+        brain_index.ensure_populated(conn, vault, now_ts)
+        since = now_ts - DEDUP_WINDOW_S
+        if dup := brain_index.find_duplicate(conn, project, draft.title, draft.body, since):
+            return NoteResult(Path(dup.path), note_id=dup.id, deduplicated=True)
+        _check_rate(conn, draft.author, now_ts)
+        return _with_supersedes(conn, project, draft)
+
+    return brain_index.with_index(vault, run, now_ts, locked=True)
+
+
+def _record(vault: Path, rel: Path, now_ts: float) -> None:
+    """The note is already on disk; an index hiccup is repaired by the next reindex."""
+    from bifrost import brain_index
+
+    with contextlib.suppress(sqlite3.Error):
+        brain_index.with_index(
+            vault, lambda c: brain_index.record_note(c, vault, rel), now_ts, locked=True
+        )
+
+
+def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> NoteResult:
+    """Entry point for a repository: trusted config -> vault checks -> project binding -> dedup /
+    rate limit / supersedes -> write -> index, all under `vault.lock`, then the surgical
+    auto-commit when enabled. `now` (naive = UTC) is injectable for tests."""
+    cfg, ref, vault = _open_vault(repo)
     check_draft(draft)
     _brain_dir(vault)
+    when = now or datetime.now(UTC)
     with brain_git.vault_lock(vault):
         bind_project(vault, ref, cfg)
-        rel = write_note(vault, ref.slug, draft, now=now)
+        gate = _precheck(vault, ref.slug, draft, _epoch(when))
+        if isinstance(gate, NoteResult):
+            return gate
+        rel = write_note(vault, ref.slug, gate, now=when)
+        _record(vault, rel, _epoch(when))
         if not cfg.auto_commit:
-            return NoteResult(rel)
-        return _auto_commit(vault, ref, draft, rel)
+            return NoteResult(rel, note_id=_id_of(rel))
+        return _auto_commit(vault, ref, gate, rel)
 
 
 def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> Path:
     """`journal_note` returning only the vault-relative path."""
     return journal_note(repo, draft, now=now).path
+
+
+# ------------------------------------------------------------------ recall, digest, reindex
+
+
+@dataclass(frozen=True)
+class RecallQuery:
+    query: str = ""
+    kind: str | None = None
+    all_projects: bool = False
+    note_id: str | None = None
+    limit: int = 5
+
+
+@dataclass(frozen=True)
+class RecallResult:
+    hits: tuple[Hit, ...] = ()
+    note: Hit | None = None
+    cross_project: bool = False
+
+
+def _scope(cfg: BrainConfig, ref: ProjectRef, all_projects: bool) -> str | None:
+    """Project to filter on; `None` only when cross-project reading is requested AND opted in."""
+    if not all_projects:
+        return ref.slug
+    if not cfg.allow_cross_project_recall:
+        raise _err("BRAIN_CROSS_PROJECT_DISABLED", "cross-project recall is disabled")
+    return None
+
+
+def recall(
+    repo: Path, q: RecallQuery | None = None, *, now: datetime | None = None
+) -> RecallResult:
+    """Search (or fetch by id) notes of the current project. An id outside the scope is
+    indistinguishable from an unknown one (B-01)."""
+    from bifrost import brain_index
+
+    q = q or RecallQuery()
+    cfg, ref, vault = _open_vault(repo)
+    project = _scope(cfg, ref, q.all_projects)
+    ts = _epoch(now)
+    if q.note_id is not None:
+        note = brain_index.get_note(vault, q.note_id, project, ts)
+        if note is None:
+            raise _err("BRAIN_NOTE_NOT_FOUND", "note not found")
+        return RecallResult(note=note, cross_project=q.all_projects)
+    query = brain_index.SearchQuery(q.query, project, q.kind, q.limit)
+    return RecallResult(tuple(brain_index.search(vault, query, ts)), None, q.all_projects)
+
+
+def recent_titles(repo: Path, limit: int = 5, *, now: datetime | None = None) -> list[str]:
+    """Active note titles of the current project, newest first (for `prime`)."""
+    from bifrost import brain_index
+
+    _, ref, vault = _open_vault(repo)
+    return brain_index.recent_titles(vault, ref.slug, limit, _epoch(now))
+
+
+def digest(
+    repo: Path, days: int = 7, project: str | None = None, *, now: datetime | None = None
+) -> list[Hit]:
+    """Notes of the last `days` days, oldest first; another project needs the cross opt-in."""
+    from bifrost import brain_index
+
+    cfg, ref, vault = _open_vault(repo)
+    if project is not None and project != ref.slug:
+        _scope(cfg, ref, True)
+    return brain_index.digest(vault, project or ref.slug, days, _epoch(now))
+
+
+def reindex(repo: Path, *, now: datetime | None = None) -> ReindexStats:
+    from bifrost import brain_index
+
+    _, _, vault = _open_vault(repo)
+    return brain_index.reindex(vault, _epoch(now))
+
+
+def diagnostics(vault_root: Path) -> Diagnostics:
+    """Read-only vault health for `doctor`: duplicate ids, untracked notes, index readability."""
+    from bifrost import brain_index
+
+    return brain_index.diagnostics(vault_root)
 
 
 # ------------------------------------------------------------------ vault initialization
@@ -516,12 +682,20 @@ __all__ = [
     "NoteDraft",
     "NoteResult",
     "ProjectRef",
+    "RecallQuery",
+    "RecallResult",
     "bind_project",
     "check_draft",
+    "diagnostics",
+    "digest",
     "dump_frontmatter",
     "init_vault",
     "journal_note",
     "parse_frontmatter",
+    "read_nofollow",
+    "recall",
+    "recent_titles",
+    "reindex",
     "resolve_project",
     "safe_vault_path",
     "sanitize_slug",
