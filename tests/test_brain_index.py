@@ -217,7 +217,7 @@ def test_symlinks_folder_notes_tmp_and_big_files_are_skipped(vault: Path, tmp_pa
     stats = brain_index.reindex(vault, T0_TS)
     paths = {r[0] for r in db_rows(vault, "SELECT path FROM notes")}
     assert paths == {"projects/alpha/ok.md", "projects/alpha/edge.md"}
-    assert stats.indexed == 2
+    assert (stats.indexed, stats.skipped) == (2, 0)
 
 
 def test_symlinked_index_db_is_refused(vault: Path, tmp_path: Path) -> None:
@@ -366,21 +366,46 @@ def test_recovery_ignores_a_stale_wal_file(vault: Path) -> None:
     assert db_rows(vault, "PRAGMA integrity_check") == [("ok",)]
 
 
-def test_lock_contention_is_not_mistaken_for_corruption(vault: Path) -> None:
+def test_rebuild_discards_leftover_wal_and_shm_of_the_old_database(vault: Path) -> None:
     put(vault, "projects/alpha/a.md", note_text("cache", nid="a1"))
     brain_index.reindex(vault, T0_TS)
-    before = (vault / ".brain" / "index.db").read_bytes()
-    blocker = sqlite3.connect(vault / ".brain" / "index.db", timeout=0)
-    blocker.execute("BEGIN EXCLUSIVE")
-    try:
-        with pytest.raises(sqlite3.OperationalError):
-            conn = sqlite3.connect(vault / ".brain" / "index.db", timeout=0)
-            conn.execute("PRAGMA busy_timeout = 0")
-            conn.execute("BEGIN IMMEDIATE")
-        assert (vault / ".brain" / "index.db").read_bytes() == before
-    finally:
-        blocker.rollback()
-        blocker.close()
+    brain_dir = vault / ".brain"
+    (brain_dir / "index.db-wal").write_bytes(b"stale wal")
+    (brain_dir / "index.db-shm").write_bytes(b"stale shm")
+    brain_index._rebuild(vault, locked=False, now_ts=T0_TS)  # pyright: ignore[reportPrivateUsage]
+    assert not (brain_dir / "index.db-wal").exists()
+    assert not (brain_dir / "index.db-shm").exists()
+    assert find(vault, "cache") == ["projects/alpha/a.md"]
+
+
+def test_lock_contention_is_not_mistaken_for_corruption(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    brain_index.reindex(vault, T0_TS)
+    rebuilt: list[bool] = []
+    monkeypatch.setattr(brain_index, "_rebuild", lambda *a, **k: rebuilt.append(True))
+
+    def busy(conn: sqlite3.Connection) -> None:
+        raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError):
+        brain_index.with_index(vault, busy, T0_TS)
+    assert rebuilt == []
+
+
+def test_real_corruption_error_triggers_exactly_one_rebuild(vault: Path) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache", nid="a1"))
+    brain_index.reindex(vault, T0_TS)
+    calls: list[int] = []
+
+    def flaky(conn: sqlite3.Connection) -> int:
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.DatabaseError("database disk image is malformed")
+        return int(conn.execute("SELECT count(*) FROM notes").fetchone()[0])
+
+    assert brain_index.with_index(vault, flaky, T0_TS) == 1
+    assert len(calls) == 2
 
 
 # ---------------------------------------------------------------- recent titles and digest
@@ -438,7 +463,6 @@ def test_diagnostics_reports_unreadable_index_without_repairing_it(vault: Path) 
     corrupt(vault)
     diag = brain_index.diagnostics(vault)
     assert diag.index_readable is False and diag.index_error
-    assert db_rows.__name__  # keeps helper referenced
     assert (vault / ".brain" / "index.db").stat().st_size == 8192
 
 
