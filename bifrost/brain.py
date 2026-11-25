@@ -62,7 +62,7 @@ def _load_bindings(path: Path) -> dict[str, str]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_read_nofollow(path))
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         raise _err("BRAIN_BINDINGS_INVALID", f"{path.name} is not valid JSON") from e
     if not isinstance(data, dict) or not all(
@@ -82,7 +82,8 @@ def _brain_dir(vault: Path) -> Path:
 
 def bind_project(vault: Path, ref: ProjectRef, cfg: BrainConfig) -> None:
     """Pin slug -> canonical repo root; a different root under the same slug fails closed."""
-    path = _brain_dir(vault) / "projects.json"
+    _brain_dir(vault)
+    path = safe_vault_path(vault, Path(".brain") / "projects.json")
     bindings = _load_bindings(path)
     bound = bindings.get(ref.slug)
     if bound == str(ref.root):
@@ -115,6 +116,16 @@ def safe_vault_path(vault_root: Path, rel_path: str | Path) -> Path:
     if not (vault_root / rel).resolve().is_relative_to(vault_root.resolve()):
         raise _err("BRAIN_PATH_UNSAFE", f"vault path escapes the vault: {rel_path}")
     return vault_root / rel
+
+
+def _read_nofollow(path: Path) -> str:
+    """Read a vault file refusing a symlink at the leaf."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise _err("BRAIN_PATH_UNSAFE", f"cannot open {path.name} safely") from e
+    with os.fdopen(fd, "rb") as f:
+        return f.read().decode("utf-8")
 
 
 def _fsync_dir(path: Path) -> None:
@@ -153,7 +164,7 @@ _NATIVE = {
     "created": re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"),
 }
 _KEY_RE = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_-]*):(?:[ \t]+(.*))?")
-_ITEM_RE = re.compile(r"[ \t]+-(?:[ \t]+(.*))?")
+_ITEM_RE = re.compile(r"[ \t]*-(?:[ \t]+(.*))?")
 
 
 def _quote(value: str) -> str:
@@ -275,7 +286,7 @@ class NoteDraft:
 _SECRET_PATTERNS = {
     "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "AWS key": r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-    "GitHub token": r"\bgh[pousr]_[A-Za-z0-9]{36,}",
+    "GitHub token": r"\bgh[pousr]_[A-Za-z0-9_]{36,}|\bgithub_pat_[A-Za-z0-9_]{22,}",
     "GitLab token": r"\bglpat-[A-Za-z0-9_-]{20,}",
     "API key (sk-)": r"\bsk-[A-Za-z0-9_-]{32,}",
     "Slack token": r"\bxox[baprs]-[A-Za-z0-9-]{10,}",
@@ -298,13 +309,26 @@ def _check_secrets(draft: NoteDraft) -> None:
         )
 
 
+_CTRL_RE = re.compile("[\x00-\x1f\x7f\x85\u2028\u2029]")
+
+
+def _tag_ok(tag: str) -> bool:
+    return bool(tag.strip()) and len(tag) <= MAX_TAG_LEN and not _CTRL_RE.search(tag)
+
+
 def _check_sizes(draft: NoteDraft) -> None:
-    if not draft.title or len(draft.title) > MAX_TITLE or re.search(r"[\r\n]", draft.title):
-        raise _err("BRAIN_INVALID_INPUT", f"title must be 1-{MAX_TITLE} chars on a single line")
+    if not draft.title.strip() or len(draft.title) > MAX_TITLE or _CTRL_RE.search(draft.title):
+        raise _err(
+            "BRAIN_INVALID_INPUT",
+            f"title must be 1-{MAX_TITLE} printable chars on a single line",
+        )
     if len(draft.body.encode()) > MAX_BODY_BYTES:
         raise _err("BRAIN_INVALID_INPUT", f"body exceeds {MAX_BODY_BYTES} bytes")
-    if len(draft.tags) > MAX_TAGS or any(len(t) > MAX_TAG_LEN for t in draft.tags):
-        raise _err("BRAIN_INVALID_INPUT", f"at most {MAX_TAGS} tags of {MAX_TAG_LEN} chars")
+    if len(draft.tags) > MAX_TAGS or any(not _tag_ok(t) for t in draft.tags):
+        raise _err(
+            "BRAIN_INVALID_INPUT",
+            f"at most {MAX_TAGS} non-blank single-line tags of {MAX_TAG_LEN} chars",
+        )
     if draft.source not in SOURCES:
         raise _err("BRAIN_INVALID_INPUT", f"source must be one of {', '.join(SOURCES)}")
 
@@ -397,12 +421,23 @@ def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> P
 # ------------------------------------------------------------------ vault initialization
 
 
+_GIT_SAFE = (
+    "-c", f"core.hooksPath={os.devnull}", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+)  # fmt: skip
+
+
 def _git(vault: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_EDITOR": "true"}
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_EDITOR": "true",
+        "GCM_INTERACTIVE": "never",
+    }
     try:
         return subprocess.run(
-            ["git", "-C", str(vault), *args],
+            ["git", "-C", str(vault), *_GIT_SAFE, *args],
             capture_output=True, text=True, check=False, timeout=GIT_TIMEOUT, env=env,
+            stdin=subprocess.DEVNULL,
         )  # fmt: skip
     except subprocess.TimeoutExpired as e:
         raise _err("BRAIN_GIT_FAILED", f"git {args[0]} timed out") from e
@@ -421,7 +456,7 @@ def _ensure_git(vault: Path) -> None:
         return
     _git(vault, "add", ".gitignore")
     done = _git(
-        vault, *_identity_args(vault), "-c", "commit.gpgsign=false",
+        vault, *_identity_args(vault),
         "commit", "-q", "--no-verify", "-m", "init vault",
     )  # fmt: skip
     if done.returncode != 0:
@@ -429,8 +464,8 @@ def _ensure_git(vault: Path) -> None:
 
 
 def _ensure_gitignore(vault: Path) -> None:
-    path = vault / ".gitignore"
-    current = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    path = safe_vault_path(vault, ".gitignore")
+    current = _read_nofollow(path).splitlines() if path.exists() else []
     missing = [line for line in GITIGNORE_LINES if line not in current]
     if missing:
         _atomic_write(path, ("\n".join([*current, *missing]) + "\n").encode(), 0o644)
@@ -445,7 +480,7 @@ def init_vault(vault: Path, repo: Path | None = None) -> Path:
     vault.mkdir(parents=True, exist_ok=True)
     _brain_dir(vault)
     for name in ("projects", "inbox"):
-        (vault / name).mkdir(exist_ok=True)
+        safe_vault_path(vault, name).mkdir(exist_ok=True)
     _ensure_gitignore(vault)
     _ensure_git(vault)
     set_vault_path(vault)

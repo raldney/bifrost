@@ -742,3 +742,158 @@ def test_safe_path_refuses_symlink_that_stays_inside_the_vault(ready_vault: Path
     with pytest.raises(BifrostError) as exc:
         brain.safe_vault_path(ready_vault, "projects/alias/a.md")
     assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+
+
+# ------------------------------------------------------------ review 1 fixes
+
+
+def test_parse_zero_indented_block_list() -> None:
+    meta, _ = brain.parse_frontmatter('---\ntags:\n- a\n- "b c"\nkind: note\n---\n')
+    assert meta == {"tags": ["a", "b c"], "kind": "note"}
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "   ",
+        "\t",
+        "nul\x00byte",
+        "bell\x07",
+        "del\x7f",
+        "ls" + chr(0x2028) + "x",
+        "ps" + chr(0x2029) + "x",
+        "nl\x85x",
+    ],
+)
+def test_title_rejects_blank_and_control_chars(title: str) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(title=title))
+    assert code_of(exc) == "BRAIN_INVALID_INPUT"
+
+
+@pytest.mark.parametrize("tag", ["", "   ", "a\nb", "a\x00b", "a" + chr(0x2028) + "b", "a\x7fb"])
+def test_tags_reject_empty_blank_and_control_chars(tag: str) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(tags=(tag,)))
+    assert code_of(exc) == "BRAIN_INVALID_INPUT"
+
+
+def test_bindings_file_symlink_is_refused(tmp_path: Path, ready_vault: Path) -> None:
+    app = make_repo(tmp_path / "app")
+    target = tmp_path / "elsewhere.json"
+    target.write_text("{}")
+    (ready_vault / ".brain" / "projects.json").symlink_to(target)
+    cfg = brain_config.load_config()
+    with pytest.raises(BifrostError) as exc:
+        brain.bind_project(ready_vault, brain.resolve_project(app, cfg), cfg)
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+    assert target.read_text() == "{}"
+
+
+def test_init_vault_refuses_symlinked_gitignore(vault: Path, tmp_path: Path) -> None:
+    vault.mkdir()
+    target = tmp_path / "ignore-target"
+    target.write_text("keep\n")
+    (vault / ".gitignore").symlink_to(target)
+    with pytest.raises(BifrostError) as exc:
+        brain.init_vault(vault)
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+    assert target.read_text() == "keep\n"
+
+
+@pytest.mark.parametrize("name", ["projects", "inbox", ".brain"])
+def test_init_vault_refuses_symlinked_layout_dirs(vault: Path, tmp_path: Path, name: str) -> None:
+    vault.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (vault / name).symlink_to(outside)
+    with pytest.raises(BifrostError) as exc:
+        brain.init_vault(vault)
+    assert code_of(exc) == "BRAIN_PATH_UNSAFE"
+    assert list(outside.iterdir()) == []
+
+
+def test_init_vault_ignores_failing_hooks_and_closes_stdin(
+    vault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hooks = tmp_path / "hooks"
+    hooks.mkdir()
+    for name in ("pre-commit", "commit-msg", "post-commit"):
+        hook = hooks / name
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(
+        f"[user]\n\tname = t\n\temail = t@t\n[core]\n\thooksPath = {hooks}\n"
+        "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n"
+    )
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    brain.init_vault(vault)
+    assert git(vault, "rev-parse", "--verify", "HEAD")
+
+
+def test_git_calls_are_non_interactive(monkeypatch: pytest.MonkeyPatch, vault: Path) -> None:
+    seen: list[dict[str, object]] = []
+    real = subprocess.run
+
+    def spy(*args: object, **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.append(kw)
+        return real(*args, **kw)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    brain.init_vault(vault)
+    assert seen
+    assert all(kw["stdin"] is subprocess.DEVNULL for kw in seen)
+    assert all(kw["env"]["GCM_INTERACTIVE"] == "never" for kw in seen)  # type: ignore[index]
+
+
+@pytest.mark.parametrize(
+    "secret",
+    ["ghp_" + "a_B" * 12, "github_pat_" + "A1_" * 10],
+)
+def test_github_token_variants_fail_closed(secret: str) -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(body=f"x {secret} y"))
+    assert code_of(exc) == "BRAIN_SECRET_DETECTED"
+    assert secret not in str(exc.value)
+
+
+def test_set_vault_path_does_not_duplicate_commented_table_header(vault: Path) -> None:
+    write_user_config("[brain] # my notes\nauto_commit = false\n")
+    brain_config.set_vault_path(vault)
+    text = brain_config.user_config_path().read_text()
+    assert text.count("[brain]") == 1
+    cfg = brain_config.load_config()
+    assert cfg.vault_path == vault
+    assert cfg.auto_commit is False
+
+
+def test_set_vault_path_writes_atomically(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_user_config('[brain]\nvault_path = "/old"\n')
+    seen: list[str] = []
+    real = os.replace
+
+    def spy(src: str | Path, dst: str | Path) -> None:
+        seen.append(Path(src).name)
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy)
+    brain_config.set_vault_path(vault)
+    assert seen
+    assert all(n.startswith(".tmp.") for n in seen)
+    assert not list(brain_config.user_config_path().parent.glob(".tmp.*"))
+
+
+def test_set_vault_path_failed_replace_keeps_old_config(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = write_user_config('[brain]\nvault_path = "/old"\n')
+
+    def boom(src: str | Path, dst: str | Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError, match="disk full"):
+        brain_config.set_vault_path(vault)
+    assert path.read_text() == '[brain]\nvault_path = "/old"\n'
+    assert not list(path.parent.glob(".tmp.*"))

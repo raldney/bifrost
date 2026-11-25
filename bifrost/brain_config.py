@@ -5,6 +5,7 @@ Never read from the repository: a cloned repo must not be able to redirect anoth
 
 import os
 import re
+import secrets
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any, cast
 
 from bifrost.errors import BifrostError
 
+_BRAIN_HEADER = re.compile(r"\s*\[brain\]\s*(?:#.*)?")
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
 _BRAIN_KEYS = {
     "vault_path",
@@ -128,7 +130,21 @@ def set_vault_path(vault: Path) -> None:
     new = _upsert_vault_line(text, line)
     if new != text:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(new, encoding="utf-8")
+        _atomic_write_text(path, new)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_name(f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _toml_str(value: str) -> str:
@@ -137,7 +153,7 @@ def _toml_str(value: str) -> str:
 
 def _upsert_vault_line(text: str, line: str) -> str:
     lines = text.splitlines()
-    start = next((i for i, ln in enumerate(lines) if ln.strip() == "[brain]"), None)
+    start = next((i for i, ln in enumerate(lines) if _BRAIN_HEADER.fullmatch(ln)), None)
     if start is None:
         sep = [""] if lines else []
         return "\n".join([*lines, *sep, "[brain]", line]) + "\n"
