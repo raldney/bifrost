@@ -39,6 +39,7 @@ def _isolated_client_config(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(matches))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(matches / ".config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(matches / ".local" / "state"))
+    monkeypatch.delenv("BIFROST_USER_CONFIG", raising=False)
     monkeypatch.setenv("BIFROST_QUIET", "1")
     monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(matches / "opencode.json"))
 
