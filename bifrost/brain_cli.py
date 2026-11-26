@@ -1,0 +1,382 @@
+"""`bifrost brain ...`: the human-facing CLI of the second brain, and the doctor's brain checks.
+
+The CLI is a trusted local human: unlike the MCP tools it may read any project (`--all`,
+`--project`), so it talks to the index directly instead of going through the B-01 gate of
+`brain.recall`/`brain.digest`, which also need a git repository around the current directory."""
+
+import argparse
+import contextlib
+import dataclasses
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from bifrost import brain, brain_git, brain_index, connect
+from bifrost.brain_config import BrainConfig, check_vault_path, load_config, user_config_path
+from bifrost.errors import BifrostError
+
+KIND_ALIASES = {"d": "decision", "p": "pitfall", "m": "meeting", "n": "note"}
+KIND_CHOICES = [*KIND_ALIASES, *KIND_ALIASES.values()]
+INBOX = "inbox"
+SEARCH_LIMIT = 10
+DIGEST_DAYS = 7
+SENTENCE_ENDS = (". ", "! ", "? ")
+IDX_MISSING = "index.db is missing"
+
+
+def _err(code: str, message: str) -> BifrostError:
+    return BifrostError(message, code=code)
+
+
+def _out(text: str) -> None:
+    sys.stdout.write(text + "\n")
+
+
+# ------------------------------------------------------------------ parser
+
+
+def register(sub: Any) -> None:
+    """Adds `brain` and its subcommands to the top-level subparsers."""
+    top = sub.add_parser("brain", help="second brain: init, log, search, digest, reindex")
+    cmds = top.add_subparsers(dest="brain_action", required=True)
+    init = cmds.add_parser("init", help="creates the vault and registers it in the user config")
+    init.add_argument("vault_path")
+    log = cmds.add_parser("log", help="captures a note (3-second positional capture)")
+    log.add_argument("text", nargs="?", help="note text; the title is its first sentence")
+    log.add_argument("-k", "--kind", choices=KIND_CHOICES, default="note")
+    log.add_argument("--title")
+    log.add_argument("--project", help="project slug (default: the git repo of the cwd)")
+    log.add_argument("--tag", action="append", default=[], help="repeatable")
+    search = cmds.add_parser("search", help="full-text search in the vault")
+    search.add_argument("query")
+    search.add_argument("--project")
+    search.add_argument("-k", "--kind")
+    search.add_argument("--all", action="store_true", help="every project")
+    search.add_argument("--limit", type=int, default=SEARCH_LIMIT)
+    search.add_argument("--json", action="store_true")
+    digest = cmds.add_parser("digest", help="chronological Markdown summary of recent notes")
+    digest.add_argument("--days", type=int, default=DIGEST_DAYS)
+    digest.add_argument("--project")
+    cmds.add_parser("reindex", help="forces a full reindex and prints the counts")
+
+
+# ------------------------------------------------------------------ vault and project
+
+
+def _cwd_root() -> Path | None:
+    return connect.repo_root(Path.cwd())
+
+
+def _config() -> tuple[BrainConfig, Path]:
+    cfg = load_config()
+    if cfg.vault_path is None:
+        raise _err("BRAIN_NOT_CONFIGURED", "run `bifrost brain init <vault_path>` first")
+    vault = check_vault_path(cfg.vault_path, _cwd_root())
+    if not vault.is_dir():
+        raise _err("BRAIN_VAULT_MISSING", f"vault directory does not exist: {vault}")
+    return cfg, vault
+
+
+def _repo_project(cfg: BrainConfig) -> str | None:
+    """Slug of the git repository around the cwd, `None` outside any."""
+    if _cwd_root() is None:
+        return None
+    return brain.resolve_project(Path.cwd(), cfg).slug
+
+
+def _kind(value: str) -> str:
+    kind = KIND_ALIASES.get(value, value)
+    if kind not in brain.KINDS:
+        raise _err("BRAIN_INVALID_KIND", f"kind must be one of {', '.join(brain.KINDS)}")
+    return kind
+
+
+# ------------------------------------------------------------------ init
+
+
+def _init(args: argparse.Namespace) -> int:
+    vault = brain.init_vault(Path(os.path.abspath(Path(args.vault_path).expanduser())), Path.cwd())
+    _out(f"vault: {vault}")
+    _out(f"config: {user_config_path()}")
+    return 0
+
+
+# ------------------------------------------------------------------ log
+
+
+def derive_title(text: str) -> str:
+    """First non-empty line, cut at the first sentence end, at most `brain.MAX_TITLE` chars."""
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    cuts = [i + 1 for end in SENTENCE_ENDS if (i := line.find(end)) != -1]
+    if cuts:
+        line = line[: min(cuts)]
+    return line[: brain.MAX_TITLE].rstrip()
+
+
+def _draft(args: argparse.Namespace) -> brain.NoteDraft:
+    text = (args.text or "").strip()
+    title = (args.title or derive_title(text)).strip()
+    if not title:
+        raise _err("BRAIN_INVALID_INPUT", "give the note text or --title")
+    return brain.NoteDraft(
+        kind=_kind(args.kind),
+        title=title,
+        body=text or title,
+        tags=tuple(args.tag),
+        author=os.environ.get("USER") or "human",
+        source="cli",
+    )
+
+
+def _note_slug(title: str) -> str:
+    """Same ASCII-folded slug as `brain._note_slug` (private there, so replicated)."""
+    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_title).strip("-")[: brain.MAX_SLUG].strip("-")
+    return slug or "note"
+
+
+def _atomic_create(target: Path, data: bytes) -> None:
+    """tmp file (O_NOFOLLOW) + fsync + os.replace; the tmp file never outlives a failure."""
+    tmp = target.with_name(f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
+    brain.check_draft(draft)
+    note_id = uuid.uuid4().hex[:8]
+    slug = _note_slug(draft.title)
+    rel = Path(INBOX) / f"{when.date().isoformat()}-{slug}-{note_id}.md"
+    target = brain.safe_vault_path(vault, rel)
+    target.parent.mkdir(exist_ok=True)
+    meta = {
+        "id": note_id,
+        "title": draft.title,
+        "aliases": [draft.title],
+        "project": INBOX,
+        "kind": draft.kind,
+        "status": "active",
+        "date": when.date().isoformat(),
+        "created": when.replace(microsecond=0, tzinfo=None).isoformat(),
+        "author": draft.author,
+        "source": draft.source,
+        "tags": list(draft.tags),
+    }
+    text = f"{brain.dump_frontmatter(meta)}\n# {draft.title}\n\n{draft.body}\n"
+    _atomic_create(target, text.encode())
+    return rel
+
+
+def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brain.NoteDraft) -> str:
+    """A note for a project given by name (or the inbox) when there is no repo to resolve."""
+    when = datetime.now(UTC)
+    with brain_git.vault_lock(vault):
+        rel = (
+            brain.write_note(vault, project, draft, now=when)
+            if project
+            else _write_inbox(vault, draft, when)
+        )
+        with contextlib.suppress(sqlite3.Error):
+            brain_index.with_index(
+                vault, lambda c: brain_index.record_note(c, vault, rel), time.time(), locked=True
+            )
+        if not cfg.auto_commit:
+            return rel.as_posix()
+        wanted = [rel.as_posix()]
+        if project is not None:
+            wanted.append((Path("projects") / project / f"{project}.md").as_posix())
+        targets = brain_git.untracked(vault, wanted)
+        _, warning = brain_git.commit_targets(
+            vault, project or INBOX, draft.kind, draft.title, targets
+        )
+    if warning:
+        sys.stderr.write(f"warning: {warning}\n")
+    return rel.as_posix()
+
+
+def _log(args: argparse.Namespace) -> int:
+    cfg, vault = _config()
+    draft = _draft(args)
+    if args.project is None and _cwd_root() is not None:
+        result = brain.journal_note(Path.cwd(), draft)
+        if result.commit_warning:
+            sys.stderr.write(f"warning: {result.commit_warning}\n")
+        _out(f"{result.path.as_posix()} ({result.note_id})")
+        return 0
+    if args.project is None and draft.kind != "note":
+        raise _err(
+            "BRAIN_PROJECT_REQUIRED",
+            f"a {draft.kind} needs a project: run inside a git repository or pass --project",
+        )
+    _out(_write_loose(cfg, vault, args.project, draft))
+    return 0
+
+
+# ------------------------------------------------------------------ search
+
+
+def _hit_line(hit: brain_index.Hit) -> str:
+    return f"[{hit.kind}] {hit.project}  {hit.title}  ({hit.id})  {hit.path}"
+
+
+def _search(args: argparse.Namespace) -> int:
+    cfg, vault = _config()
+    kind = _kind(args.kind) if args.kind else None
+    project = None if args.all else args.project or _repo_project(cfg)
+    if project is None and not args.all:
+        raise _err("BRAIN_PROJECT_REQUIRED", "outside a git repository pass --project or --all")
+    query = brain_index.SearchQuery(args.query, project, kind, args.limit)
+    hits = brain_index.search(vault, query, time.time())
+    if args.json:
+        _out(json.dumps([dataclasses.asdict(h) for h in hits], ensure_ascii=False, indent=2))
+    else:
+        for hit in hits:
+            _out(_hit_line(hit))
+    return 0
+
+
+# ------------------------------------------------------------------ digest
+
+
+def render_digest(hits: list[brain_index.Hit], days: int) -> str:
+    """Markdown grouped by date, then project, then kind; hits come oldest first."""
+    if not hits:
+        return f"No notes in the last {days} days."
+    tree: dict[str, dict[str, dict[str, list[brain_index.Hit]]]] = {}
+    for hit in hits:
+        tree.setdefault(hit.date, {}).setdefault(hit.project, {}).setdefault(hit.kind, []).append(
+            hit
+        )
+    lines = [f"# Brain digest: last {days} days"]
+    for date, projects in tree.items():
+        lines += ["", f"## {date}"]
+        for project, kinds in projects.items():
+            lines += ["", f"### {project}"]
+            for kind, group in kinds.items():
+                lines += ["", f"#### {kind}", *(f"- {h.title} ({h.id})" for h in group)]
+    return "\n".join(lines)
+
+
+def _digest(args: argparse.Namespace) -> int:
+    cfg, vault = _config()
+    project = args.project or _repo_project(cfg)
+    hits = brain_index.digest(vault, project, args.days, time.time())
+    _out(render_digest(hits, args.days))
+    return 0
+
+
+# ------------------------------------------------------------------ reindex
+
+
+def _reindex(_args: argparse.Namespace) -> int:
+    _, vault = _config()
+    s = brain_index.reindex(vault, time.time())
+    _out(f"indexed={s.indexed} removed={s.removed} unchanged={s.unchanged} skipped={s.skipped}")
+    return 0
+
+
+_HANDLERS = {
+    "init": _init,
+    "log": _log,
+    "search": _search,
+    "digest": _digest,
+    "reindex": _reindex,
+}
+
+
+def run(args: argparse.Namespace) -> int:
+    return _HANDLERS[args.brain_action](args)
+
+
+# ------------------------------------------------------------------ doctor
+
+
+def _git_check(vault: Path) -> connect.Check:
+    done = subprocess.run(
+        ["git", "-C", str(vault), "rev-parse", "--verify", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=brain.GIT_TIMEOUT,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    )
+    if (vault / ".git").exists() and done.returncode == 0:
+        return connect.Check("brain git", True, "vault is a git repository with a commit")
+    return connect.Check(
+        "brain git", False, "vault is not a healthy git repository", "bifrost brain init <vault>"
+    )
+
+
+def _index_check(diag: brain_index.Diagnostics) -> connect.Check:
+    if diag.index_readable:
+        return connect.Check("brain index", True, "index.db is readable")
+    hint = "bifrost brain reindex"
+    if diag.index_error == IDX_MISSING:
+        return connect.Check("brain index", True, IDX_MISSING, hint, warning=True)
+    return connect.Check("brain index", False, diag.index_error[:200], hint)
+
+
+def _health_warnings(diag: brain_index.Diagnostics) -> list[connect.Check]:
+    out: list[connect.Check] = []
+    if diag.duplicate_ids:
+        ids = ", ".join(sorted(diag.duplicate_ids))
+        out.append(
+            connect.Check(
+                "brain ids",
+                True,
+                f"duplicate note ids: {ids}"[:300],
+                "give each note a unique id in its front matter",
+                warning=True,
+            )
+        )
+    if diag.untracked:
+        files = ", ".join(diag.untracked[:5])
+        out.append(
+            connect.Check(
+                "brain untracked",
+                True,
+                f"{len(diag.untracked)} untracked: {files}"[:300],
+                "commit them in the vault (git add && git commit)",
+                warning=True,
+            )
+        )
+    return out
+
+
+def verify() -> list[connect.Check]:
+    """Doctor's brain checks: `[]` unless `[brain].vault_path` is set; never raises."""
+    try:
+        cfg = load_config()
+        if cfg.vault_path is None:
+            return []
+        vault = check_vault_path(cfg.vault_path, _cwd_root())
+        if not vault.is_dir():
+            return [connect.Check("brain vault", False, f"missing: {vault}", "bifrost brain init")]
+        diag = brain.diagnostics(vault)
+    except BifrostError as e:
+        return [connect.Check("brain vault", False, str(e)[:200])]
+    return [
+        connect.Check("brain vault", True, str(vault)),
+        _git_check(vault),
+        _index_check(diag),
+        *_health_warnings(diag),
+    ]

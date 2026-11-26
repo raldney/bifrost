@@ -13,8 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from bifrost import config as config_module
 from bifrost import (
+    brain_cli,
     connect,
     core,
     docscheck,
@@ -28,6 +28,7 @@ from bifrost import (
     state_mirror,
     sync,
 )
+from bifrost import config as config_module
 from bifrost import init as init_module
 from bifrost.log import log
 
@@ -523,6 +524,7 @@ def _manage(args: argparse.Namespace) -> int:
             con.close()
     checks = connect.diagnose(repo, db_path=db)
     checks += _verify_sync(repo, db)
+    checks += _verify_brain()
     checks += _check_config_keys(repo)
     checks += _check_legacy(repo)
     if args.probe:
@@ -577,6 +579,11 @@ def _verify_sync(repo: Path, db: Path) -> list[connect.Check]:
         return [sync.verify(db, destination, sync_cfg)]
     except core.BifrostError as e:
         return [connect.Check("sync", False, str(e)[:200])]
+
+
+def _verify_brain() -> list[connect.Check]:
+    """Doctor's `brain` checks: only when `[brain]` is configured; see `brain_cli.verify`."""
+    return brain_cli.verify()
 
 
 def _start(args: argparse.Namespace) -> int:
@@ -781,6 +788,7 @@ def build_parser() -> argparse.ArgumentParser:
     disconnect_cmd.add_argument(
         "--client", action="append", choices=connect.CLIENTS, help="repeatable"
     )
+    brain_cli.register(sub)
     doctor_cmd = sub.add_parser("doctor", help="diagnoses the installation and the registrations")
     doctor_cmd.add_argument(
         "--repair",
@@ -863,6 +871,7 @@ _NO_DB = {
     "migrate": _migrate,
     "specs": _specs,
     "docs": _docs,
+    "brain": brain_cli.run,
 }
 
 
