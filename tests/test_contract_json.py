@@ -219,3 +219,30 @@ def test_cli_json_output_keys_are_stable(repo, tmp_path, capsys):
             ]
         )
     }
+
+
+def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
+    from bifrost import brain
+
+    brain.init_vault(tmp_path / "vault")
+    obtained: dict[str, Any] = {}
+
+    async def runbook(s):
+        j = data(await s.call_tool("journal", {"kind": "note", "title": "Cache", "body": "b"}))
+        obtained["journal"] = _ks(j)
+        r = data(await s.call_tool("recall", {"query": "cache"}))
+        obtained["recall"] = (_ks(r), _ks(r["hits"][0]))
+        n = data(await s.call_tool("recall", {"note_id": j["id"]}))
+        obtained["recall_note"] = (_ks(n), _ks(n["note"]))
+
+    run_session(repo, tmp_path / "s.db", "g1", runbook)
+    hit = ["author", "body", "created", "created_ts", "date", "id", "kind", "path", "project",
+           "status", "supersedes_id", "tags", "title"]  # fmt: skip
+    envelope = ["cross_project", "hits", "note", "security_notice", "untrusted"]
+    assert _sorted(obtained) == _sorted(
+        {
+            "journal": ["commit_warning", "committed", "id", "path"],
+            "recall": (envelope, hit),
+            "recall_note": (envelope, hit),
+        }
+    )
