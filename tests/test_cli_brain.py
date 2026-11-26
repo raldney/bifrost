@@ -1,0 +1,361 @@
+"""brain-4: `bifrost brain ...` subcommands and the doctor's brain checks."""
+
+import json
+import os
+import shutil
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from bifrost import brain, cli
+from bifrost.errors import BifrostError
+from tests.test_brain import make_repo, write_user_config
+
+
+@pytest.fixture
+def vault(tmp_path: Path) -> Path:
+    return tmp_path / "vault"
+
+
+@pytest.fixture
+def plain(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A directory with no .git, as the current directory."""
+    where = tmp_path / "plain"
+    where.mkdir()
+    monkeypatch.chdir(where)
+    return where
+
+
+@pytest.fixture
+def ready(vault: Path, plain: Path) -> Path:
+    """A configured, initialised vault; the cwd is outside any git repository."""
+    assert cli.main(["brain", "init", str(vault)]) == 0
+    return vault
+
+
+def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
+    capsys.readouterr()
+    code = cli.main(["brain", *argv])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+def code_raised(*argv: str) -> str:
+    """The BifrostError code of a `brain` command (main would turn it into exit code 1)."""
+    args = cli.build_parser().parse_args(["brain", *argv])
+    with pytest.raises(BifrostError) as exc:
+        cli._NO_DB["brain"](args)  # pyright: ignore[reportPrivateUsage]
+    return exc.value.code
+
+
+def state_dirs() -> list[Path]:
+    home = Path(os.environ["HOME"])
+    return [p for p in (home / ".local" / "state" / "bifrost",) if p.exists()]
+
+
+def notes(vault: Path, where: str) -> list[Path]:
+    return sorted((vault / where).rglob("*.md"))
+
+
+# ---------------------------------------------------------------- init / no git / no state
+
+
+def test_init_works_without_git_and_prints_vault_and_config(
+    vault: Path, plain: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "init", str(vault))
+    assert code == 0
+    assert (vault / ".git").exists() and (vault / "inbox").is_dir()
+    assert str(vault) in out and "config.toml" in out
+    assert str(vault) in brain_cfg_text()
+    assert state_dirs() == []
+
+
+def brain_cfg_text() -> str:
+    from bifrost.brain_config import user_config_path
+
+    return user_config_path().read_text()
+
+
+def test_search_all_digest_reindex_work_without_git_and_create_no_state(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(capsys, "log", "quick thought about caching")[0] == 0
+    code, out, _ = run(capsys, "search", "caching", "--all")
+    assert code == 0 and "quick thought about caching" in out
+    code, out, _ = run(capsys, "digest")
+    assert code == 0 and "quick thought" in out
+    code, out, _ = run(capsys, "reindex")
+    assert code == 0 and "indexed=" in out and "unchanged=" in out
+    assert state_dirs() == []
+
+
+def test_digest_outside_a_repo_spans_every_project(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "--project", "alpha", "in alpha")
+    run(capsys, "log", "in the inbox")
+    _, out, _ = run(capsys, "digest")
+    assert "in alpha" in out and "in the inbox" in out
+    _, out, _ = run(capsys, "digest", "--project", "alpha")
+    assert "in alpha" in out and "in the inbox" not in out
+
+
+# ---------------------------------------------------------------- log
+
+
+def test_log_outside_a_repo_routes_note_to_inbox(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "log", "quick thought")
+    assert code == 0
+    found = notes(ready, "inbox")
+    assert len(found) == 1 and "inbox/" in out
+    text = found[0].read_text()
+    assert 'kind: "note"' in text and "quick thought" in text and 'source: "cli"' in text
+    assert notes(ready, "projects") == []
+
+
+def test_log_inside_a_repo_routes_to_the_project(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(make_repo(tmp_path / "myproj"))
+    code, _, _ = run(capsys, "log", "quick thought")
+    assert code == 0
+    found = notes(ready, "projects/myproj")
+    assert [p for p in found if p.stem != "myproj"] and notes(ready, "inbox") == []
+
+
+def test_log_decision_outside_a_repo_without_project_is_refused(
+    ready: Path,
+) -> None:
+    assert code_raised("log", "-k", "d", "decision") == "BRAIN_PROJECT_REQUIRED"
+    assert notes(ready, "inbox") == [] and notes(ready, "projects") == []
+
+
+def test_log_decision_with_explicit_project_outside_a_repo(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, _, _ = run(capsys, "log", "-k", "decision", "--project", "acme", "use redis")
+    assert code == 0
+    found = [p for p in notes(ready, "projects/acme") if p.stem != "acme"]
+    assert len(found) == 1 and 'kind: "decision"' in found[0].read_text()
+
+
+def test_log_title_is_first_sentence_truncated_and_flags_apply(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "First line here. Second sentence.\nmore", "--tag", "a", "--tag", "b")
+    text = notes(ready, "inbox")[0].read_text()
+    assert 'title: "First line here."' in text
+    assert 'tags: ["a", "b"]' in text
+    run(capsys, "log", "x" * 300)
+    titles = [p.read_text() for p in notes(ready, "inbox") if 'title: "xxx' in p.read_text()]
+    assert f'title: "{"x" * 160}"' in titles[0]
+
+
+def test_log_explicit_title_wins(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "body text", "--title", "My Title")
+    assert "# My Title\n" in notes(ready, "inbox")[0].read_text()
+
+
+def test_log_refuses_secrets_and_bad_kind(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    secret = "AKIA" + "A" * 16
+    assert code_raised("log", f"key {secret}") == "BRAIN_SECRET_DETECTED"
+    code, out, err = run(capsys, "log", f"key {secret}")
+    assert code == 1 and secret not in out + err
+    assert notes(ready, "inbox") == []
+    with pytest.raises(SystemExit):
+        cli.main(["brain", "log", "-k", "zzz", "x"])
+
+
+def test_log_without_text_or_title_is_invalid(ready: Path) -> None:
+    assert code_raised("log") == "BRAIN_INVALID_INPUT"
+
+
+def test_log_commits_the_inbox_note(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "committed note")
+    rel = notes(ready, "inbox")[0].relative_to(ready).as_posix()
+    tracked = brain_git_ls(ready)
+    assert rel in tracked
+
+
+def brain_git_ls(vault: Path) -> list[str]:
+    import subprocess
+
+    r = subprocess.run(["git", "-C", str(vault), "ls-files"], capture_output=True, text=True)
+    return r.stdout.split()
+
+
+def test_not_configured_is_reported(plain: Path) -> None:
+    assert code_raised("search", "x", "--all") == "BRAIN_NOT_CONFIGURED"
+
+
+# ---------------------------------------------------------------- search
+
+
+def test_search_all_crosses_projects_even_with_recall_opt_in_disabled(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "-k", "p", "--project", "alpha", "needle in alpha")
+    run(capsys, "log", "-k", "p", "--project", "beta", "needle in beta")
+    code, out, _ = run(capsys, "search", "needle", "--all")
+    assert code == 0 and "alpha" in out and "beta" in out
+    code, out, _ = run(capsys, "search", "needle", "--project", "alpha")
+    assert "needle in alpha" in out and "needle in beta" not in out
+
+
+def test_search_json_and_kind_and_limit(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "-k", "pitfall", "--project", "alpha", "needle one")
+    run(capsys, "log", "-k", "meeting", "--project", "alpha", "needle two")
+    run(capsys, "log", "-k", "meeting", "--project", "alpha", "needle three")
+    _, out, _ = run(capsys, "search", "needle", "--all", "--json")
+    data = json.loads(out)
+    assert len(data) == 3 and {"id", "project", "kind", "title", "path"} <= set(data[0])
+    _, out, _ = run(capsys, "search", "needle", "--all", "--json", "-k", "m")
+    assert {h["kind"] for h in json.loads(out)} == {"meeting"}
+    _, out, _ = run(capsys, "search", "needle", "--all", "--json", "--limit", "1")
+    assert len(json.loads(out)) == 1
+
+
+def test_search_invalid_kind(ready: Path) -> None:
+    assert code_raised("search", "x", "--all", "--kind", "bogus") == "BRAIN_INVALID_KIND"
+
+
+def test_search_in_a_repo_defaults_to_that_project(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "--project", "other", "needle other")
+    monkeypatch.chdir(make_repo(tmp_path / "myproj"))
+    run(capsys, "log", "needle mine")
+    _, out, _ = run(capsys, "search", "needle")
+    assert "needle mine" in out and "needle other" not in out
+
+
+def test_search_all_inside_a_repo_still_spans_other_projects(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "--project", "other", "needle other")
+    monkeypatch.chdir(make_repo(tmp_path / "myproj"))
+    run(capsys, "log", "needle mine")
+    _, out, _ = run(capsys, "search", "needle", "--all")
+    assert "needle mine" in out and "needle other" in out
+
+
+# ---------------------------------------------------------------- digest
+
+
+def test_digest_groups_by_date_project_and_kind(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def put(project: str, kind: str, title: str, day: int) -> None:
+        d = brain.NoteDraft(kind=kind, title=title, body="b", source="cli")
+        brain.write_note(ready, project, d, now=datetime(2020, 1, day, 10, 0, 0))
+
+    put("alpha", "decision", "first thing", 1)
+    put("alpha", "pitfall", "second thing", 1)
+    put("beta", "decision", "third thing", 1)
+    put("alpha", "decision", "fourth thing", 2)
+    assert run(capsys, "reindex")[0] == 0
+    code, out, _ = run(capsys, "digest", "--days", "99999", "--project", "alpha")
+    assert code == 0
+    assert out.index("## 2020-01-01") < out.index("## 2020-01-02")
+    assert "### alpha" in out and "#### decision" in out and "#### pitfall" in out
+    assert "first thing" in out and "fourth thing" in out and "third thing" not in out
+    assert out.count("### alpha") == 2
+    assert out.index("first thing") < out.index("fourth thing")
+
+
+def test_digest_empty_says_so(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _ = run(capsys, "digest", "--project", "nobody")
+    assert code == 0 and "No notes" in out
+
+
+# ---------------------------------------------------------------- wiring
+
+
+def test_brain_is_a_no_db_command() -> None:
+    assert "brain" in cli._NO_DB  # pyright: ignore[reportPrivateUsage]
+
+
+# ---------------------------------------------------------------- doctor
+
+
+def test_verify_brain_is_empty_when_unconfigured() -> None:
+    assert cli._verify_brain() == []  # pyright: ignore[reportPrivateUsage]
+
+
+def test_verify_brain_unconfigured_even_with_empty_table() -> None:
+    write_user_config("[brain]\n")
+    assert cli._verify_brain() == []  # pyright: ignore[reportPrivateUsage]
+
+
+def test_verify_brain_passes_when_healthy(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "healthy note")
+    checks = cli._verify_brain()  # pyright: ignore[reportPrivateUsage]
+    names = [c.name for c in checks]
+    assert {"brain vault", "brain git", "brain index"} <= set(names)
+    assert all(c.ok and not c.warning for c in checks)
+
+
+def test_verify_brain_fails_when_vault_is_missing(ready: Path) -> None:
+    shutil.rmtree(ready)
+    checks = cli._verify_brain()  # pyright: ignore[reportPrivateUsage]
+    assert [c.ok for c in checks] == [False]
+
+
+def test_verify_brain_fails_without_git_repo(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "reindex")
+    shutil.rmtree(ready / ".git")
+    checks = {c.name: c for c in cli._verify_brain()}  # pyright: ignore[reportPrivateUsage]
+    assert not checks["brain git"].ok
+
+
+def test_verify_brain_warns_on_duplicate_ids(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "-k", "p", "--project", "alpha", "dup me")
+    original = next(p for p in notes(ready, "projects/alpha") if p.stem != "alpha")
+    shutil.copy(original, original.with_name("2020-01-01-copy-" + original.name))
+    run(capsys, "reindex")
+    checks = {c.name: c for c in cli._verify_brain()}  # pyright: ignore[reportPrivateUsage]
+    dup = checks["brain ids"]
+    assert dup.ok and dup.warning
+    assert original.name.rsplit("-", 1)[-1].removesuffix(".md") in dup.detail
+
+
+def test_verify_brain_warns_on_untracked_notes(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "-k", "p", "--project", "alpha", "tracked one")
+    stray = ready / "inbox" / "stray.md"
+    stray.write_text("---\nid: zz99zz99\ntitle: stray\nkind: note\n---\nhello\n")
+    run(capsys, "reindex")
+    checks = {c.name: c for c in cli._verify_brain()}  # pyright: ignore[reportPrivateUsage]
+    assert checks["brain untracked"].ok and checks["brain untracked"].warning
+    assert "inbox/stray.md" in checks["brain untracked"].detail
+
+
+def test_doctor_prints_no_brain_lines_when_unconfigured(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(make_repo(tmp_path / "r"))
+    cli.main(["doctor"])
+    lines = capsys.readouterr().out.splitlines()
+    assert not any(line[4:].startswith("brain ") for line in lines)
+
+
+def test_doctor_prints_brain_warning_line(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "-k", "p", "--project", "alpha", "tracked one")
+    (ready / "inbox" / "stray.md").write_text("---\nid: zz99zz99\ntitle: s\nkind: note\n---\nx\n")
+    run(capsys, "reindex")
+    monkeypatch.chdir(make_repo(tmp_path / "r"))
+    cli.main(["doctor"])
+    out = capsys.readouterr().out
+    assert any(line.startswith("!!  brain untracked") for line in out.splitlines())
+    assert any(line.startswith("ok  brain vault") for line in out.splitlines())
