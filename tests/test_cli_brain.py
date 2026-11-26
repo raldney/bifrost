@@ -3,12 +3,16 @@
 import json
 import os
 import shutil
-from datetime import datetime
+import subprocess
+import time
+from collections.abc import Iterator, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from bifrost import brain, cli
+from bifrost import brain, brain_cli, brain_git, cli
 from bifrost.errors import BifrostError
 from tests.test_brain import make_repo, write_user_config
 
@@ -359,3 +363,87 @@ def test_doctor_prints_brain_warning_line(
     out = capsys.readouterr().out
     assert any(line.startswith("!!  brain untracked") for line in out.splitlines())
     assert any(line.startswith("ok  brain vault") for line in out.splitlines())
+
+
+# ---------------------------------------------------------------- review fixes
+
+
+def _created_age_s(path: Path) -> float:
+    line = next(ln for ln in path.read_text().splitlines() if ln.startswith("created:"))
+    stamp = datetime.fromisoformat(line.split(":", 1)[1].strip().strip('"'))
+    return abs((datetime.now(UTC).replace(tzinfo=None) - stamp).total_seconds())
+
+
+@pytest.fixture
+def sao_paulo(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("TZ", "America/Sao_Paulo")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_loose_notes_are_stamped_in_utc_not_local_time(
+    ready: Path, sao_paulo: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "inbox note")
+    run(capsys, "log", "--project", "alpha", "project note")
+    inbox = notes(ready, "inbox")[0]
+    proj = next(p for p in notes(ready, "projects/alpha") if p.stem != "alpha")
+    assert _created_age_s(inbox) < 120
+    assert _created_age_s(proj) < 120
+
+
+def test_inbox_slug_is_ascii_folded(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "Ação & Café")
+    assert "acao-cafe-" in notes(ready, "inbox")[0].name
+
+
+def test_failed_replace_leaves_no_note_and_no_tmp(
+    ready: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        cli.main(["brain", "log", "will fail"])
+    assert list((ready / "inbox").iterdir()) == []
+
+
+def test_inbox_commit_never_targets_a_none_folder_note(
+    ready: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[list[str]] = []
+    real = brain_git.untracked
+
+    def spy(vault: Path, rels: Sequence[str]) -> list[str]:
+        seen.append(list(rels))
+        return real(vault, rels)
+
+    monkeypatch.setattr(brain_git, "untracked", spy)
+    run(capsys, "log", "inbox only")
+    assert seen and all("None" not in r for rels in seen for r in rels)
+    assert len(seen[0]) == 1
+
+
+def test_init_refuses_a_symlinked_vault_and_creates_nothing(plain: Path, tmp_path: Path) -> None:
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    assert code_raised("init", str(link)) == "BRAIN_VAULT_UNSAFE"
+    assert list(real.iterdir()) == []
+
+
+def test_git_check_is_non_interactive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+
+    def fake(*_a: object, **kw: Any) -> subprocess.CompletedProcess[str]:
+        seen.update(kw)
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    brain_cli._git_check(tmp_path)  # pyright: ignore[reportPrivateUsage]
+    assert seen["stdin"] == subprocess.DEVNULL
+    assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"

@@ -9,12 +9,15 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -102,7 +105,7 @@ def _kind(value: str) -> str:
 
 
 def _init(args: argparse.Namespace) -> int:
-    vault = brain.init_vault(Path(args.vault_path).expanduser().resolve(), Path.cwd())
+    vault = brain.init_vault(Path(os.path.abspath(Path(args.vault_path).expanduser())), Path.cwd())
     _out(f"vault: {vault}")
     _out(f"config: {user_config_path()}")
     return 0
@@ -135,10 +138,32 @@ def _draft(args: argparse.Namespace) -> brain.NoteDraft:
     )
 
 
+def _note_slug(title: str) -> str:
+    """Same ASCII-folded slug as `brain._note_slug` (private there, so replicated)."""
+    ascii_title = unicodedata.normalize("NFKD", title).encode("ascii", "ignore").decode().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", ascii_title).strip("-")[: brain.MAX_SLUG].strip("-")
+    return slug or "note"
+
+
+def _atomic_create(target: Path, data: bytes) -> None:
+    """tmp file (O_NOFOLLOW) + fsync + os.replace; the tmp file never outlives a failure."""
+    tmp = target.with_name(f".tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
     brain.check_draft(draft)
     note_id = uuid.uuid4().hex[:8]
-    slug = brain.sanitize_slug(draft.title)[: brain.MAX_SLUG].strip("-") or "note"
+    slug = _note_slug(draft.title)
     rel = Path(INBOX) / f"{when.date().isoformat()}-{slug}-{note_id}.md"
     target = brain.safe_vault_path(vault, rel)
     target.parent.mkdir(exist_ok=True)
@@ -156,15 +181,13 @@ def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
         "tags": list(draft.tags),
     }
     text = f"{brain.dump_frontmatter(meta)}\n# {draft.title}\n\n{draft.body}\n"
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
+    _atomic_create(target, text.encode())
     return rel
 
 
 def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brain.NoteDraft) -> str:
     """A note for a project given by name (or the inbox) when there is no repo to resolve."""
-    when = datetime.now().astimezone()
+    when = datetime.now(UTC)
     with brain_git.vault_lock(vault):
         rel = (
             brain.write_note(vault, project, draft, now=when)
@@ -177,8 +200,10 @@ def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brai
             )
         if not cfg.auto_commit:
             return rel.as_posix()
-        hub = Path("projects") / (project or INBOX) / f"{project}.md"
-        targets = brain_git.untracked(vault, [rel.as_posix(), hub.as_posix()])
+        wanted = [rel.as_posix()]
+        if project is not None:
+            wanted.append((Path("projects") / project / f"{project}.md").as_posix())
+        targets = brain_git.untracked(vault, wanted)
         _, warning = brain_git.commit_targets(
             vault, project or INBOX, draft.kind, draft.title, targets
         )
@@ -291,6 +316,8 @@ def _git_check(vault: Path) -> connect.Check:
         text=True,
         check=False,
         timeout=brain.GIT_TIMEOUT,
+        stdin=subprocess.DEVNULL,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
     )
     if (vault / ".git").exists() and done.returncode == 0:
         return connect.Check("brain git", True, "vault is a git repository with a commit")
