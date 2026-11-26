@@ -22,7 +22,7 @@ extensions = [".py"]
 timeout_s = 300
 
 [merge]
-checks = ["uv run pytest -q", "uv run --all-extras pyright", "uv run ruff check bifrost tests"]
+checks = ["uv run python -m pytest -n auto -q", "uv run --all-extras pyright", "uv run ruff check bifrost tests"]
 cwd = "."
 
 [docs]

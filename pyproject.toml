@@ -11,7 +11,7 @@ dependencies = []
 server = ["mcp==2.3.0", "anyio>=4"]
 
 [dependency-groups]
-dev = ["pytest>=8.3", "ruff>=0.14", "pyright>=1.1.400"]
+dev = ["pytest>=8.3", "pytest-xdist>=3.6", "ruff>=0.14", "pyright>=1.1.400"]
 
 [tool.uv]
 package = false
