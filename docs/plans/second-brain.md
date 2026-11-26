@@ -289,14 +289,14 @@ Order: B1a → B1b → B2 → (B3 ∥ B4) → B5.
 <!-- bifrost:queue:start -->
 | State | UT | Title | Lane | Depends on | Unit |
 |---|---|---|---|---|---|
-| ⏳ queued | 1a | Trusted config, project binding, YAML codec, guards and atomic writer | core | - | `docs/plans/brain/ut-1a.md` |
-| 🔒 waits for 1a | 1b | Non-blocking vault lock, surgical git auto-commit and concurrency hardening | core | 1a | `docs/plans/brain/ut-1b.md` |
-| 🔒 waits for 1b | 2 | SQLite standalone FTS5 index, incremental reindex, supersedes and rate limiting | core | 1b | `docs/plans/brain/ut-2.md` |
-| 🔒 waits for 2 | 3 | MCP journal/recall tools, prime integration, log redaction and contract tests | mcp | 2 | `docs/plans/brain/ut-3.md` |
-| 🔒 waits for 2 | 4 | CLI bifrost brain subcommands and doctor diagnostics | cli | 2 | `docs/plans/brain/ut-4.md` |
+| ✅ merged | 1a | Trusted config, project binding, YAML codec, guards and atomic writer | core | - | `docs/plans/brain/ut-1a.md` |
+| ✅ merged | 1b | Non-blocking vault lock, surgical git auto-commit and concurrency hardening | core | 1a | `docs/plans/brain/ut-1b.md` |
+| ✅ merged | 2 | SQLite standalone FTS5 index, incremental reindex, supersedes and rate limiting | core | 1b | `docs/plans/brain/ut-2.md` |
+| ♻️ abandoned | 3 | MCP journal/recall tools, prime integration, log redaction and contract tests | mcp | 2 | `docs/plans/brain/ut-3.md` |
+| ☑️ approved (awaiting merge) | 4 | CLI bifrost brain subcommands and doctor diagnostics | cli | 2 | `docs/plans/brain/ut-4.md` |
 | 🔒 waits for 3, 4 | 5 | Second Brain documentation, Obsidian setup guide and full verification | docs | 3, 4 | `docs/plans/brain/ut-5.md` |
 
-_0 of 6 units merged._
+_3 of 6 units merged._
 <!-- bifrost:queue:end -->
 
 | Unit | What it delivers | Files | Depends on | Est. (Opt / Prob / Cons) |
