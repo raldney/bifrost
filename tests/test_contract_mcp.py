@@ -31,6 +31,8 @@ ESPERADO = {
     "start_phase": (False, False, False, True),
     "submit_review": (False, False, False, True),
     "upsert_phase": (False, True, True, False),
+    "journal": (False, False, False, False),
+    "recall": (True, None, None, False),
 }
 
 
@@ -64,6 +66,10 @@ def test_schema_declares_closed_values(repo, tmp_path):
     assert tools["wait_for"].input_schema["properties"]["what"]["enum"] == [
         "queue", "inbox", "reviews",
     ]  # fmt: skip
+    kinds = ["decision", "pitfall", "meeting", "note"]
+    assert tools["journal"].input_schema["properties"]["kind"]["enum"] == kinds
+    recall_kind = tools["recall"].input_schema["properties"]["kind"]
+    assert [x["enum"] for x in recall_kind["anyOf"] if "enum" in x] == [kinds]
     item = tools["submit_review"].input_schema["properties"]["findings"]["anyOf"][0]["items"]
     assert item["properties"]["severity"]["enum"] == ["BLOCKER", "MAJOR", "MINOR"]
 
@@ -304,6 +310,8 @@ SAIDAS = {
     "list_pending": {"reviews"},
     "wait_for": {"found", "data"},
     "status": {"merged", "phases"},
+    "journal": {"id", "path", "committed", "commit_warning"},
+    "recall": {"hits", "note", "untrusted", "security_notice", "cross_project"},
 }
 
 
@@ -331,3 +339,54 @@ def test_outdated_server_warning_key_is_returned(repo, tmp_path, monkeypatch):
     assert r.structured_content is not None
     assert "restart the client session" in r.structured_content["warning"]
     assert r.structured_content["merged"] == "0/1"
+
+
+# ── brain-3: journal / recall contract ───────────────────────────────────────────────
+
+
+def test_journal_and_recall_input_schemas_are_exact(repo, tmp_path):
+    tools = _tools(repo, tmp_path)
+    journal = tools["journal"].input_schema
+    assert list(journal["properties"]) == ["kind", "title", "body", "tags", "supersedes"]
+    assert journal["required"] == ["kind", "title", "body"]
+    recall = tools["recall"].input_schema
+    assert list(recall["properties"]) == ["query", "kind", "all_projects", "note_id", "limit"]
+    assert recall.get("required", []) == []
+    assert recall["properties"]["all_projects"]["default"] is False
+    assert recall["properties"]["limit"]["default"] == 5
+
+
+@pytest.fixture
+def vault(tmp_path):
+    from bifrost import brain
+
+    path = tmp_path / "vault"
+    brain.init_vault(path)  # writes [brain].vault_path in the isolated user config
+    return path
+
+
+def test_code_brain_not_configured(repo, tmp_path):
+    r = _call(repo, tmp_path / "s.db", "g1", "journal", {"kind": "note", "title": "t", "body": "b"})
+    _refused(r, "BRAIN_NOT_CONFIGURED", "vault_path")
+
+
+def test_code_brain_invalid_kind(repo, tmp_path, vault):
+    r = _call(
+        repo, tmp_path / "s.db", "g1", "journal", {"kind": "gossip", "title": "t", "body": "b"}
+    )
+    _refused(r, "BRAIN_INVALID_KIND", "kind must be one of")
+
+
+def test_code_brain_secret_detected_never_echoes_the_secret(repo, tmp_path, vault):
+    args = {"kind": "note", "title": "t", "body": "key AKIAABCDEFGHIJKLMNOP"}
+    r = _call(repo, tmp_path / "s.db", "g1", "journal", args)
+    _refused(r, "BRAIN_SECRET_DETECTED", "")
+    assert "AKIAABCDEFGHIJKLMNOP" not in r.content[0].text
+
+
+def test_code_brain_cross_project_disabled_and_note_not_found(repo, tmp_path, vault):
+    db = tmp_path / "s.db"
+    r = _call(repo, db, "g1", "recall", {"all_projects": True})
+    _refused(r, "BRAIN_CROSS_PROJECT_DISABLED", "disabled")
+    r = _call(repo, db, "g1", "recall", {"note_id": "deadbeef"})
+    _refused(r, "BRAIN_NOTE_NOT_FOUND", "not found")
