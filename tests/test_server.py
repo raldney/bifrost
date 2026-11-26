@@ -383,7 +383,7 @@ def test_log_redacts_journal_and_recall_inputs_and_outputs(benv):
     tool("recall", {"query": "PRIVTITLE"})
     text = log_text(benv)
     for sentinel in (TITLE_S, BODY_S, QUERY_S, "PRIVTITLE"):
-        assert sentinel not in text
+        assert sentinel.lower() not in text.lower()  # the path holds a lowercase title slug
     assert f"kind=decision, body_len={len(BODY_S)}" in text
     assert "committed=True" in text and "hits=1" in text and "all_projects=False" in text
 
@@ -393,7 +393,7 @@ def test_log_redacts_secret_detected_error(benv):
     assert "[BRAIN_SECRET_DETECTED]" in err
     text = log_text(benv)
     for sentinel in (TITLE_S, BODY_S, SECRET):
-        assert sentinel not in text
+        assert sentinel.lower() not in text.lower()  # the path holds a lowercase title slug
     assert "FAILED: ToolError[BRAIN_SECRET_DETECTED]" in text
 
 
@@ -408,7 +408,7 @@ def test_log_redacts_unexpected_exceptions(benv, monkeypatch, name):
         tool(name, args)
     text = log_text(benv)
     for sentinel in (TITLE_S, BODY_S, SECRET, QUERY_S, "boom"):
-        assert sentinel not in text
+        assert sentinel.lower() not in text.lower()  # the path holds a lowercase title slug
     assert f"{name} FAILED: RuntimeError" in text
 
 
