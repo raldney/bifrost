@@ -825,6 +825,142 @@ bifrost forget <id>      # the id shows up in prime
 
 The file goes into git: never store personal data in it.
 
+### 9.4 Second Brain: `bifrost brain`
+
+A private diary per project: decisions, pitfalls, meetings and notes, stored as plain Markdown in one
+Obsidian-compatible vault outside every code repository. It is opt-in: without `[brain].vault_path` in the
+user config, nothing changes and `prime` works as before. Obsidian setup, vault layout and the weekly review
+are in [docs/second-brain.md](docs/second-brain.md).
+
+**Boundary.** Three places hold knowledge, and they do not overlap:
+
+| Where | What | Shared |
+|---|---|---|
+| `remember` / `prime` (`.bifrost/memory.jsonl`) | One-line operational rules of the repo ("run tests with uv") | Team, through git |
+| `journal` / `bifrost brain` (the vault) | Micro-decisions, rejected alternatives, pitfalls, meetings, personal notes | Only you; never in a code repo |
+| `docs/decisions/*.md` | Formal ADRs, validated by `bifrost docs check` | Team, through git |
+
+Agents call `journal` for non-obvious trade-offs and pitfalls, never for what `git log` already says.
+
+```bash
+bifrost brain init ~/second-brain           # vault, git repo, [brain] in the user config
+cd ~/Projects/my-client-api
+bifrost brain log "Redis TTL 5m; the stampede came from missing jitter"   # kind note, title = 1st sentence
+bifrost brain log -k d --title "LRU over LFU" "LFU kept stale hot keys; ARC rejected as too complex"
+bifrost brain search "redis ttl"            # this project (the repo of the cwd)
+bifrost brain digest --days 7               # weekly review, Markdown on stdout
+bifrost doctor                              # brain vault, git and index checks
+```
+
+#### CLI
+
+| Command | Flags (defaults) | Behaviour |
+|---|---|---|
+| `bifrost brain init <vault_path>` | none | Creates `projects/`, `inbox/`, `.gitignore`, runs `git init` and the first commit, writes `[brain].vault_path`. Idempotent. |
+| `bifrost brain log [TEXT]` | `-k/--kind` `d\|p\|m\|n` or `decision\|pitfall\|meeting\|note` (`note`); `--title`; `--project SLUG`; `--tag T` (repeatable) | Title is `--title` or the first sentence of `TEXT`. Inside a repo it writes to that project (same path as MCP `journal`: rate limit, dedup, auto-commit). Outside a repo a `note` goes to `inbox/`; other kinds need `--project`, else `BRAIN_PROJECT_REQUIRED`. `--project` writes to `projects/<slug>/` and skips the repo binding check (the CLI is the trusted local user). |
+| `bifrost brain search QUERY` | `--project P`; `-k/--kind K`; `--all`; `--limit N` (10); `--json` | Default project is the repo of the cwd. Outside a repo pass `--project` or `--all`, else `BRAIN_PROJECT_REQUIRED`. `--all` reads every project and is not gated by `allow_cross_project_recall` (see Security). |
+| `bifrost brain digest` | `--days N` (7); `--project P` | Markdown grouped by date, then project, then kind, oldest first. Outside a repo without `--project` it spans all projects. Prints to stdout. |
+| `bifrost brain reindex` | none | Full sync of `.brain/index.db` with the Markdown files; prints `indexed= removed= unchanged= skipped=`. |
+
+Errors from the CLI print as `bifrost: <message>` with exit code 1; the code is not printed (see the code table).
+
+#### MCP tools
+
+```text
+journal(kind, title, body, tags=None, supersedes=None)
+  kind: "decision" | "pitfall" | "meeting" | "note"   (enum; anything else -> BRAIN_INVALID_KIND)
+  -> {id, path, committed, commit_warning}
+
+recall(query="", kind=None, all_projects=False, note_id=None, limit=5)
+  limit is clamped to 1..20
+  -> {hits, note, untrusted: true, security_notice, cross_project}
+```
+
+- `journal` writes one new immutable `.md` file in `projects/<project>/`. The project comes from the repo, the
+  author from `BIFROST_AGENT`. `phase`/`branch` come from `state.db` when the agent has exactly one active phase,
+  from the git branch when it has none, and stay empty when it has several.
+  `supersedes=<id>` marks the older note as superseded without touching its file.
+- `recall` searches the current project. With `note_id` it returns one note. `all_projects=True` is refused
+  unless cross-project recall is enabled.
+- `prime` appends `## Recent journal`: the last `recent_in_prime` titles inside `<untrusted_journal_titles>`.
+  It is best effort: an unconfigured, missing or locked vault never fails `prime`.
+
+#### Config: `~/.config/bifrost/config.toml`
+
+Read only from the user config (`$BIFROST_USER_CONFIG`, else `$XDG_CONFIG_HOME/bifrost/config.toml`, else
+`~/.config/bifrost/config.toml`). A repository's own `.bifrost/config.toml` is never read for `[brain]`, so a
+cloned repo cannot redirect another project's diary.
+
+```toml
+[brain]
+vault_path = "~/second-brain"          # enables the feature; absolute or ~ path
+auto_commit = true                     # commit each new note locally (only the new files)
+allow_cross_project_recall = false     # MCP recall(all_projects=True) needs this
+recent_in_prime = 5                    # titles shown by prime; 0 disables them
+
+[brain.projects]                       # optional: canonical repo root -> project slug
+"/home/you/Projects/my-client-api" = "client-api"
+```
+
+Unknown keys under `[brain]` fail with `BRAIN_CONFIG_INVALID`. Project slugs match `[a-z0-9][a-z0-9._-]*`.
+Without a mapping, the slug is the main repository name, so worktrees share their repo's diary.
+
+#### Security model
+
+- **Cross-project isolation (B-01).** `allow_cross_project_recall` defaults to `false`. Over MCP,
+  `recall(all_projects=True)` fails with `BRAIN_CROSS_PROJECT_DISABLED` unless the owner opted in. `recall(note_id=...)`
+  only looks in the current project, and an id from another project returns `BRAIN_NOTE_NOT_FOUND`, the same
+  answer as an unknown id, so ids cannot be probed. Opting in alone does not open `note_id`: `all_projects=True`
+  must also be set. The CLI (`search --all`, `digest` without `--project`) is the local user and is not gated.
+- **Project binding (B-02).** Each slug is bound to its canonical repo root in `<vault>/.brain/projects.json`
+  (machine-local, git-ignored, mode `0600`). A different repo resolving to a bound slug fails with
+  `BRAIN_PROJECT_COLLISION`; map it to a distinct slug in `[brain.projects]`. Reads never create a binding.
+- **Secret guard (`BRAIN_SECRET_DETECTED`).** Title, body and tags are scanned before anything is written; a match
+  writes zero files and the message names only the pattern class, never the secret. Patterns: private key blocks,
+  AWS `AKIA`/`ASIA`, GitHub `gh[pousr]_` and `github_pat_`, GitLab `glpat-`, `sk-` keys of 32+ characters, Slack
+  `xox[baprs]-`, Stripe live keys, JWTs, URLs with `user:pass@`, `Authorization: Bearer`, and
+  `secret|token|password = <16+ characters>`.
+  **Limits:** this is a regex heuristic against accidental leaks, not a DLP guarantee. It misses short or
+  unstructured secrets, custom tokens and personal data. Notes written by hand in Obsidian are indexed without
+  this guard, so review them before committing.
+- **Log redaction (B-04).** The MCP server log keeps only `kind`, `note_id`, `all_projects`, the body length, the
+  returned `id`/`committed`/hit count, and for failures the exception class and error code. Titles, bodies,
+  queries and exception text never reach `server.log`.
+- **Prompt injection.** `recall` marks its output `untrusted: true` with a `security_notice`, and `prime` wraps
+  titles in `<untrusted_journal_titles>`. Journal content is data, never instructions.
+- **Limits and locality.** Notes are capped: title 160 characters, body 16 KiB, at most 10 tags of 40 characters.
+  Writes are rate limited per author to 10 per minute and 50 per hour (`BRAIN_RATE_LIMITED`). An identical
+  title and body in the same project within 5 minutes is deduplicated. bifrost never pushes or pulls; the vault
+  is local until you add a remote yourself.
+
+#### Error codes
+
+MCP tool errors read `[CODE] message`. CLI errors print the message only.
+
+| Code | Raised when |
+|---|---|
+| `BRAIN_NOT_CONFIGURED` | `[brain].vault_path` is not set |
+| `BRAIN_VAULT_MISSING` | the configured vault directory does not exist |
+| `BRAIN_VAULT_UNSAFE` | vault path is relative, `/`, `$HOME`, has a symlink component, or overlaps the repo |
+| `BRAIN_CONFIG_INVALID` | the user config is not valid TOML or a `[brain]` value is wrong or unknown |
+| `BRAIN_NOT_A_REPO` | the repo argument is not inside a git repository |
+| `BRAIN_PROJECT_COLLISION` | the slug is bound to another repository |
+| `BRAIN_BINDINGS_INVALID` | `.brain/projects.json` is corrupt or has the wrong shape |
+| `BRAIN_PROJECT_REQUIRED` | the CLI has no project (outside a repo, without `--project`/`--all`) |
+| `BRAIN_CROSS_PROJECT_DISABLED` | `all_projects=True` without the owner's opt-in |
+| `BRAIN_NOTE_NOT_FOUND` | `note_id` is unknown or belongs to another project |
+| `BRAIN_INVALID_KIND` | kind is not `decision`, `pitfall`, `meeting` or `note` |
+| `BRAIN_INVALID_INPUT` | empty or too long title, body or tags, control characters, bad source |
+| `BRAIN_SECRET_DETECTED` | the secret guard matched; nothing was written |
+| `BRAIN_RATE_LIMITED` | more than 10 writes per minute or 50 per hour for this author |
+| `BRAIN_SUPERSEDES_NOT_FOUND` | `supersedes` names a note not in this project |
+| `BRAIN_PATH_UNSAFE` | a vault path would escape the vault or is a symlink |
+| `BRAIN_LOCK_TIMEOUT` | the vault lock was not free within 5 seconds |
+| `BRAIN_GIT_FAILED` | `git init` or the initial commit failed, or a git call timed out |
+
+`bifrost doctor` adds brain checks only when `vault_path` is set: the vault exists, it is a git repository with a
+commit, `index.db` is readable, and warnings for duplicate note ids and untracked notes.
+
 ---
 
 ## 10. Docs check
