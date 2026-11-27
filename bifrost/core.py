@@ -582,6 +582,26 @@ def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bo
 # ── review ───────────────────────────────────────────────────────────────────────────────────
 
 
+_REVIEWABLE = ("IN_PROGRESS", "ABANDONED", "IN_REVIEW", "CHANGES_REQUESTED", "BLOCKED")
+
+
+def review_cwd(con: sqlite3.Connection, repo: Path, agent: str, now: float | None = None) -> Path:
+    """Directory for a `request_review` sent with no `cwd`: the worktree of the one phase the agent
+    is working on. The MCP server runs at the repository root (usually on a protected branch), so
+    its own directory would never resolve the phase. Zero or several candidates: the repository,
+    and the protected-branch refusal tells the agent to pass `cwd`."""
+    now = _now(now)
+    rows = con.execute(
+        "SELECT id, worktree FROM phases WHERE claimed_by=? AND worktree IS NOT NULL", (agent,)
+    ).fetchall()
+    found = [
+        Path(r["worktree"])
+        for r in rows
+        if phase_status(con, r["id"], now) in _REVIEWABLE and Path(r["worktree"]).is_dir()
+    ]
+    return found[0] if len(found) == 1 else repo
+
+
 def _phase_of_branch(con: sqlite3.Connection, branch: str) -> sqlite3.Row:
     f = con.execute("SELECT * FROM phases WHERE branch=?", (branch,)).fetchone()
     if f is None:
@@ -717,7 +737,8 @@ def request_review(  # noqa: PLR0913
     if branch in cfg.protected_branches or branch in bases:
         raise BifrostError(
             f"'{branch}' is a protected or integration branch; "
-            "ask for a review of the phase's branch",
+            "ask for a review of the phase's branch (pass `cwd` = the phase's worktree, "
+            "the `worktree` returned by start_phase)",
             code="BRANCH_PROTECTED",
         )
     f = _phase_of_branch(con, branch)
@@ -1135,6 +1156,47 @@ def abandon(
             "UPDATE phases SET dropped_at=?, dropped_reason=? WHERE id=?", (now, text, phase_id)
         )
     return {"phase": phase_id, "status": "DROPPED", "reason": text}
+
+
+_REASSIGNABLE = ("IN_PROGRESS", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED")
+
+
+def reassign(
+    con: sqlite3.Connection, phase_id: str, agent: str, now: float | None = None
+) -> dict[str, Any]:
+    """The owner hands the phase's claim to another agent, keeping branch, worktree and commits.
+    The holder's heartbeats renew the claim while its session is open, so without this the claim
+    never expires. Refused while a review is open or approved (the verdict belongs to the author),
+    and for a phase nobody started (OPEN: the agent just runs start_phase)."""
+    now = _now(now)
+    name = agent.strip()
+    if not name:
+        raise BifrostError("reassign needs the agent that takes the phase", code="AGENT_REQUIRED")
+    with transaction(con):
+        f = _phase(con, phase_id)
+        st = phase_status(con, phase_id, now)
+        if st not in _REASSIGNABLE:
+            raise BifrostError(
+                f"phase '{phase_id}' is {st}; only {', '.join(_REASSIGNABLE)} can be reassigned",
+                code="PHASE_STATUS_INVALID",
+            )
+        if f["claimed_by"] == name:
+            raise BifrostError(
+                f"phase '{phase_id}' is already with {name}", code="PHASE_ALREADY_WITH_AGENT"
+            )
+        con.execute(
+            "UPDATE phases SET claimed_by=?, lease_until=?, started=1 WHERE id=?",
+            (name, now + PHASE_LEASE_S, phase_id),
+        )
+        _event(con, "phase_reassigned", "owner", phase_id, now, previous=f["claimed_by"], to=name)
+    return {
+        "phase": phase_id,
+        "from": f["claimed_by"],
+        "to": name,
+        "status": st,
+        "branch": f["branch"],
+        "worktree": f["worktree"],
+    }
 
 
 def stats(con: sqlite3.Connection) -> dict[str, Any]:

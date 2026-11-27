@@ -413,11 +413,11 @@ def _register_implementer(server: MCPServer) -> None:
     @server.tool(annotations=_WRITES)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
         """Asks for a review of the phase of the branch the worktree is on. `tests`: commands run
-        and their result. `cwd`: the phase's worktree (default: the server's directory)."""
+        and their result. `cwd`: the phase's worktree (default: the worktree of the one phase
+        you are working on)."""
         with _state() as (con, repo, agent):
-            return core.request_review(
-                con, Path(cwd or os.getcwd()), agent, summary, tests, config=config.load(repo)
-            )
+            where = Path(cwd) if cwd else core.review_cwd(con, Path(repo), agent)
+            return core.request_review(con, where, agent, summary, tests, config=config.load(repo))
 
     @server.tool(annotations=_RENEWS)
     def inbox() -> Messages:

@@ -641,6 +641,10 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **An agent vanished mid-phase:** the 30 min claim renews on every tool call and every heartbeat. Once the
   session drops, the phase becomes `ABANDONED` 30 minutes later and shows up for another agent; the worktree
   and branch are reused.
+- **Hand a phase to another agent:** `bifrost reassign <phase> <agent>` (owner only, CLI). The holder's
+  heartbeats keep its claim alive while its session is open, so the claim would never expire. Keeps branch,
+  worktree and commits. Allowed from `IN_PROGRESS`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused
+  while a review is open or approved.
 - **Hit the return limit:** the owner allows another round with `bifrost grant-round <phase> [--n 1]`.
 - **A phase leaves the plan for good:** `bifrost abandon <phase> --reason "<text>"` marks it `DROPPED`.
   Allowed from `OPEN`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused while someone works on it or
@@ -731,7 +735,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `abandon PHASE --reason TEXT` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
 
 ### 8.4 Heimdall's guards

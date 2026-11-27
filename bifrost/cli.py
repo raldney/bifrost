@@ -268,6 +268,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return core.grant_round(con, args.phase, args.n, config=config_module.load(repo))
         case "abandon":
             return core.abandon(con, args.phase, args.reason)
+        case "reassign":
+            return core.reassign(con, args.phase, args.agent)
         case "stats":
             return _stats(con)
         case "merge":
@@ -443,7 +445,7 @@ def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
                 )
-            case "grant-round" | "abandon" | "stats" | "merge" | "state":
+            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state":
                 return _extras(con, repo, args)
             case "seed":
                 phases = core.seed_phases(json.loads(Path(args.file).read_text()))
@@ -734,6 +736,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     abandon_cmd.add_argument("phase")
     abandon_cmd.add_argument("--reason", required=True, help="why the phase leaves the plan")
+    reassign_cmd = sub.add_parser(
+        "reassign", help="hands a phase's claim to another agent (keeps branch, worktree, commits)"
+    )
+    reassign_cmd.add_argument("phase")
+    reassign_cmd.add_argument("agent", help="agent that takes the phase (e.g. claude-5)")
     sub.add_parser("stats", help="numbers per agent: phases, returns, findings by severity")
     merge_cmd = sub.add_parser(
         "merge",
