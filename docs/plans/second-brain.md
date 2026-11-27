@@ -6,11 +6,14 @@ status = "active"
 owner = "raldney"
 area = "brain"
 created_at = 2026-11-23
-updated_at = 2026-11-25
+updated_at = 2026-11-26
 depends_on = []
 +++
 
 # Project decision diary and Obsidian second brain
+
+Operator guide (vault setup, Obsidian layout, weekly review, Git sync): [docs/second-brain.md](../second-brain.md).
+Command reference, MCP tools and security model: [README section 9.4](../../README.md#94-second-brain-bifrost-brain).
 
 ## Goal
 Give every bifrost-managed project a durable, human-readable diary of small decisions, pitfalls,
