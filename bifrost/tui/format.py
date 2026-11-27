@@ -161,6 +161,39 @@ def strip_lines(events: Sequence[Event], *, width: int, ascii_only: bool) -> lis
 _KEY_NAMES: Mapping[str, str] = {"slash": "/", "question_mark": "?", "escape": "esc"}
 
 
+_BRAIN_KIND_SHORT: Mapping[str, str] = {
+    "decision": "dec",
+    "pitfall": "pit",
+    "meeting": "mtg",
+    "note": "note",
+}
+
+
+def brain_kind_short(kind: str) -> str:
+    """Short 3-4 char label for a brain note kind."""
+    return _BRAIN_KIND_SHORT.get(kind, kind[:4])
+
+
+def brain_meta_line(
+    kind: str, status: str, date: str, note_id: str, tags: Sequence[str] = ()
+) -> str:
+    """Header line above a brain note in the reader."""
+    parts = [kind, status, date, note_id]
+    if tags:
+        parts.append(", ".join(tags))
+    return " · ".join(p for p in parts if p)
+
+
+def brain_status_bar(scope: str, kind: str | None, query: str) -> str:
+    """Compact filter/scope indicator for the brain tab."""
+    parts = [f"scope: {scope or 'none'}"]
+    if kind:
+        parts.append(f"kind: {kind}")
+    if query.strip():
+        parts.append(f"query: {query.strip()!r}")
+    return " · ".join(parts)
+
+
 def help_key(key: str) -> str:
     """A Textual key name as the user types it: `slash` is `/`, `escape` is `esc`."""
     return _KEY_NAMES.get(key, key)

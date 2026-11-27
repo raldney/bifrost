@@ -8,13 +8,17 @@ A poll reads the event log after the last id seen and says which tabs the new ev
 those tabs are read again: one batch, one read.
 """
 
+import contextlib
+import os
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
+from bifrost import brain, brain_config, brain_git, brain_index, overview
 from bifrost import config as config_module
-from bifrost import overview
 from bifrost.errors import BifrostError
 
 EVENTS_SHOWN = 50
@@ -205,3 +209,91 @@ def read_body(project: overview.Project, path: str) -> BodyRead:
         return BodyRead(overview.read_document(project, path))
     except (BifrostError, OSError) as exc:
         return BodyRead(error=str(exc))
+
+
+@dataclass(frozen=True)
+class BrainRead:
+    notes: tuple[brain_index.Hit, ...] = ()
+    state: str = "ok"  # ok | unconfigured | missing | error
+    scope: str = ""
+    error: str | None = None
+
+
+def _brain_slug(project: overview.Project | None, cfg: brain_config.BrainConfig) -> str | None:
+    if project is None:
+        return None
+    if project.repo is not None:
+        try:
+            return brain.resolve_project(project.repo, cfg).slug
+        except BifrostError:
+            pass
+    return brain.sanitize_slug(project.name)
+
+
+def load_brain(
+    project: overview.Project | None,
+    *,
+    query: str = "",
+    kind: str | None = None,
+    all_projects: bool = False,
+    force_reindex: bool = False,
+) -> BrainRead:
+    try:
+        cfg = brain_config.load_config()
+        if cfg.vault_path is None:
+            return BrainRead((), "unconfigured", "")
+        vault = brain_config.check_vault_path(
+            cfg.vault_path, project.repo if project else None
+        )
+        if not vault.is_dir():
+            return BrainRead((), "missing", str(vault))
+        now_ts = time.time()
+        if force_reindex:
+            brain_index.reindex(vault, now_ts)
+        slug = None if all_projects else _brain_slug(project, cfg)
+        scope = "all" if all_projects else (slug or "all")
+        hits = brain_index.search(vault, brain_index.SearchQuery(query, slug, kind, 20), now_ts)
+        return BrainRead(tuple(hits), "ok", scope)
+    except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+        return BrainRead((), "error", "", str(exc))
+
+
+def create_brain_note(
+    project: overview.Project | None,
+    *,
+    kind: str,
+    title: str,
+    body: str,
+    tags: tuple[str, ...],
+) -> tuple[str, str]:
+    """Write a new brain note from the TUI; returns `(rel_path, commit_warning)`."""
+    draft = brain.NoteDraft(
+        kind=kind,
+        title=title,
+        body=body,
+        tags=tags,
+        author=os.environ.get("USER") or "human",
+        source="cli",
+    )
+    if project is not None and project.repo is not None:
+        res = brain.journal_note(project.repo, draft)
+        return res.path.as_posix(), res.commit_warning
+    cfg = brain_config.load_config()
+    if cfg.vault_path is None:
+        raise BifrostError("set [brain].vault_path in the user config", code="BRAIN_NOT_CONFIGURED")
+    vault = brain_config.check_vault_path(cfg.vault_path)
+    if not vault.is_dir():
+        raise BifrostError(f"vault directory does not exist: {vault}", code="BRAIN_VAULT_MISSING")
+    slug = brain.sanitize_slug(project.name) if project is not None else "inbox"
+    with brain_git.vault_lock(vault):
+        rel = brain.write_note(vault, slug, draft, now=datetime.now(UTC))
+        with contextlib.suppress(sqlite3.Error):
+            brain_index.with_index(
+                vault, lambda c: brain_index.record_note(c, vault, rel), time.time(), locked=True
+            )
+        if not cfg.auto_commit:
+            return rel.as_posix(), ""
+        hub = Path("projects") / slug / f"{slug}.md"
+        targets = brain_git.untracked(vault, [rel.as_posix(), hub.as_posix()])
+        _, warning = brain_git.commit_targets(vault, slug, draft.kind, draft.title, targets)
+        return rel.as_posix(), warning

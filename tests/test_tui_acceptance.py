@@ -212,4 +212,4 @@ def test_acceptance_6_the_tabs_fit_at_the_floor(world: dict[str, Path]) -> None:
     shown, labels = run(scenario)
 
     assert shown
-    assert len(labels) == 6  # every tab is still there at 60 columns
+    assert len(labels) == 7  # every tab is still there at 60 columns

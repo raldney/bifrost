@@ -46,12 +46,13 @@ from textual.widgets.data_table import RowKey
 from textual.widgets.option_list import Option
 from textual.worker import Worker, WorkerState
 
+from bifrost import brain, brain_index, core, overview
 from bifrost import config as config_module
-from bifrost import core, overview
 from bifrost.errors import BifrostError
 from bifrost.tui import actions, dialogs, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.actions import REPO_UNKNOWN, Done
+from bifrost.tui.brain_modal import NewNoteScreen
 from bifrost.tui.bridge import Bridge
 from bifrost.tui.dialogs import Field
 from bifrost.tui.screens import HelpScreen, PhaseScreen
@@ -64,7 +65,7 @@ STRIP_FROM = 100  # below this the event strip is hidden; the Events tab stays
 STRIP_PADDING = 2  # the strip's side padding, in cells
 AGE_TICK_SECONDS = 5.0  # relative ages refresh on this tick, from the rows already read
 TOO_SMALL = f"terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
-TABS = ("queue", "reviews", "agents", "memory", "events", "docs")
+TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain")
 TABLE_IDS = (
     "queue-table",
     "pending-table",
@@ -87,9 +88,14 @@ _WRITE_TAB: dict[str, str | None] = {
 }  # fmt: skip
 # Keys that belong to one tab without a write (for the help screen).
 _VIEW_TABS: dict[str, str] = {
-    "filter": "queue, docs", "clear_filter": "queue, docs",
-    "reload_docs": "docs", "jump_to_queue": "docs",
-}  # fmt: skip
+    "filter": "queue, docs, brain",
+    "clear_filter": "queue, docs, brain",
+    "reload_docs": "docs, brain",
+    "jump_to_queue": "docs",
+    "new_brain_note": "brain",
+    "toggle_brain_scope": "brain",
+    "cycle_brain_kind": "brain",
+}
 _DOCS_ACTIONS = frozenset({"reload_docs", "jump_to_queue"})  # run only on the Docs tab
 _DOC_TITLE_WIDTH = 30
 _CLAIM_TABS = frozenset({"queue", "reviews"})
@@ -120,8 +126,11 @@ class BifrostApp(App[None]):
         Binding("p", "toggle_picker", "projects"),
         Binding("slash", "filter", "filter"),
         Binding("escape", "clear_filter", "clear", show=False),
-        Binding("r", "reload_docs", "reload docs"),
+        Binding("r", "reload_docs", "reload"),
         Binding("f", "jump_to_queue", "to queue"),
+        Binding("n", "new_brain_note", "new note"),
+        Binding("v", "toggle_brain_scope", "all/proj"),
+        Binding("i", "cycle_brain_kind", "kind"),
         Binding("c", "claim", "claim"),
         Binding("g", "grant", "grant"),
         Binding("k", "ack", "ack"),
@@ -169,6 +178,11 @@ class BifrostApp(App[None]):
         self._docs_filter = ""
         self._doc_shown: overview.Doc | None = None
         self._body_error: str | None = None  # the shown document could not be read
+        self._brain: load.BrainRead | None = None
+        self._brain_filter = ""
+        self._brain_kind: str | None = None
+        self._brain_all = False
+        self._brain_shown: brain_index.Hit | None = None
         for theme in themes.build_textual_themes():
             self.register_theme(theme)
         self.theme = appearance.theme
@@ -236,6 +250,17 @@ class BifrostApp(App[None]):
                         with Vertical(id="docs-reader"):
                             yield Static("", id="docs-meta", classes="state")
                             yield MarkdownViewer(show_table_of_contents=False, id="docs-view")
+                with (
+                    TabPane(themes.label(self.theme, "brain"), id="brain"),
+                    Vertical(classes="pane", id="brain-pane"),
+                ):
+                    yield Static("", id="brain-state", classes="state")
+                    yield Input(placeholder="search vault (FTS5)", id="brain-filter")
+                    with Horizontal(id="brain-body"):
+                        yield DataTable(id="brain-table", cursor_type="row")
+                        with Vertical(id="brain-reader"):
+                            yield Static("", id="brain-meta", classes="state")
+                            yield MarkdownViewer(show_table_of_contents=False, id="brain-view")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
         yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
@@ -289,6 +314,11 @@ class BifrostApp(App[None]):
         if self._docs_active():
             self._show_docs_filter()
             return
+        if self._brain_active():
+            box = self.query_one("#brain-filter", Input)
+            box.display = True
+            box.focus()
+            return
         self.query_one(TabbedContent).active = "queue"
         box = self.query_one("#queue-filter", Input)
         box.display = True
@@ -299,6 +329,14 @@ class BifrostApp(App[None]):
             self._clear_docs_filter()
             self._render_docs()
             self._docs_tree().focus()
+            return
+        if self._brain_active() and self.query_one("#brain-filter", Input).display:
+            box = self.query_one("#brain-filter", Input)
+            box.value = ""
+            box.display = False
+            self._brain_filter = ""
+            self._load_brain()
+            self._table("#brain-table").focus()
             return
         box = self.query_one("#queue-filter", Input)
         if not box.display:
@@ -318,6 +356,9 @@ class BifrostApp(App[None]):
         if event.input.id == "docs-filter" and event.value != self._docs_filter:
             self._docs_filter = event.value
             self._render_docs()
+        if event.input.id == "brain-filter" and event.value != self._brain_filter:
+            self._brain_filter = event.value
+            self._load_brain()
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         self._select(None if event.option_id is None else str(event.option_id))
@@ -333,6 +374,8 @@ class BifrostApp(App[None]):
             self._table("#queue-table").focus()
         if event.input.id == "docs-filter":
             self._docs_tree().focus()
+        if event.input.id == "brain-filter":
+            self._table("#brain-table").focus()
 
     @on(DataTable.RowSelected, "#queue-table")
     def _open_queue_phase(self, event: DataTable.RowSelected) -> None:
@@ -555,6 +598,7 @@ class BifrostApp(App[None]):
         self._table("#agents-table").add_columns("AGENT", "CLIENT", "AGE", "HOLDS")
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
+        self._table("#brain-table").add_columns("KIND", "TITLE")
         self._docs_tree().show_root = False
 
     def _setup_verdict_columns(self) -> None:
@@ -1226,11 +1270,173 @@ class BifrostApp(App[None]):
         self._refresh_docs_state()
         if self._docs_active():
             self._load_docs()
+        self._reset_brain()
+
+    def _brain_active(self) -> bool:
+        return self._active_tab() == "brain"
+
+    def _reset_brain(self) -> None:
+        self._brain = None
+        self._brain_shown = None
+        self._brain_filter = ""
+        box = self.query_one("#brain-filter", Input)
+        box.value = ""
+        box.display = False
+        self._table("#brain-table").clear()
+        self.query_one("#brain-meta", Static).update(Text(""))
+        self.query_one("#brain-view", MarkdownViewer).document.update("")
+        self._refresh_brain_state()
+        if self._brain_active():
+            self._load_brain()
 
     @on(TabbedContent.TabActivated, "#tabs")
     def _tab_activated(self, event: TabbedContent.TabActivated) -> None:
         if event.pane.id == "docs" and self._docs is None:
             self._load_docs()
+        if event.pane.id == "brain" and self._brain is None:
+            self._load_brain()
+
+    def _load_brain(self, *, force_reindex: bool = False) -> None:
+        project = self.selected
+        generation = self._generation
+        query = self._brain_filter
+        kind = self._brain_kind
+        all_projects = self._brain_all
+        self.run_worker(
+            lambda: self._read_brain(project, generation, query, kind, all_projects, force_reindex),
+            thread=True, group="brain", exclusive=True, exit_on_error=False,
+        )  # fmt: skip
+
+    def _read_brain(  # noqa: PLR0913
+        self,
+        project: overview.Project | None,
+        generation: int,
+        query: str,
+        kind: str | None,
+        all_projects: bool,
+        force_reindex: bool,
+    ) -> None:
+        read = load.load_brain(
+            project, query=query, kind=kind, all_projects=all_projects, force_reindex=force_reindex
+        )
+        self._post(self._show_brain, generation, read)
+
+    def _show_brain(self, generation: int, read: load.BrainRead) -> None:
+        if generation != self._generation:
+            return
+        self._brain = read
+        self._render_brain()
+
+    def _render_brain(self) -> None:
+        table = self._table("#brain-table")
+        table.clear()
+        read = self._brain
+        if read is None or read.state != "ok":
+            self._brain_shown = None
+            self.query_one("#brain-meta", Static).update(Text(""))
+            self.query_one("#brain-view", MarkdownViewer).document.update("")
+            self._refresh_brain_state()
+            return
+        for hit in read.notes:
+            tag = "[superseded] " if hit.status == "superseded" else ""
+            title = fmt.clip(
+                f"{tag}{hit.title}", _DOC_TITLE_WIDTH, ascii_only=self._appearance.ascii_only
+            )
+            table.add_row(Text(fmt.brain_kind_short(hit.kind)), Text(title), key=hit.path)
+        if read.notes:
+            self._show_brain_note(read.notes[0])
+        else:
+            self._brain_shown = None
+            self.query_one("#brain-meta", Static).update(Text(""))
+            self.query_one("#brain-view", MarkdownViewer).document.update("")
+        self._refresh_brain_state()
+
+    def _refresh_brain_state(self) -> None:
+        read = self._brain
+        if read is None:
+            text, error = LOADING, False
+        elif read.state == "unconfigured":
+            text, error = "brain not configured: run `bifrost brain init <vault_path>`", False
+        elif read.state == "missing":
+            text, error = f"vault directory missing: {read.scope}", True
+        elif read.state == "error":
+            text, error = f"error: {read.error}", True
+        elif not read.notes:
+            bar = fmt.brain_status_bar(read.scope, self._brain_kind, self._brain_filter)
+            text, error = f"no notes ({bar}); press `n` to create one", False
+        else:
+            bar = fmt.brain_status_bar(read.scope, self._brain_kind, self._brain_filter)
+            text, error = bar, False
+        self._set_state("brain", text, error=error)
+
+    @on(DataTable.RowHighlighted, "#brain-table")
+    @on(DataTable.RowSelected, "#brain-table")
+    def _select_brain_row(self, event: DataTable.RowHighlighted | DataTable.RowSelected) -> None:
+        if self._brain is None or event.row_key.value is None:
+            return
+        key = str(event.row_key.value)
+        hit = next((h for h in self._brain.notes if h.path == key), None)
+        if hit is not None:
+            self._show_brain_note(hit)
+
+    def _show_brain_note(self, hit: brain_index.Hit) -> None:
+        self._brain_shown = hit
+        meta = fmt.brain_meta_line(hit.kind, hit.status, hit.date, hit.id, hit.tags)
+        self.query_one("#brain-meta", Static).update(Text(meta))
+        self.query_one("#brain-view", MarkdownViewer).document.update(
+            f"# {hit.title}\n\n{hit.body}\n"
+        )
+
+    def action_new_brain_note(self) -> None:
+        if not self._brain_active():
+            return
+        label = self.selected.name if self.selected is not None else "inbox"
+        self.push_screen(NewNoteScreen(label), self._on_new_brain_note)
+
+    def _on_new_brain_note(self, values: dict[str, str] | None) -> None:
+        if values is None:
+            return
+        project = self.selected
+        tags = tuple(t.strip() for t in values["tags"].split(",") if t.strip())
+        self.run_worker(
+            lambda: self._write_brain_note(
+                project, values["kind"], values["title"], values["body"], tags
+            ),
+            thread=True, group="brain-write", exclusive=True, exit_on_error=False,
+        )  # fmt: skip
+
+    def _write_brain_note(
+        self,
+        project: overview.Project | None,
+        kind: str,
+        title: str,
+        body: str,
+        tags: tuple[str, ...],
+    ) -> None:
+        try:
+            rel, warning = load.create_brain_note(
+                project, kind=kind, title=title, body=body, tags=tags
+            )
+        except BifrostError as exc:
+            self._post(self.notify, str(exc), severity="error")
+            return
+        msg = f"Saved {rel}" + (f" ({warning})" if warning else "")
+        self._post(self.notify, msg)
+        self._post(self._load_brain)
+
+    def action_toggle_brain_scope(self) -> None:
+        if not self._brain_active():
+            return
+        self._brain_all = not self._brain_all
+        self._load_brain()
+
+    def action_cycle_brain_kind(self) -> None:
+        if not self._brain_active():
+            return
+        order: tuple[str | None, ...] = (None, *brain.KINDS)
+        idx = order.index(self._brain_kind) if self._brain_kind in order else 0
+        self._brain_kind = order[(idx + 1) % len(order)]
+        self._load_brain()
 
     def _load_docs(self, phase_id: str | None = None) -> None:
         project = self.selected
@@ -1347,6 +1553,8 @@ class BifrostApp(App[None]):
     def action_reload_docs(self) -> None:
         if self._docs_active() and self.selected is not None:
             self._load_docs()
+        elif self._brain_active():
+            self._load_brain(force_reindex=True)
 
     def action_jump_to_queue(self) -> None:
         if not self._docs_active():

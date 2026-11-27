@@ -31,6 +31,7 @@ def test_each_panel_has_one_elder_futhark_rune():
         "memory": "\u16df",  # ᛟ
         "events": "\u16b7",  # gebo
         "docs": "\u16a8",  # ᚨ ansuz
+        "brain": "\u16d7",  # ᛗ mannaz
     }
 
 

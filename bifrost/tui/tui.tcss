@@ -54,7 +54,8 @@ Screen {
 }
 
 #queue-filter,
-#docs-filter {
+#docs-filter,
+#brain-filter {
     display: none;
     margin: 0 1;
 }
@@ -90,6 +91,41 @@ Screen.-narrow #docs-body {
 }
 
 Screen.-narrow #docs-tree {
+    width: 1fr;
+    height: 6;
+    border-right: none;
+    border-bottom: solid $primary;
+}
+
+#brain-body {
+    height: 1fr;
+}
+
+#brain-table {
+    width: 38;
+    height: 1fr;
+    border-right: solid $primary;
+}
+
+#brain-reader {
+    width: 1fr;
+    height: 1fr;
+}
+
+#brain-meta {
+    height: auto;
+    color: $text-muted;
+}
+
+#brain-view {
+    height: 1fr;
+}
+
+Screen.-narrow #brain-body {
+    layout: vertical;
+}
+
+Screen.-narrow #brain-table {
     width: 1fr;
     height: 6;
     border-right: none;
@@ -173,7 +209,8 @@ Screen.-frames .pane {
 }
 
 Screen.-frames #queue-filter,
-Screen.-frames #docs-filter {
+Screen.-frames #docs-filter,
+Screen.-frames #brain-filter {
     border: none;
     height: 1;
     background: $surface;
