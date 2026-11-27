@@ -88,8 +88,13 @@ async def wait_until(pilot: Pilot[None], predicate: Callable[[], bool], steps: i
 
 
 def row_keys(app: BifrostApp, selector: str) -> list[str]:
+    """The keys of the rows that are phases; the queue's group headers are left out."""
     table = app.query_one(selector, DataTable)
-    return [str(row.key.value) for row in table.ordered_rows]
+    return [
+        str(row.key.value)
+        for row in table.ordered_rows
+        if not str(row.key.value).startswith("\x00")
+    ]
 
 
 def current_key(app: BifrostApp, selector: str) -> str:
@@ -134,7 +139,8 @@ def test_the_cursor_stays_on_the_same_phase_across_a_reload(tmp_path: Path):
         app = make_live_app(tmp_path)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
-            app.query_one("#queue-table", DataTable).move_cursor(row=1)
+            table = app.query_one("#queue-table", DataTable)
+            table.move_cursor(row=table.get_row_index("p-002"))
             add_phase(db, "p-000")  # sorts first: the same phase moves down one row
             connect(db, "claude-1")
             await app.poll_now()

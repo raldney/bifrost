@@ -13,6 +13,8 @@
   <a href="#2-installation">Install</a> ·
   <a href="#6-one-phase-end-to-end">One phase, end to end</a> ·
   <a href="#8-reference">Reference</a> ·
+  <a href="#94-second-brain-bifrost-brain">Second Brain</a> ·
+  <a href="#13-terminal-ui">Terminal UI</a> ·
   <a href="SECURITY.md">Security</a> ·
   <a href="docs/migrating-from-ponte.md">Migrating from <code>ponte</code></a>
 </p>
@@ -47,6 +49,8 @@ The names below are a mnemonic, not new commands. Every command and field in thi
 | **The Thing**, the assembly that judges | the reviewer's verdict: `approved`, `changes_requested`, `blocked`, `merged` |
 | **Gjallarhorn**, the horn that warns | `bifrost watch --notify` and `bifrost wait` |
 | **Runestones**, what outlasts a lifetime | durable memory in `.bifrost/memory.jsonl` (`remember`, `prime`) |
+| **Mímir**, keeper of the well of wisdom | private Second Brain vault in Markdown (`journal`, `recall`, `bifrost brain`) |
+| **Yggdrasil**, the tree linking all realms | multi-project Dashboard tab in `bifrost tui` (`d` / `v`) |
 
 ## Contents
 
@@ -368,6 +372,10 @@ registration **disabled** by an untrusted folder (Gemini CLI) shows up too.
 Each agent needs **its own** registration with a **different `BIFROST_AGENT`**: the id is how bifrost knows
 who claimed a phase and who may review it.
 
+> [!TIP]
+> Ready-to-copy agent prompts and doc templates live in [examples/agents/](examples/agents/):
+> `implementer.md`, `reviewer.md`, `orchestrator.md`, `_comum.md`, and `unit-template.md`.
+
 ### 4.2 By hand
 
 <details>
@@ -675,6 +683,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `whoami` | everyone | Agent, repo, code version, exposed tools, and whether the server is stale. |
 | `wait_for(what, timeout_s)` | everyone | Waits up to 25 s for `inbox`, `queue` or `reviews`; repeat while `found` is false. |
 | `remember(fact, tag)` / `prime()` | everyone | Durable memory (see [9.3](#93-durable-memory-remember-and-prime)). |
+| `journal(...)` / `recall(...)` | everyone | Private Second Brain vault (see [9.4](#94-second-brain-bifrost-brain)). |
 | `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
 
 Also: the prompt `prime`, and the read-only resources `bifrost://status`, `bifrost://queue` (the queue
@@ -735,9 +744,10 @@ repository of the current directory (also from inside a worktree).
 |---|---|
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
-| Follow | `status` · `pending` · `agents` · `stats` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
+| Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
 | Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
+| Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
 ### 8.4 Heimdall's guards
 
@@ -764,7 +774,11 @@ bifrost/merge.py   native merge
 bifrost/plan.py     plan sync: units and specs into the queue, state into the plan table
 bifrost/guard.py    pre-commit guard and hook installer
 bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guards
-bifrost/migrate.py    migration from the old name (ponte)
+bifrost/migrate.py   migration from the old name (ponte)
+bifrost/overview.py  read-only queries for the TUI and status views
+bifrost/brain*.py    Second Brain vault, FTS5 index, secret guard, git lock
+bifrost/tui/         Textual TUI (app, dash, format, load, norse, themes, brain_modal)
+examples/agents/     ready-to-copy prompts & templates (implementer, reviewer, orchestrator, _comum)
 bin/                 bifrost and bifrost-server launchers
 tests/               real git, the CLI, and the server over stdio with an MCP client
 ```
@@ -1056,8 +1070,9 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   caveat applies to both: they stop an agent that calls the CLI from a shell with no terminal, not a process that
   already runs as your user. For a real guarantee, run agents in a sandbox without access to
   `~/.local/state/bifrost` and the CLI, or approve from another system user.
-- **No release or reassign.** A phase `IN_REVIEW`, `CHANGES_REQUESTED` or `BLOCKED` does not expire; today the
-  implementer resolves it with a new `request_review`, or the database is reset.
+- **No automatic expiry in review or blocked.** A phase `IN_REVIEW`, `CHANGES_REQUESTED` or `BLOCKED` does not
+  expire automatically; today the implementer resolves it with a new `request_review`, or the owner hands it
+  to another agent with `bifrost reassign <phase> <agent>` (allowed outside open/approved reviews).
 - **The owner sets the pace.** `APPROVED` phases keep their agent slot, and merges go one at a time at a
   terminal. There is no merge queue and no batch merge.
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle
@@ -1073,7 +1088,8 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
 *Watch the realms from one window.*
 
 `bifrost tui` opens a full-screen app over every bifrost project on this machine: the phase queue, the reviews
-waiting and their verdicts, the agents connected, the durable memory and the event log. The owner can act from
+waiting and their verdicts, the agents connected, the durable memory, the event log, the repository docs,
+the Second Brain vault, and the Dashboard. The owner can act from
 it: claim a review, grant returns, acknowledge a verdict, sync the plan, and merge or abandon a phase. Reads
 never create a file or a directory; writes go through the same core functions as the CLI, and only for a project
 that already has a database.
@@ -1106,9 +1122,15 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | Key | Tab | What it does |
 |---|---|---|
 | `enter` | queue, reviews | open the phase: its card, blockers, touches and last review (`esc` returns) |
-| `/` | queue, docs | filter the queue by id, title or lane; the docs tree by title or path (`esc` clears) |
+| `/` | queue, docs, brain | filter the queue by id, title or lane; the docs tree by title or path; FTS5 search in brain (`esc` clears) |
+| `h` | queue | show or hide the history: merged, dropped and abandoned phases (hidden by default) |
+| `d` | any | jump to the Dashboard tab |
+| `v` | brain, dash | toggle scope between the current project and all projects |
+| `n` | brain | open the modal to create a new vault note |
+| `i` | brain | cycle note kind filter (`all`, `decision`, `pitfall`, `meeting`, `note`) |
 | `enter` | docs | show the selected document; after a filter, `enter` hands the keys back to the tree |
-| `r` | docs | read the documents again from the repository (they are files, not events) |
+| `enter` | dash | jump directly to the selected review, queue phase, or project |
+| `r` | docs, brain, dash | reload docs, reindex the brain vault, or reload dash stats and multi-project pulse |
 | `f` | docs | jump to the unit's phase in the queue (a unit with a phase id only) |
 | `o` | phase | open the phase's document in the Docs tab (`esc` closes the phase first) |
 | `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
@@ -1125,6 +1147,26 @@ cannot be read shows `disconnected` and the app keeps retrying.
 Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
 (for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
 only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
+
+### The queue: groups of next action
+
+The queue lists the phases in groups, in the order of what needs doing next. Each group has a header row with
+its count (`review · 3`); a header row is not a phase, so `m`, `a`, `g` and `enter` on it say so and do nothing.
+
+1. **approved**: waiting for the owner's merge; the oldest approval first.
+2. **review**: in review or with changes requested; the oldest request first.
+3. **working**: a phase an agent started; the oldest start first.
+4. **ready**: no pending blocker; by priority, then by how many live phases it unblocks (directly or through
+   others), then by id.
+5. **blocked**: waits for a pending blocker, or its last verdict is `blocked`; the fewest pending blockers
+   first, then by priority, then by id.
+6. **merged**, then **dropped/abandoned**: hidden. The header says `(h to show)`; `h` shows them, and then
+   `(h to hide)`. Within them, the merged phases are the most recent first.
+
+A filter (`/`) keeps the groups: a group with no match is left out, and the order of the rest does not change.
+The cursor stays on its phase across a reload and across `h`. Pending blockers and unblocked counts come from
+the whole queue, so a filter cannot change them. A phase whose status is not one of the core's is shown in a
+last group, `other`, and never hides the rest of the queue.
 
 ### Docs tab
 
@@ -1145,6 +1187,26 @@ only tab that reads files, not the database, and it writes nothing: no file, no 
 - **Narrow terminals.** Below 80 columns the tree is a short strip above the text; every row stays reachable.
 - **Theme.** `nordic` labels it `Eddas · docs` with the rune ᚨ (ansuz, the spoken and written word: the Eddas are
   lore set down in writing); `neutral` labels it `Docs` with no rune.
+
+### Brain tab
+
+The Brain tab browses your private [Second Brain](#94-second-brain-bifrost-brain) vault without leaving the TUI:
+FTS5 search (`/`), kind cycling (`i`), project vs. all-projects scope (`v`), full reindex (`r`), and a modal
+to create new notes (`n`). `nordic` labels it `Mimir · brain` with the rune `ᛗ`; `neutral` labels it `Brain`.
+
+### Dashboard tab
+
+The Dashboard tab answers *"what needs my attention right now?"* in one screen (`d` jumps to it from any tab):
+
+- **KPI strip**: progress bar (`merged/alive`), pending reviews, approved merges, blocked phases, online
+  agents, durable memory count, and 7-day Second Brain note count.
+- **Needs Attention**: actionable items sorted by urgency (`REVIEW` critical → `REVIEW` → `MERGE` → `CHANGES`
+  → `BLOCKED` / `ABANDONED`). `enter` jumps straight to the corresponding review or queue phase.
+- **Agents & Stats**: live sessions combined with read-only `core.stats` (`MRG`, `RET/P`, `BLK`).
+- **Multi-project pulse (`v`)**: switches between the selected project and all initialized projects on the
+  machine; `enter` selects that project and opens its queue.
+- **Layout & theme**: 2 columns from 100 columns wide, stacked below 100, and compact on the `60×16` floor.
+  `nordic` labels it `Yggdrasil · dash` with the rune `ᛇ`; `neutral` labels it `Dash`.
 
 ### Themes
 
@@ -1173,7 +1235,8 @@ lost when it is off.
 - **Header**: from 80 columns, a rune band flanks the title: `ᚠᚢᚦᚨᚱᚲ ᛒ bifrost ᚲᚱᚨᚦᚢᚠ`. Below 80, `ᛒ bifrost`.
 - **Panels**: a double border around the projects list and around each tab's content, with a rune before each
   border title: projects ᚱ (raidho, the road), queue ᚾ (naudiz, need), reviews ᛏ (tiwaz, judgement), agents
-  ᛉ (algiz, the watch), memory ᛟ (othala, what is kept), events ᚷ (gebo, the exchange). The frames need 80×20;
+  ᛉ (algiz, the watch), memory ᛟ (othala, what is kept), events ᚷ (gebo, the exchange), docs ᚨ (ansuz, the word),
+  brain ᛗ (mannaz, memory/mind), dash ᛇ (eihwaz, Yggdrasil). The frames need 80×20;
   below that the panels keep their thin borders.
 - **Heimdall's watch**: the header counts the connected agents: `ᛉ 3 watching`. `neutral` says `3 agents`.
 - **Gjallarhorn**: when a poll brings a review that was not waiting, or a phase that just merged, the bar
@@ -1225,9 +1288,9 @@ characters are cut by display width in the unit tests; they are not checked in a
 *Forge new runes.*
 
 ```bash
-uv sync --extra server
-uv run --extra server pytest -q                       # every test, including the server over stdio
-uv run ruff check . && uv run ruff format --check . && uv run pyright
+uv sync --all-extras
+uv run --all-extras python -m pytest -n auto -q     # every test, including TUI snapshots & MCP stdio
+uv run ruff check bifrost tests && uv run --all-extras python -m pyright
 ```
 
 Python 3.14. The core (`bifrost/core.py`) has no dependencies; only `bifrost/server.py` uses the `mcp==2.3.0`
@@ -1239,7 +1302,7 @@ Quirks of SDK 2.x:
 - An ordinary exception in a tool reaches the client only as "Error executing tool …". That is why
   `server._state` turns `BifrostError` into `ToolError`, which the SDK forwards with its text.
 
-Possible next steps: release and reassign, a merge queue, batch merge, branch stacking, active delivery of
+Possible next steps: a merge queue, batch merge, branch stacking, active delivery of
 verdicts into agent sessions.
 
 <p align="center"><sub>ᛒ ᛁ ᚠ ᚱ ᛟ ᛊ ᛏ</sub></p>

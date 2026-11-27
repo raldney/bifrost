@@ -69,10 +69,11 @@ def test_acceptance_2_queue_reviews_and_agents_match_the_cli(
     async def scenario() -> tuple[list[list[str]], list[list[str]], list[list[str]]]:
         app = make_app(world["alpha"].parents[2], project="alpha")
         async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.press("h")  # the CLI lists merged phases too: show the history
             await app.workers.wait_for_complete()
             await pilot.pause()
             return (
-                rows_of(app, "#queue-table"),
+                [r for r in rows_of(app, "#queue-table") if r[1]],  # phase rows, not headers
                 rows_of(app, "#pending-table"),
                 rows_of(app, "#agents-table"),
             )
@@ -212,4 +213,4 @@ def test_acceptance_6_the_tabs_fit_at_the_floor(world: dict[str, Path]) -> None:
     shown, labels = run(scenario)
 
     assert shown
-    assert len(labels) == 7  # every tab is still there at 60 columns
+    assert len(labels) == 8  # every tab is still there at 60 columns

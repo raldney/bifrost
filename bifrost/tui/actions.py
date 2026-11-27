@@ -40,6 +40,7 @@ NO_REVIEW = "no review is waiting for a reviewer"
 NO_VERDICT = "no verdict to acknowledge"
 NO_PHASE = "no phase in the queue to grant on"
 NO_PHASE_TO_MERGE = "no phase selected in the queue"
+GROUP_HEADER = "this row is a group header: move the cursor to a phase"
 BUSY = "a change is already running; wait for it to finish"
 _COUNT = re.compile(r"[0-9]+")
 _CLAIM_HOURS = core.CLAIM_REVIEW_S // 3600

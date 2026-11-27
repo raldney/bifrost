@@ -1,0 +1,172 @@
+"""Pure formatting and aggregation for the Dashboard tab. No Textual import, no I/O."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from bifrost.overview import AgentSession, AgentStat, PendingReview, QueueItem
+from bifrost.tui import format as fmt
+from bifrost.tui import themes
+
+
+@dataclass(frozen=True)
+class AttentionItem:
+    kind: str  # REVIEW, MERGE, CHANGES, BLOCKED, ABANDONED
+    ref: str
+    detail: str
+    target_tab: str
+    target_id: str
+    project_slug: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectPulse:
+    slug: str
+    name: str
+    has_db: bool
+    merged: int
+    alive: int
+    pending: int
+    approved: int
+    blocked: int
+    online: int
+    last_event_age: str
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class DashKpis:
+    merged: int
+    alive: int
+    pct: int
+    pending: int
+    approved: int
+    blocked: int
+    online: int
+    memory_count: int
+    brain_recent: int | None
+
+
+def compute_kpis(
+    queue: Sequence[QueueItem],
+    pending: Sequence[PendingReview],
+    agents: Sequence[AgentSession],
+    memory_count: int,
+    brain_recent: int | None,
+) -> DashKpis:
+    """Compute high-signal KPIs from in-memory tab data."""
+    alive = sum(1 for item in queue if themes.phase_status_key(item.status) != "dropped")
+    merged = sum(1 for item in queue if themes.phase_status_key(item.status) == "merged")
+    pct = merged * 100 // alive if alive > 0 else 0
+    approved = sum(1 for item in queue if item.status == "APPROVED")
+    blocked = sum(1 for item in queue if item.status in ("BLOCKED", "CHANGES_REQUESTED"))
+    return DashKpis(
+        merged=merged,
+        alive=alive,
+        pct=pct,
+        pending=len(pending),
+        approved=approved,
+        blocked=blocked,
+        online=len(agents),
+        memory_count=memory_count,
+        brain_recent=brain_recent,
+    )
+
+
+def progress_bar(merged: int, alive: int, width: int = 12, *, ascii_only: bool) -> str:
+    """Progress bar always paired with numeric `merged/alive pct%`."""
+    pct = merged * 100 // alive if alive > 0 else 0
+    filled = width * min(max(merged, 0), alive) // alive if alive > 0 else 0
+    fill_char = "#" if ascii_only else "█"
+    empty_char = "-" if ascii_only else "░"
+    bar = fill_char * filled + empty_char * (width - filled)
+    return f"[{bar}] {merged}/{alive} {pct}%"
+
+
+def format_kpi_strip(kpis: DashKpis, *, scope: str, wide: bool, ascii_only: bool) -> str:
+    """Compact 1-2 line KPI strip for wide (>=100) or narrow (<100) terminals."""
+    bar = progress_bar(kpis.merged, kpis.alive, width=12 if wide else 8, ascii_only=ascii_only)
+    if not wide:
+        return (
+            f"{bar}  Pend:{kpis.pending}  Appr:{kpis.approved}  "
+            f"Blk:{kpis.blocked}  On:{kpis.online}  ({scope}, v:toggle)"
+        )
+    brain_part = f"   Brain: {kpis.brain_recent} (7d)" if kpis.brain_recent is not None else ""
+    line1 = (
+        f"Progress {bar}   Pending {kpis.pending}   Approved {kpis.approved}   "
+        f"Blocked {kpis.blocked}   Online {kpis.online}"
+    )
+    line2 = f"Memory {kpis.memory_count} facts{brain_part}   Scope: {scope} (v: all/proj)"
+    return f"{line1}\n{line2}"
+
+
+def _crit_rank(criticality: str) -> int:
+    low = criticality.lower()
+    if low == "critical":
+        return 0
+    if low == "high":
+        return 1
+    return 2
+
+
+def build_attention(
+    queue: Sequence[QueueItem],
+    pending: Sequence[PendingReview],
+    *,
+    ascii_only: bool,
+) -> tuple[AttentionItem, ...]:
+    """Actionable items ordered by urgency: pending reviews -> approved -> changes -> blocked."""
+    items: list[AttentionItem] = []
+    for r in sorted(pending, key=lambda x: (_crit_rank(x.criticality), x.review)):
+        crit = f" ({r.criticality})" if r.criticality else ""
+        detail = fmt.clip(f"{r.phase} {r.title}{crit}", 34, ascii_only=ascii_only)
+        items.append(AttentionItem("REVIEW", f"#{r.review}", detail, "reviews", f"p{r.review}"))
+    for p in queue:
+        if p.status == "APPROVED":
+            detail = fmt.clip(f"{p.title} (approved)", 34, ascii_only=ascii_only)
+            items.append(AttentionItem("MERGE", p.id, detail, "queue", p.id))
+    for p in queue:
+        if p.status == "CHANGES_REQUESTED":
+            detail = fmt.clip(f"{p.title} (changes)", 34, ascii_only=ascii_only)
+            items.append(AttentionItem("CHANGES", p.id, detail, "queue", p.id))
+    for p in queue:
+        if p.status in ("BLOCKED", "ABANDONED"):
+            kind = "BLOCKED" if p.status == "BLOCKED" else "ABANDONED"
+            detail = fmt.clip(p.title, 34, ascii_only=ascii_only)
+            items.append(AttentionItem(kind, p.id, detail, "queue", p.id))
+    return tuple(items)
+
+
+def merge_agent_rows(
+    agents: Sequence[AgentSession],
+    stats: Sequence[AgentStat],
+    now: float,
+    *,
+    ascii_only: bool,
+) -> tuple[tuple[str, str, str, str, str], ...]:
+    """Combine live agent sessions with historical stats into (AGENT, ON, MRG, RET/P, BLK)."""
+    live = {a.agent: fmt.humanize_age(max(0.0, now - a.last_seen)) for a in agents}
+    by_name = {s.agent: s for s in stats}
+    names = sorted(set(live) | set(by_name), key=lambda n: (n not in live, n))
+    dash = "-" if ascii_only else "—"
+    rows: list[tuple[str, str, str, str, str]] = []
+    for name in names:
+        on = live.get(name, dash)
+        st = by_name.get(name)
+        if st is None:
+            rows.append((name, on, "0", "0.00", "0"))
+        else:
+            rows.append((name, on, str(st.merged), f"{st.returns_per_phase:.2f}", str(st.blockers)))
+    return tuple(rows)
+
+
+def sort_project_pulses(pulses: Sequence[ProjectPulse]) -> tuple[ProjectPulse, ...]:
+    """Operational projects only (`has_db=True`), sorted by urgency then online count."""
+    active = [p for p in pulses if p.has_db]
+    return tuple(
+        sorted(
+            active,
+            key=lambda p: (-(p.pending + p.approved + p.blocked), -p.online, p.slug),
+        )
+    )

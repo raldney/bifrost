@@ -31,6 +31,7 @@ RUNES: Mapping[str, str] = {
     "events": "\u16b7",
     "docs": "ᚨ",
     "brain": "ᛗ",
+    "dash": "ᛇ",
 }
 # The header band: fehu to kaunan. Reversed on the right it closes the ornament.
 BAND_RUNES = "ᚠᚢᚦᚨᚱᚲ"

@@ -33,7 +33,7 @@ import re
 import sqlite3
 import tomllib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, TypeIs
@@ -83,6 +83,28 @@ class QueueItem:
     status: str
     agent: str | None
     branch: str
+
+
+@dataclass(frozen=True)
+class Stamp:
+    """One event of a phase: when it happened, and the review it concerns (when it has one)."""
+
+    ts: float
+    review: int | None = None
+    verdict: str | None = None
+
+
+@dataclass(frozen=True)
+class QueueFacts:
+    """What the queue's order reads beyond the rows (`format.order_queue`). The newest event of
+    each kind per phase (and per review, for decisions), and the blocking edges as (blocker,
+    blocked). Empty where the database has no such table: the order then falls back to ids."""
+
+    requested: dict[str, Stamp] = field(default_factory=dict[str, Stamp])  # latest request
+    decided: dict[tuple[str, int], Stamp] = field(default_factory=dict[tuple[str, int], Stamp])
+    started: dict[str, Stamp] = field(default_factory=dict[str, Stamp])
+    merge_confirmed: dict[str, Stamp] = field(default_factory=dict[str, Stamp])
+    blocks: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -320,6 +342,111 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
             )
             for row in rows
         ]  # fmt: skip
+    finally:
+        con.close()
+
+
+# The newest event per phase and kind, and per phase and review for decisions: one scan of the log.
+_FACT_ROWS_SQL = """
+SELECT e.ref, e.kind, e.ts, json_extract(e.data, '$.review') AS review,
+       json_extract(e.data, '$.verdict') AS verdict
+FROM events e WHERE e.id IN (
+    SELECT MAX(id) FROM events WHERE kind IN ('phase_started', 'merge_confirmed')
+        GROUP BY ref, kind
+    UNION
+    SELECT MAX(id) FROM events WHERE kind = 'review_requested' GROUP BY ref
+    UNION
+    SELECT MAX(id) FROM events WHERE kind = 'review_decided'
+        GROUP BY ref, json_extract(data, '$.review')
+)
+"""
+
+
+def queue_facts(project: Project) -> QueueFacts:
+    """The facts behind the queue's order: two read-only queries (the newest events, the edges).
+    Nothing is written; a database without the tables gives the empty facts."""
+    if not project.has_db:
+        return QueueFacts()
+    con = open_read_only(project.db)
+    try:
+        facts = _event_facts(con) if _has(con, "events", _EVENT_COLUMNS) else QueueFacts()
+        if _has(con, "edges", {"from_id", "to_id", "relation"}):
+            edges = con.execute(
+                "SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY from_id, to_id"
+            ).fetchall()
+            facts = replace(facts, blocks=tuple((str(e[0]), str(e[1])) for e in edges))
+    finally:
+        con.close()
+    return facts
+
+
+def _event_facts(con: sqlite3.Connection) -> QueueFacts:
+    requested: dict[str, Stamp] = {}
+    decided: dict[tuple[str, int], Stamp] = {}
+    started: dict[str, Stamp] = {}
+    confirmed: dict[str, Stamp] = {}
+    for row in con.execute(_FACT_ROWS_SQL):
+        if row["ref"] is None:
+            continue
+        phase, kind = str(row["ref"]), str(row["kind"])
+        stamp = Stamp(
+            ts=float(row["ts"]),
+            review=None if row["review"] is None else int(row["review"]),
+            verdict=None if row["verdict"] is None else str(row["verdict"]),
+        )  # fmt: skip
+        if kind == "review_requested":
+            requested[phase] = stamp
+        elif kind == "phase_started":
+            started[phase] = stamp
+        elif kind == "merge_confirmed":
+            confirmed[phase] = stamp
+        elif kind == "review_decided" and stamp.review is not None:
+            decided[(phase, stamp.review)] = stamp
+    return QueueFacts(requested=requested, decided=decided, started=started,
+                      merge_confirmed=confirmed)  # fmt: skip
+
+
+@dataclass(frozen=True)
+class AgentStat:
+    agent: str
+    phases: int
+    merged: int
+    reviews: int
+    approved: int
+    returned: int
+    blocked: int
+    returns_per_phase: float
+    blockers: int
+    majors: int
+
+
+def agent_stats(project: Project) -> tuple[AgentStat, ...]:
+    """Per-agent stats (`core.stats`) in read-only mode. Empty when uninitialized."""
+    if not project.has_db:
+        return ()
+    con = open_read_only(project.db)
+    try:
+        has_cols = _has(con, "reviews", {"phase_id", "implemented_by", "verdict"}) and _has(
+            con, "phases", {"id", "merged_sha"}
+        )
+        if not has_cols:
+            return ()
+        raw = core.stats(con)
+        return tuple(
+            AgentStat(
+                agent=name,
+                phases=int(row["phases"]),
+                merged=int(row["merged"]),
+                reviews=int(row["reviews"]),
+                approved=int(row["approved"]),
+                returned=int(row["returned"]),
+                blocked=int(row["blocked"]),
+                returns_per_phase=float(row["returns_per_phase"]),
+                blockers=int(row["findings"]["BLOCKER"]),
+                majors=int(row["findings"]["MAJOR"]),
+            )
+            for name, row in raw.items()
+        )
     finally:
         con.close()
 

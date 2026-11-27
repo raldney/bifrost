@@ -132,6 +132,49 @@ Screen.-narrow #brain-table {
     border-bottom: solid $primary;
 }
 
+/* The Dash tab: KPI strip + 2-column body (>= 100 cols), stacked below 100 cols. */
+#dash-kpis {
+    height: auto;
+    padding: 0 1;
+    background: $surface;
+    color: $text;
+}
+
+#dash-body {
+    height: 1fr;
+}
+
+#dash-left {
+    width: 1fr;
+    height: 1fr;
+    border-right: solid $primary;
+}
+
+#dash-right {
+    width: 1fr;
+    height: 1fr;
+}
+
+#dash-attn-table,
+#dash-stats-table,
+#dash-projects-table {
+    height: 1fr;
+}
+
+#dash-projects-table {
+    display: none;
+}
+
+Screen.-no-strip #dash-body {
+    layout: vertical;
+}
+
+Screen.-no-strip #dash-left {
+    height: auto;
+    border-right: none;
+    border-bottom: solid $primary;
+}
+
 /* A narrow terminal (under 80 columns): the project list is a picker opened with `p`. */
 Screen.-narrow #projects {
     display: none;

@@ -181,6 +181,11 @@ def table_rows(app: App[None], selector: str) -> list[list[str]]:
     return [[str(cell) for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
 
+def queue_phase_rows(app: App[None]) -> list[list[str]]:
+    """The queue's rows that are phases: a group header has empty cells in columns 1..4."""
+    return [row for row in table_rows(app, "#queue-table") if row[1]]
+
+
 # ── queue ─────────────────────────────────────────────────────────────────────────────────────
 
 
@@ -189,7 +194,9 @@ def test_queue_rows_follow_the_core_order_with_status_and_agent(world: dict[str,
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
-            return table_rows(app, "#queue-table")
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
+            return queue_phase_rows(app)
 
     assert run(scenario) == [
         ["p-001", "auth: refresh token", "api", "◐ in review", "gemini-1"],
@@ -203,13 +210,15 @@ def test_slash_filters_by_substring_and_escape_clears(world: dict[str, Path]) ->
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
             await pilot.press("slash")
             await pilot.press(*"lease")
             await settle(app, pilot)
-            filtered = [row[0] for row in table_rows(app, "#queue-table")]
+            filtered = [row[0] for row in queue_phase_rows(app)]
             await pilot.press("escape")
             await settle(app, pilot)
-            cleared = [row[0] for row in table_rows(app, "#queue-table")]
+            cleared = [row[0] for row in queue_phase_rows(app)]
             hidden = not app.query_one("#queue-filter").display
         return filtered, cleared, ["p-001", "p-002", "p-003"], hidden
 
@@ -327,12 +336,12 @@ def test_an_invalid_memory_file_is_an_error_in_the_memory_tab(world: dict[str, P
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
-            return text_of(app, "#memory-state"), table_rows(app, "#queue-table")
+            return text_of(app, "#memory-state"), queue_phase_rows(app)
 
     message, queue_rows = run(scenario)
     assert message.startswith("error: ")
     assert "invalid line" in message
-    assert len(queue_rows) == 3
+    assert len(queue_rows) == 2  # p-003 is merged: hidden until h
 
 
 def test_a_project_with_an_unknown_repository_says_so_in_memory(world: dict[str, Path]) -> None:
@@ -399,12 +408,14 @@ def test_selecting_another_project_reloads_the_tabs(world: dict[str, Path]) -> N
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
-            first = [row[0] for row in table_rows(app, "#queue-table")]
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
+            first = [row[0] for row in queue_phase_rows(app)]
             options = app.query_one("#projects", OptionList)
             options.focus()
             options.highlighted = 1
             await settle(app, pilot)
-            second = [row[0] for row in table_rows(app, "#queue-table")]
+            second = [row[0] for row in queue_phase_rows(app)]
         return first, second
 
     first, second = run(scenario)
@@ -422,7 +433,9 @@ def test_at_60_columns_the_status_is_the_glyph_alone_and_projects_wait_behind_p(
         app = make_app(world)
         async with app.run_test(size=(60, 30)) as pilot:
             await settle(app, pilot)
-            statuses = [row[3] for row in table_rows(app, "#queue-table")]
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
+            statuses = [row[3] for row in queue_phase_rows(app)]
             hidden_before = app.query_one("#projects", OptionList).region.area == 0
             await pilot.press("p")
             await pilot.pause()
@@ -442,7 +455,9 @@ def test_no_color_uses_ascii_glyphs_and_no_unicode_frame(world: dict[str, Path])
         app = make_app(world, appearance=appearance)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
-            statuses = [row[3] for row in table_rows(app, "#queue-table")]
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
+            statuses = [row[3] for row in queue_phase_rows(app)]
             return statuses, app.export_screenshot()
 
     statuses, frame = run(scenario)
@@ -484,7 +499,9 @@ def test_without_a_project_flag_the_first_project_opens(world: dict[str, Path]) 
         app = make_app(world, project=None)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
-            return [row[0] for row in table_rows(app, "#queue-table")], text_of(app, "#queue-state")
+            await pilot.press("h")  # merged phases are hidden until h
+            await settle(app, pilot)
+            return [row[0] for row in queue_phase_rows(app)], text_of(app, "#queue-state")
 
     rows, state = run(scenario)
     assert rows == ["p-001", "p-002", "p-003"]

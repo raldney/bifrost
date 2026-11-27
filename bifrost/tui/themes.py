@@ -31,6 +31,7 @@ _LABELS: Mapping[str, Mapping[str, str]] = {
         "events": "Gjallarhorn · events",
         "docs": "Eddas · docs",
         "brain": "Mimir · brain",
+        "dash": "Yggdrasil · dash",
         "waiting": "Thing · waiting",
         "verdicts": "Thing · verdicts",
         "detail": "Norns · phase",
@@ -44,6 +45,7 @@ _LABELS: Mapping[str, Mapping[str, str]] = {
         "events": "Events",
         "docs": "Docs",
         "brain": "Brain",
+        "dash": "Dash",
         "waiting": "Waiting",
         "verdicts": "Verdicts",
         "detail": "Phase",
@@ -89,6 +91,18 @@ _PHASE_KEYS: Mapping[str, str] = {
     "DROPPED": "dropped",
 }
 
+# Queue group (`format.GROUP_ORDER`) -> header label. Plain words in both themes.
+_GROUP_LABELS: Mapping[str, str] = {
+    "approved": "approved",
+    "review": "review",
+    "working": "working",
+    "ready": "ready",
+    "blocked": "blocked",
+    "merged": "merged",
+    "dropped": "dropped/abandoned",
+    "other": "other",
+}
+
 _TITLE_RUNE = "ᛒ"
 
 DEFAULT_POLL_INTERVAL = 1.0  # seconds between two reads of the event log
@@ -108,6 +122,12 @@ class Appearance:
 def label(theme: str, key: str) -> str:
     """Display label for a technical key (`projects`, `queue`, ...). Unknown keys raise KeyError."""
     return _LABELS[_known(theme)][key]
+
+
+def group_label(theme: str, key: str) -> str:
+    """Header label of a queue group. The words are the same in both themes. Unknown keys raise."""
+    _known(theme)
+    return _GROUP_LABELS[key]
 
 
 def status_glyph(status: str, *, ascii_only: bool) -> str:

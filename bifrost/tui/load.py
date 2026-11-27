@@ -12,7 +12,7 @@ import contextlib
 import os
 import sqlite3
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +20,8 @@ from pathlib import Path
 from bifrost import brain, brain_config, brain_git, brain_index, overview
 from bifrost import config as config_module
 from bifrost.errors import BifrostError
+from bifrost.tui import dash, themes
+from bifrost.tui import format as fmt
 
 EVENTS_SHOWN = 50
 VERDICTS_SHOWN = 20
@@ -27,7 +29,7 @@ VERDICTS_SHOWN = 20
 ALL_TABS: frozenset[str] = frozenset({"queue", "reviews", "agents", "memory", "events"})
 # The data fields each tab fills. `reviews` fills two: the waiting list and the verdicts.
 TAB_FIELDS: Mapping[str, tuple[str, ...]] = {
-    "queue": ("queue",),
+    "queue": ("queue", "queue_facts"),
     "reviews": ("pending", "verdicts"),
     "agents": ("agents",),
     "memory": ("memory",),
@@ -51,6 +53,7 @@ _EVENTS_READ_LIMIT = 100
 @dataclass(frozen=True)
 class TabData:
     queue: tuple[overview.QueueItem, ...] = ()
+    queue_facts: overview.QueueFacts = field(default_factory=overview.QueueFacts)
     pending: tuple[overview.PendingReview, ...] = ()
     verdicts: tuple[overview.Verdict, ...] = ()
     agents: tuple[overview.AgentSession, ...] = ()
@@ -88,7 +91,7 @@ def load_tabs(
 ) -> TabData:
     errors: dict[str, str] = {}
     reviews = "reviews" in tabs
-    queue = _read(errors, "queue" in tabs, "queue", lambda: overview.queue(project, now))
+    queue, queue_facts = _queue(errors, "queue" in tabs, project, now)
     pending = _read(errors, reviews, "pending", lambda: overview.pending_reviews(project, now))
     verdicts = _read(
         errors, reviews, "verdicts", lambda: overview.latest_verdicts(project, VERDICTS_SHOWN)
@@ -100,6 +103,7 @@ def load_tabs(
     )
     return TabData(
         queue=queue,
+        queue_facts=queue_facts,
         pending=pending,
         verdicts=verdicts,
         agents=agents,
@@ -117,6 +121,7 @@ def merge(previous: TabData, fresh: TabData, tabs: frozenset[str]) -> TabData:
     errors.update({k: v for k, v in fresh.errors.items() if k in fields})
     return TabData(
         queue=fresh.queue if "queue" in fields else previous.queue,
+        queue_facts=fresh.queue_facts if "queue_facts" in fields else previous.queue_facts,
         pending=fresh.pending if "pending" in fields else previous.pending,
         verdicts=fresh.verdicts if "verdicts" in fields else previous.verdicts,
         agents=fresh.agents if "agents" in fields else previous.agents,
@@ -141,6 +146,19 @@ def poll(project: overview.Project, last_id: int | None, now: float | None = Non
         return Poll(last_id, frozenset(), None)
     tabs = tabs_for_kinds(event.kind for event in batch)
     return Poll(batch[-1].id, tabs, load_tabs(project, now, tabs=tabs))
+
+
+def _queue(
+    errors: dict[str, str], enabled: bool, project: overview.Project, now: float | None
+) -> tuple[tuple[overview.QueueItem, ...], overview.QueueFacts]:
+    """The queue rows and the facts its order reads. One failed read is the queue's error."""
+    if not enabled:
+        return (), overview.QueueFacts()
+    try:
+        return tuple(overview.queue(project, now)), overview.queue_facts(project)
+    except (BifrostError, sqlite3.Error, ValueError) as exc:
+        errors["queue"] = str(exc)
+        return (), overview.QueueFacts()
 
 
 def _read[T](
@@ -242,9 +260,7 @@ def load_brain(
         cfg = brain_config.load_config()
         if cfg.vault_path is None:
             return BrainRead((), "unconfigured", "")
-        vault = brain_config.check_vault_path(
-            cfg.vault_path, project.repo if project else None
-        )
+        vault = brain_config.check_vault_path(cfg.vault_path, project.repo if project else None)
         if not vault.is_dir():
             return BrainRead((), "missing", str(vault))
         now_ts = time.time()
@@ -297,3 +313,85 @@ def create_brain_note(
         targets = brain_git.untracked(vault, [rel.as_posix(), hub.as_posix()])
         _, warning = brain_git.commit_targets(vault, slug, draft.kind, draft.title, targets)
         return rel.as_posix(), warning
+
+
+@dataclass(frozen=True)
+class DashRead:
+    stats: tuple[overview.AgentStat, ...] = ()
+    brain_recent: int | None = None
+    stats_error: str | None = None
+    brain_error: str | None = None
+
+
+@dataclass(frozen=True)
+class ProjectsSummaryRead:
+    pulses: tuple[dash.ProjectPulse, ...] = ()
+    errors: tuple[str, ...] = ()
+
+
+def load_dash(project: overview.Project, *, now: float) -> DashRead:
+    """Read-only stats and optional 7-day brain count for the Dashboard tab."""
+    stats: tuple[overview.AgentStat, ...] = ()
+    stats_error: str | None = None
+    try:
+        stats = overview.agent_stats(project)
+    except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+        stats_error = str(exc)
+
+    brain_recent: int | None = None
+    brain_error: str | None = None
+    try:
+        cfg = brain_config.load_config()
+        if cfg.vault_path is not None:
+            vault = brain_config.check_vault_path(cfg.vault_path, project.repo)
+            if vault.is_dir():
+                slug = _brain_slug(project, cfg)
+                hits = brain_index.digest(vault, project=slug, days=7, now_ts=now)
+                brain_recent = len(hits)
+    except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+        brain_error = str(exc)
+
+    return DashRead(
+        stats=stats,
+        brain_recent=brain_recent,
+        stats_error=stats_error,
+        brain_error=brain_error,
+    )
+
+
+def load_projects_summary(
+    projects: Sequence[overview.Project], *, now: float
+) -> ProjectsSummaryRead:
+    """Read-only cross-project pulse for the Dashboard `all` scope."""
+    pulses: list[dash.ProjectPulse] = []
+    errors: list[str] = []
+    for project in projects:
+        if not project.has_db:
+            continue
+        try:
+            q = overview.queue(project, now)
+            pending = overview.pending_reviews(project, now)
+            agents = overview.agents(project)
+            events = overview.recent_events(project, limit=1)
+            alive = sum(1 for i in q if themes.phase_status_key(i.status) != "dropped")
+            merged = sum(1 for i in q if themes.phase_status_key(i.status) == "merged")
+            approved = sum(1 for i in q if i.status == "APPROVED")
+            blocked = sum(1 for i in q if i.status in ("BLOCKED", "CHANGES_REQUESTED"))
+            last_age = fmt.humanize_age(max(0.0, now - events[0].ts)) if events else "-"
+            pulses.append(
+                dash.ProjectPulse(
+                    slug=project.name,
+                    name=project.name,
+                    has_db=True,
+                    merged=merged,
+                    alive=alive,
+                    pending=len(pending),
+                    approved=approved,
+                    blocked=blocked,
+                    online=len(agents),
+                    last_event_age=last_age,
+                )
+            )
+        except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+            errors.append(f"{project.name}: {exc}")
+    return ProjectsSummaryRead(pulses=dash.sort_project_pulses(pulses), errors=tuple(errors))

@@ -17,7 +17,7 @@ import queue
 import sqlite3
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import ClassVar, cast
 
@@ -42,14 +42,14 @@ from textual.widgets import (
     Tabs,
     Tree,
 )
-from textual.widgets.data_table import RowKey
+from textual.widgets.data_table import RowDoesNotExist, RowKey
 from textual.widgets.option_list import Option
 from textual.worker import Worker, WorkerState
 
 from bifrost import brain, brain_index, core, overview
 from bifrost import config as config_module
 from bifrost.errors import BifrostError
-from bifrost.tui import actions, dialogs, load, norse, themes
+from bifrost.tui import actions, dash, dialogs, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.actions import REPO_UNKNOWN, Done
 from bifrost.tui.brain_modal import NewNoteScreen
@@ -65,7 +65,7 @@ STRIP_FROM = 100  # below this the event strip is hidden; the Events tab stays
 STRIP_PADDING = 2  # the strip's side padding, in cells
 AGE_TICK_SECONDS = 5.0  # relative ages refresh on this tick, from the rows already read
 TOO_SMALL = f"terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
-TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain")
+TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain", "dash")
 TABLE_IDS = (
     "queue-table",
     "pending-table",
@@ -90,11 +90,13 @@ _WRITE_TAB: dict[str, str | None] = {
 _VIEW_TABS: dict[str, str] = {
     "filter": "queue, docs, brain",
     "clear_filter": "queue, docs, brain",
-    "reload_docs": "docs, brain",
+    "reload_docs": "docs, brain, dash",
     "jump_to_queue": "docs",
+    "toggle_history": "queue",
     "new_brain_note": "brain",
-    "toggle_brain_scope": "brain",
+    "toggle_brain_scope": "brain, dash",
     "cycle_brain_kind": "brain",
+    "open_dash": "all tabs",
 }
 _DOCS_ACTIONS = frozenset({"reload_docs", "jump_to_queue"})  # run only on the Docs tab
 _DOC_TITLE_WIDTH = 30
@@ -116,6 +118,9 @@ _EMPTY = {
 }
 _QUEUE_TITLE_WIDTH = 32
 _MEMORY_TEXT_WIDTH = 60
+# A queue group's header is a row whose key starts with a NUL: no phase id can start with one.
+_GROUP_KEY_PREFIX = "\x00group:"
+_HEADER_STYLE = Style(bold=True)  # the words carry the header; no color is needed
 
 
 class BifrostApp(App[None]):
@@ -128,6 +133,8 @@ class BifrostApp(App[None]):
         Binding("escape", "clear_filter", "clear", show=False),
         Binding("r", "reload_docs", "reload"),
         Binding("f", "jump_to_queue", "to queue"),
+        Binding("h", "toggle_history", "history"),
+        Binding("d", "open_dash", "dash"),
         Binding("n", "new_brain_note", "new note"),
         Binding("v", "toggle_brain_scope", "all/proj"),
         Binding("i", "cycle_brain_kind", "kind"),
@@ -172,6 +179,10 @@ class BifrostApp(App[None]):
         self._poll_worker: Worker[None] | None = None
         self._filter = ""
         self._wide = True
+        self._show_history = False  # merged, dropped and abandoned phases: hidden until `h`
+        self._dash_all = False
+        self._dash_read: load.DashRead | None = None
+        self._dash_projects: load.ProjectsSummaryRead | None = None
         self._write_ctx: tuple[str, int, frozenset[str], bool] | None = None  # the write running
         self._queue_empty = False  # the queue shows its empty text: the Norse arc may show above it
         self._docs: load.DocsRead | None = None  # None: not read yet for this project
@@ -261,6 +272,24 @@ class BifrostApp(App[None]):
                         with Vertical(id="brain-reader"):
                             yield Static("", id="brain-meta", classes="state")
                             yield MarkdownViewer(show_table_of_contents=False, id="brain-view")
+                with (
+                    TabPane(themes.label(self.theme, "dash"), id="dash"),
+                    VerticalScroll(classes="pane", id="dash-pane"),
+                ):
+                    yield Static("", id="dash-state", classes="state")
+                    yield Static("", id="dash-kpis")
+                    with Horizontal(id="dash-body"):
+                        with Vertical(id="dash-left"):
+                            yield Static(
+                                "NEEDS ATTENTION", id="dash-attn-heading", classes="heading"
+                            )
+                            yield DataTable(id="dash-attn-table", cursor_type="row")
+                        with Vertical(id="dash-right"):
+                            yield Static(
+                                "AGENTS & STATS", id="dash-stats-heading", classes="heading"
+                            )
+                            yield DataTable(id="dash-stats-table", cursor_type="row")
+                    yield DataTable(id="dash-projects-table", cursor_type="row")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
         yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
@@ -300,6 +329,9 @@ class BifrostApp(App[None]):
             for binding in self.BINDINGS
             if isinstance(binding, Binding)
         ]
+        rows.append(
+            ("", "groups: approved, review, working, ready, blocked; history last", "queue")
+        )
         rows.append(("enter", "open the selected phase or review", "queue, reviews"))
         rows.append(("enter", "show the selected document", "docs"))
         rows.append(("o", "show the phase's document", "phase"))
@@ -323,6 +355,15 @@ class BifrostApp(App[None]):
         box = self.query_one("#queue-filter", Input)
         box.display = True
         box.focus()
+
+    def action_toggle_history(self) -> None:
+        """`h`: the merged, dropped and abandoned phases, hidden by default. The choice is kept
+        when another project is selected."""
+        if self._active_tab() != "queue":
+            self._refuse("h works on the queue tab")
+            return
+        self._show_history = not self._show_history
+        self._render_queue()
 
     def action_clear_filter(self) -> None:
         if self._docs_active() and self.query_one("#docs-filter", Input).display:
@@ -379,7 +420,11 @@ class BifrostApp(App[None]):
 
     @on(DataTable.RowSelected, "#queue-table")
     def _open_queue_phase(self, event: DataTable.RowSelected) -> None:
-        self._open_phase(str(event.row_key.value))
+        key = str(event.row_key.value)
+        if _is_header(key):
+            self._refuse(actions.GROUP_HEADER)
+            return
+        self._open_phase(key)
 
     @on(DataTable.RowSelected, "#pending-table")
     def _open_pending_phase(self, event: DataTable.RowSelected) -> None:
@@ -584,6 +629,8 @@ class BifrostApp(App[None]):
         """The 5 s tick: the relative ages of the agents, from the rows already on screen."""
         if self._data.agents:
             self._render_agents(self._data.agents, self._data.queue)
+            if self._dash_active() and not self._dash_all:
+                self._render_dash_stats(self._dash_read.stats if self._dash_read else ())
 
     def _set_link(self, disconnected: bool) -> None:
         self._disconnected = disconnected
@@ -599,6 +646,11 @@ class BifrostApp(App[None]):
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
         self._table("#brain-table").add_columns("KIND", "TITLE")
+        self._table("#dash-attn-table").add_columns("KIND", "ID", "DETAIL")
+        self._table("#dash-stats-table").add_columns("AGENT", "ON", "MRG", "RET/P", "BLK")
+        self._table("#dash-projects-table").add_columns(
+            "PROJECT", "PROGRESS", "PEND", "APPR", "BLK", "ON", "EVENT"
+        )
         self._docs_tree().show_root = False
 
     def _setup_verdict_columns(self) -> None:
@@ -636,6 +688,8 @@ class BifrostApp(App[None]):
             self._render_memory(self._data.memory)
         if "events" in tabs:
             self._render_events(self._data.events)
+        if self._dash_active():
+            self._render_dash()
         self._render_bridge()
 
     @contextmanager
@@ -667,27 +721,68 @@ class BifrostApp(App[None]):
         self.query_one("#event-strip", Static).update(Text("\n".join(lines)))
 
     def _render_queue(self) -> None:
+        """The queue in groups of next action: a header row per group, then its phases. A hidden
+        group (merged, dropped) shows its header with the count and no phases until `h`."""
         table = self._table("#queue-table")
-        visible = fmt.filter_queue(self._data.queue, self._filter)
         ascii_only = self._appearance.ascii_only
+        groups = fmt.filter_groups(
+            fmt.order_queue(self._data.queue, self._data.queue_facts), self._filter
+        )
+        shown = 0
+        fresh = table.row_count == 0  # the first rows of a project: the cursor starts on a phase
         with self._cursor_kept(table):
             table.clear()
-            for item in visible:
-                status = themes.status_cell(
-                    themes.phase_status_key(item.status), wide=self._wide, ascii_only=ascii_only
+            for group in groups:
+                header = fmt.group_header(
+                    themes.group_label(self.theme, group.key),
+                    len(group.items),
+                    hidden=group.hidden,
+                    show_hidden=self._show_history,
+                    wide=self._wide,
+                    ascii_only=ascii_only,
                 )
                 table.add_row(
-                    Text(item.id),
-                    Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
-                    Text(item.lane or "-"),
-                    Text(status),
-                    Text(item.agent or "-"),
-                    key=item.id,
+                    Text(header, style=_HEADER_STYLE),
+                    Text(""),
+                    Text(""),
+                    Text(""),
+                    Text(""),
+                    key=_group_key(group.key),
                 )
+                if group.hidden and not self._show_history:
+                    continue
+                for item in group.items:
+                    shown += 1
+                    status = themes.status_cell(
+                        themes.phase_status_key(item.status),
+                        wide=self._wide,
+                        ascii_only=ascii_only,
+                    )
+                    table.add_row(
+                        Text(item.id),
+                        Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
+                        Text(item.lane or "-"),
+                        Text(status),
+                        Text(item.agent or "-"),
+                        key=item.id,
+                    )
+        if fresh and shown:
+            self._start_on_first_phase(table)
         hint = None
-        if self._data.queue and not visible:
-            hint = f"no phase matches {self._filter.strip()!r}; esc clears"
-        self._settle("queue", rows=len(visible), hint=hint)
+        if self._data.queue and not shown:
+            hint = self._nothing_shown_hint()
+        self._settle("queue", rows=shown, hint=hint)
+
+    def _start_on_first_phase(self, table: DataTable[Text]) -> None:
+        for index, row in enumerate(table.ordered_rows):
+            if not _is_header(str(row.key.value)):
+                table.move_cursor(row=index)
+                return
+
+    def _nothing_shown_hint(self) -> str:
+        if fmt.filter_queue(self._data.queue, self._filter):
+            return "only merged, dropped or abandoned phases match: h shows them"
+        return f"no phase matches {self._filter.strip()!r}; esc clears"
 
     def _render_pending(self, rows: tuple[overview.PendingReview, ...]) -> None:
         table = self._table("#pending-table")
@@ -826,6 +921,8 @@ class BifrostApp(App[None]):
         Docs keys are offered only on the Docs tab."""
         if action in _DOCS_ACTIONS:
             return self._docs_active() and len(self.screen_stack) == 1
+        if action in ("toggle_history", "open_dash"):
+            return len(self.screen_stack) == 1
         if action not in _WRITE_TAB:
             return super().check_action(action, parameters)
         return len(self.screen_stack) == 1
@@ -835,6 +932,19 @@ class BifrostApp(App[None]):
             return self.query_one(TabbedContent).active
         except NoMatches:
             return None
+
+    def _phase_under_cursor(self, empty_reason: str) -> str | None:
+        """The phase id of the highlighted queue row. Refused with a reason when the queue has no
+        row (`empty_reason`) or when the row is a group header."""
+        table = self._table("#queue-table")
+        if not 0 <= table.cursor_row < table.row_count:
+            self._refuse(empty_reason)
+            return None
+        key = str(table.ordered_rows[table.cursor_row].key.value)
+        if _is_header(key):
+            self._refuse(actions.GROUP_HEADER)
+            return None
+        return key
 
     def _cursor_cells(self, selector: str) -> list[str] | None:
         """The highlighted row of a table as text cells, or None when the table has no row."""
@@ -929,11 +1039,9 @@ class BifrostApp(App[None]):
         if project is None or project.repo is None:
             return
         repo = project.repo
-        cells = self._cursor_cells("#queue-table")
-        if cells is None:
-            self._refuse(actions.NO_PHASE)
+        phase = self._phase_under_cursor(actions.NO_PHASE)
+        if phase is None:
             return
-        phase = cells[0]
 
         def describe(values: Mapping[str, str]) -> actions.Preview:
             return actions.grant_form_preview(project.db, repo, phase, values["n"])
@@ -988,11 +1096,9 @@ class BifrostApp(App[None]):
         project = self._writable("merge", needs_repo=True)
         if project is None or project.repo is None:
             return
-        cells = self._cursor_cells("#queue-table")
-        if cells is None:
-            self._refuse(actions.NO_PHASE_TO_MERGE)
+        phase = self._phase_under_cursor(actions.NO_PHASE_TO_MERGE)
+        if phase is None:
             return
-        phase = cells[0]
         status = self._queue_status(phase)
         if status != "APPROVED":
             self._refuse(actions.not_approved(phase, status))
@@ -1017,11 +1123,9 @@ class BifrostApp(App[None]):
         project = self._writable("abandon", needs_repo=False)
         if project is None:
             return
-        cells = self._cursor_cells("#queue-table")
-        if cells is None:
-            self._refuse(actions.NO_PHASE_TO_MERGE)
+        phase = self._phase_under_cursor(actions.NO_PHASE_TO_MERGE)
+        if phase is None:
             return
-        phase = cells[0]
 
         def describe(values: Mapping[str, str]) -> actions.Preview:
             return actions.abandon_preview(project.db, project.repo, phase, values["reason"])
@@ -1277,6 +1381,10 @@ class BifrostApp(App[None]):
 
     def _reset_brain(self) -> None:
         self._brain = None
+        self._dash_read = None
+        if self._dash_active():
+            self._render_dash()
+            self._load_dash()
         self._brain_shown = None
         self._brain_filter = ""
         box = self.query_one("#brain-filter", Input)
@@ -1295,6 +1403,10 @@ class BifrostApp(App[None]):
             self._load_docs()
         if event.pane.id == "brain" and self._brain is None:
             self._load_brain()
+        if event.pane.id == "dash":
+            self._render_dash()
+            if self._dash_read is None:
+                self._load_dash()
 
     def _load_brain(self, *, force_reindex: bool = False) -> None:
         project = self.selected
@@ -1425,6 +1537,13 @@ class BifrostApp(App[None]):
         self._post(self._load_brain)
 
     def action_toggle_brain_scope(self) -> None:
+        if self._dash_active():
+            self._dash_all = not self._dash_all
+            self._render_dash()
+            self._table("#dash-projects-table" if self._dash_all else "#dash-attn-table").focus()
+            if self._dash_all and self._dash_projects is None:
+                self._load_dash()
+            return
         if not self._brain_active():
             return
         self._brain_all = not self._brain_all
@@ -1555,6 +1674,175 @@ class BifrostApp(App[None]):
             self._load_docs()
         elif self._brain_active():
             self._load_brain(force_reindex=True)
+        elif self._dash_active():
+            self._load_dash()
+
+    def action_open_dash(self) -> None:
+        self.query_one(TabbedContent).active = "dash"
+        self._render_dash()
+        if self._dash_read is None:
+            self._load_dash()
+        target = "#dash-projects-table" if self._dash_all else "#dash-attn-table"
+        self._table(target).focus()
+
+    def _dash_active(self) -> bool:
+        return self._active_tab() == "dash"
+
+    def _load_dash(self) -> None:
+        project = self.selected
+        generation = self._generation
+        all_projects = self._dash_all
+        projects = tuple(self.projects)
+        now = self._clock()
+        if project is None and not all_projects:
+            self._render_dash()
+            return
+
+        def work() -> None:
+            read = load.load_dash(project, now=now) if project is not None else load.DashRead()
+            summary = load.load_projects_summary(projects, now=now) if all_projects else None
+            self._post(self._apply_dash, generation, read, summary)
+
+        self.run_worker(work, thread=True, exclusive=True, group="dash", exit_on_error=False)
+
+    def _apply_dash(
+        self,
+        generation: int,
+        read: load.DashRead,
+        summary: load.ProjectsSummaryRead | None,
+    ) -> None:
+        if generation != self._generation:
+            return
+        self._dash_read = read
+        if summary is not None:
+            self._dash_projects = summary
+        self._render_dash()
+
+    def _render_dash(self) -> None:
+        state = self.query_one("#dash-state", Static)
+        kpis_widget = self.query_one("#dash-kpis", Static)
+        body = self.query_one("#dash-body")
+        proj_table = self._table("#dash-projects-table")
+        body.display = not self._dash_all
+        proj_table.display = self._dash_all
+        if self._dash_all:
+            state.update("")
+            kpis_widget.update(f"Scope: all ({len(self.projects)} projects)   (v: proj, r: reload)")
+            self._render_dash_projects()
+            return
+        project = self.selected
+        if project is None or not project.has_db:
+            state.update(actions.NOT_INITIALIZED if project is not None else "")
+            kpis_widget.update("")
+            self._table("#dash-attn-table").clear()
+            self._table("#dash-stats-table").clear()
+            return
+        read = self._dash_read
+        raw_errs = (
+            read.stats_error if read else None,
+            read.brain_error if read else None,
+        )
+        errs = [e for e in raw_errs if e]
+        state.update(f"partial: {'; '.join(errs)}" if errs else "")
+        kpis = dash.compute_kpis(
+            self._data.queue,
+            self._data.pending,
+            self._data.agents,
+            len(self._data.memory),
+            read.brain_recent if read else None,
+        )
+        kpis_widget.update(
+            dash.format_kpi_strip(
+                kpis,
+                scope=project.name,
+                wide=self._wide,
+                ascii_only=self._appearance.ascii_only,
+            )
+        )
+        self._render_dash_attn()
+        self._render_dash_stats(read.stats if read else ())
+
+    def _render_dash_attn(self) -> None:
+        table = self._table("#dash-attn-table")
+        items = dash.build_attention(
+            self._data.queue,
+            self._data.pending,
+            ascii_only=self._appearance.ascii_only,
+        )
+        with self._cursor_kept(table):
+            table.clear()
+            for item in items:
+                table.add_row(
+                    Text(item.kind),
+                    Text(item.ref),
+                    Text(item.detail),
+                    key=f"{item.target_tab}:{item.target_id}",
+                )
+
+    def _render_dash_stats(self, stats: tuple[overview.AgentStat, ...]) -> None:
+        table = self._table("#dash-stats-table")
+        rows = dash.merge_agent_rows(
+            self._data.agents, stats, self._clock(), ascii_only=self._appearance.ascii_only
+        )
+        with self._cursor_kept(table):
+            table.clear()
+            for agent, on, mrg, ret_p, blk in rows:
+                table.add_row(Text(agent), Text(on), Text(mrg), Text(ret_p), Text(blk), key=agent)
+
+    def _render_dash_projects(self) -> None:
+        table = self._table("#dash-projects-table")
+        summary = self._dash_projects
+        with self._cursor_kept(table):
+            table.clear()
+            if summary is None:
+                return
+            for p in summary.pulses:
+                bar = dash.progress_bar(
+                    p.merged, p.alive, width=8, ascii_only=self._appearance.ascii_only
+                )
+                table.add_row(
+                    Text(p.name),
+                    Text(bar),
+                    Text(str(p.pending)),
+                    Text(str(p.approved)),
+                    Text(str(p.blocked)),
+                    Text(str(p.online)),
+                    Text(p.last_event_age),
+                    key=p.slug,
+                )
+
+    @on(DataTable.RowSelected, "#dash-attn-table")
+    def _open_dash_attention(self, event: DataTable.RowSelected) -> None:
+        target_tab, _, target_id = str(event.row_key.value).partition(":")
+        if target_tab == "reviews":
+            self.query_one(TabbedContent).active = "reviews"
+            table = self._table("#pending-table")
+            with suppress(RowDoesNotExist):
+                table.move_cursor(row=table.get_row_index(target_id))
+            table.focus()
+        elif target_tab == "queue":
+            self._filter = ""
+            self._clear_filter_box()
+            if fmt.is_history(self._queue_status(target_id)):
+                self._show_history = True
+            self._render_queue()
+            self.query_one(TabbedContent).active = "queue"
+            table = self._table("#queue-table")
+            with suppress(RowDoesNotExist):
+                table.move_cursor(row=table.get_row_index(target_id))
+            table.focus()
+
+    @on(DataTable.RowSelected, "#dash-projects-table")
+    def _open_dash_project(self, event: DataTable.RowSelected) -> None:
+        slug = str(event.row_key.value)
+        for index, project in enumerate(self.projects):
+            if project.name == slug:
+                options = self.query_one("#projects", OptionList)
+                options.highlighted = index
+                self._select(project.name)
+                self.query_one(TabbedContent).active = "queue"
+                self._table("#queue-table").focus()
+                return
 
     def action_jump_to_queue(self) -> None:
         if not self._docs_active():
@@ -1569,6 +1857,8 @@ class BifrostApp(App[None]):
             return
         self._filter = ""
         self._clear_filter_box()
+        if fmt.is_history(self._queue_status(phase)):
+            self._show_history = True  # the phase is in a hidden group: show it, or it has no row
         self._render_queue()
         self.query_one(TabbedContent).active = "queue"
         table = self._table("#queue-table")
@@ -1655,6 +1945,14 @@ class BifrostApp(App[None]):
             self._setup_verdict_columns()
             self._render_verdicts(self._data.verdicts)
         self._apply_look(width, height)
+
+
+def _group_key(key: str) -> str:
+    return _GROUP_KEY_PREFIX + key
+
+
+def _is_header(row_key: str) -> bool:
+    return row_key.startswith(_GROUP_KEY_PREFIX)
 
 
 def _key_tabs(action: str) -> str:

@@ -6,9 +6,11 @@ Cell widths are measured in terminal cells (a CJK glyph takes two, a combining m
 
 import time
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 
-from bifrost.overview import Doc, Event, Finding, PhaseDetail, QueueItem
+from bifrost.overview import Doc, Event, Finding, PhaseDetail, QueueFacts, QueueItem, Stamp
 from bifrost.tui import themes
 
 SEVERITIES: tuple[str, ...] = ("BLOCKER", "MAJOR", "MINOR")
@@ -76,6 +78,176 @@ def filter_queue(items: Sequence[QueueItem], text: str) -> list[QueueItem]:
         or needle in item.title.lower()
         or needle in (item.lane or "").lower()
     ]
+
+
+# ── the queue, grouped by next action ────────────────────────────────────────────────────────────
+
+GROUP_ORDER: tuple[str, ...] = (
+    "approved", "review", "working", "ready", "blocked", "merged", "dropped", "other",
+)  # fmt: skip
+HIDDEN_GROUPS: frozenset[str] = frozenset({"merged", "dropped"})  # shown only with `h`
+# phase status (`core.phase_status`) -> group. An OPEN phase with a pending blocker is "blocked"
+# (`_group_key`). A status not listed here is "other".
+_GROUP_OF_STATUS: Mapping[str, str] = {
+    "APPROVED": "approved",
+    "IN_REVIEW": "review",
+    "CHANGES_REQUESTED": "review",
+    "IN_PROGRESS": "working",
+    "OPEN": "ready",
+    "BLOCKED": "blocked",
+    "MERGED": "merged",
+    "ABANDONED": "dropped",
+    "DROPPED": "dropped",
+}  # fmt: skip
+_CLOSED = frozenset({"MERGED", "DROPPED"})  # no longer blocks anything
+
+
+@dataclass(frozen=True)
+class QueueGroup:
+    key: str
+    items: tuple[QueueItem, ...]
+
+    @property
+    def hidden(self) -> bool:
+        return self.key in HIDDEN_GROUPS
+
+
+def is_history(status: str) -> bool:
+    """True for a status whose group is hidden by default (merged, dropped, abandoned)."""
+    return _GROUP_OF_STATUS.get(status) in HIDDEN_GROUPS
+
+
+def order_queue(items: Sequence[QueueItem], facts: QueueFacts) -> list[QueueGroup]:
+    """The queue in groups of next action, in `GROUP_ORDER`; a group with no phase is left out.
+    Each group is sorted by its own rule (see the spec in `docs`); the graph (pending blockers and
+    unblocked phases) is built from all `items`, so a filter applied afterwards cannot change it."""
+    graph = _Graph(items, facts)
+    buckets: dict[str, list[QueueItem]] = {key: [] for key in GROUP_ORDER}
+    for item in items:
+        buckets[_group_key(item, graph)].append(item)
+    groups: list[QueueGroup] = []
+    for key in GROUP_ORDER:
+        if buckets[key]:
+            ranked = sorted(buckets[key], key=_rank(key, graph, facts))
+            groups.append(QueueGroup(key, tuple(ranked)))
+    return groups
+
+
+def filter_groups(groups: Sequence[QueueGroup], text: str) -> list[QueueGroup]:
+    """The groups with the phases that match `text` (`filter_queue`), in the same order. A group
+    with no match is left out, so the filter hides empty groups."""
+    kept: list[QueueGroup] = []
+    for group in groups:
+        matched = filter_queue(group.items, text)
+        if matched:
+            kept.append(QueueGroup(group.key, tuple(matched)))
+    return kept
+
+
+def group_header(  # noqa: PLR0913
+    label: str, count: int, *, hidden: bool, show_hidden: bool, wide: bool, ascii_only: bool
+) -> str:
+    """`label · count`; a hidden group says how to show it (or hide it again). Narrow: `(h)`."""
+    separator = "-" if ascii_only else "·"
+    text = f"{label} {separator} {count}"
+    if not hidden:
+        return text
+    if not wide:
+        return f"{text} (h)"
+    return f"{text} (h to hide)" if show_hidden else f"{text} (h to show)"
+
+
+class _Graph:
+    """The blocking graph of the queue, built once per ordering. Pending blockers and unblocked
+    counts are memoized; the traversal keeps a seen set, so a cycle ends."""
+
+    def __init__(self, items: Sequence[QueueItem], facts: QueueFacts) -> None:
+        self._status: dict[str, str] = {item.id: item.status for item in items}
+        self._blockers: dict[str, list[str]] = defaultdict(list)
+        self._dependents: dict[str, list[str]] = defaultdict(list)
+        for before, after in facts.blocks:
+            self._blockers[after].append(before)
+            self._dependents[before].append(after)
+        self._unblocks: dict[str, int] = {}
+
+    def pending(self, phase_id: str) -> int:
+        """Blockers that are not closed. A blocker outside the queue counts as pending."""
+        return sum(1 for b in self._blockers[phase_id] if self._status.get(b) not in _CLOSED)
+
+    def unblocks(self, phase_id: str) -> int:
+        """Live phases this one unblocks, directly or through others, not counting itself."""
+        if phase_id not in self._unblocks:
+            seen = {phase_id}
+            stack = list(self._dependents[phase_id])
+            count = 0
+            while stack:
+                phase = stack.pop()
+                if phase in seen:
+                    continue
+                seen.add(phase)
+                status = self._status.get(phase)
+                if status is not None and status not in _CLOSED:
+                    count += 1
+                stack.extend(self._dependents[phase])
+            self._unblocks[phase_id] = count
+        return self._unblocks[phase_id]
+
+
+def _group_key(item: QueueItem, graph: _Graph) -> str:
+    if item.status == "OPEN" and graph.pending(item.id) > 0:
+        return "blocked"
+    return _GROUP_OF_STATUS.get(item.status, "other")
+
+
+def _rank(key: str, graph: _Graph, facts: QueueFacts) -> Callable[[QueueItem], tuple[object, ...]]:
+    """The sort key of one group. Dated groups put a phase with no event last, then by id."""
+    if key == "approved":
+        return lambda i: _dated(_approved_at(i.id, facts), i)
+    if key == "review":
+        return lambda i: _dated(_stamp_ts(facts.requested.get(i.id)), i)
+    if key == "working":
+        return lambda i: _dated(_stamp_ts(facts.started.get(i.id)), i)
+    if key == "ready":
+        return lambda i: (i.priority, -graph.unblocks(i.id), i.id)
+    if key == "blocked":
+        return lambda i: (graph.pending(i.id), i.priority, i.id)
+    if key == "merged":
+        return lambda i: _newest_first(_merged_at(i.id, facts), i)
+    return lambda i: (i.priority, i.id)  # dropped, other: core order
+
+
+def _approved_at(phase_id: str, facts: QueueFacts) -> float | None:
+    """When the current review (the newest request) was approved; None when there is no decision."""
+    request = facts.requested.get(phase_id)
+    if request is None or request.review is None:
+        return None
+    decision = facts.decided.get((phase_id, request.review))
+    if decision is None or decision.verdict != "approved":
+        return None
+    return decision.ts
+
+
+def _merged_at(phase_id: str, facts: QueueFacts) -> float | None:
+    """When the phase was merged: the merged decision of its current review, else the owner's
+    `merge_confirmed` event."""
+    request = facts.requested.get(phase_id)
+    if request is not None and request.review is not None:
+        decision = facts.decided.get((phase_id, request.review))
+        if decision is not None and decision.verdict == "merged":
+            return decision.ts
+    return _stamp_ts(facts.merge_confirmed.get(phase_id))
+
+
+def _stamp_ts(stamp: Stamp | None) -> float | None:
+    return None if stamp is None else stamp.ts
+
+
+def _dated(ts: float | None, item: QueueItem) -> tuple[object, ...]:
+    return (ts is None, ts or 0.0, item.id)
+
+
+def _newest_first(ts: float | None, item: QueueItem) -> tuple[object, ...]:
+    return (ts is None, -(ts or 0.0), item.id)
 
 
 def held_phase(agent: str, items: Iterable[QueueItem]) -> str | None:
