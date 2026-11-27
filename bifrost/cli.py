@@ -1,7 +1,7 @@
 """bifrost CLI: inspection, seed and the actions only the user takes (critical-phase go-ahead)."""
 
 import argparse
-import getpass
+import importlib.util
 import json
 import os
 import shutil
@@ -23,6 +23,8 @@ from bifrost import (
     memory,
     merge,
     migrate,
+    overview,
+    owner,
     plan,
     specs,
     state_mirror,
@@ -31,10 +33,11 @@ from bifrost import (
 from bifrost import config as config_module
 from bifrost import init as init_module
 from bifrost.log import log
+from bifrost.tui import themes as tui_themes
 
 
 def _interactive_terminal() -> bool:
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    return owner.interactive_terminal()
 
 
 def _confirm_human_ok(
@@ -44,30 +47,16 @@ def _confirm_human_ok(
     action: str = "the critical merge",
     code: str = "BIFROST_ERROR",
 ) -> None:
-    """`--user-ok` only counts when answered by a person at a terminal: it requires interactive
-    stdin and stdout and a `y` at the prompt. It stops an agent that calls the CLI from a shell
-    with no terminal; it is NOT a security boundary against whoever already has the same system
-    user (README, §10)."""
-    if not _interactive_terminal():
-        raise core.BifrostError(
-            f"{'' if code == 'BIFROST_ERROR' else f'[{code}] '}"
-            "the user go-ahead requires an interactive terminal: run this command yourself, in "
-            "the owner's terminal",
-            code=code,
-        )
-    r = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
-    if r is None:
-        raise core.BifrostError(f"review {review_id} does not exist")
-    response = input(f"Authorize {action} of review {review_id} (phase {r[0]})? [y/N]: ")
-    if response.strip().lower() not in ("y", "yes", "s", "sim"):
-        raise core.BifrostError("not confirmed; nothing was stored")
+    """The owner's go-ahead at this terminal (`bifrost/owner.py`): stdin and stdout must be a TTY
+    and the prompt must be answered `y`. The wording and refusals are the owner module's."""
+    owner.require_owner(
+        con, review_id, interactive=_interactive_terminal(), confirm=owner.ask_terminal,
+        action=action, code=code,
+    )  # fmt: skip
 
 
 def _system_user() -> str:
-    try:
-        return getpass.getuser()
-    except KeyError, OSError:
-        return "unknown"
+    return owner.system_user()
 
 
 _NOTIFY_KINDS = {
@@ -87,6 +76,7 @@ def _sentence(e: dict[str, Any]) -> str:
         "agent_disconnected": f"{who} disconnected",
         "agent_lost": f"{who} lost session",
         "phase_started": f"{who} started {ref}",
+        "phase_reassigned": f"owner moved {ref} from {d.get('previous')} to {d.get('to')}",
         "review_requested": f"{who} requested review of {ref}",
         "review_claimed": f"{who} claimed review of {ref}",
         "review_decided": f"{who} decided {ref}: {d.get('verdict')}",
@@ -310,30 +300,13 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     database), `BIFROST_BASE_BRANCH` (stored in the database), `BIFROST_MERGE_CONFIRMED`. The old
     names `BIFROST_FASE` and `BIFROST_MERGE_CONFIRMADO` are set too, so existing scripts keep
     working."""
-    f = con.execute("SELECT * FROM phases WHERE id=?", (args.phase,)).fetchone()
-    if f is None:
-        raise core.BifrostError(f"phase '{args.phase}' does not exist")
-    st = core.phase_status(con, args.phase)
-    if st != "APPROVED":
-        raise core.BifrostError(f"phase {args.phase} is {st}; only APPROVED can be merged")
-    r = con.execute(
-        "SELECT id, criticality FROM reviews WHERE phase_id=? AND verdict='approved'"
-        " ORDER BY id DESC LIMIT 1",
-        (args.phase,),
-    ).fetchone()
-    critical = f["critical"] or core._criticality(r["criticality"]) == "critical"  # pyright: ignore[reportPrivateUsage]
-    if critical and not args.user_ok:
-        raise core.BifrostError(
-            "critical phase: the merge requires --user-ok (the owner's go-ahead)"
-        )
+    f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok)
     cfg = config_module.load(repo)
     native = not args.script and cfg.integration_script is None
     if native:
-        merge.prepare(con, repo, args.phase)  # head == approved review, before asking the owner
-        _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
-        core._event(  # pyright: ignore[reportPrivateUsage]
-            con, "merge_confirmed", _system_user(), args.phase,
-            review=r["id"], tty=_interactive_terminal(),
+        owner.confirm_merge(
+            con, repo, args.phase, r["id"], interactive=_interactive_terminal(),
+            confirm=owner.ask_terminal, system_user=_system_user(),
         )  # fmt: skip
         log(f"merge {args.phase}: native")
         return merge.merge_phase(con, repo, cfg, args.phase, message=args.message or "")
@@ -356,10 +329,9 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     msg = args.message or f"merge: UT {f['phase']} {f['title']}"
     # Nobody merges but the owner: any phase needs a person answering `y` at a terminal.
     _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
-    core._event(  # pyright: ignore[reportPrivateUsage]
-        con, "merge_confirmed", _system_user(), args.phase,
-        review=r["id"], tty=_interactive_terminal(),
-    )  # fmt: skip
+    owner.record_confirmed(
+        con, args.phase, r["id"], system_user=_system_user(), tty=_interactive_terminal()
+    )
     log(f"merge {args.phase}: {script.name} {phase} {r['id']}")
     # both spellings of each variable, so scripts written for the old names keep working
     script_env = {
@@ -868,7 +840,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="the user authorizes the critical merge (asks for confirmation)",
     )
     v.add_argument("--no-fetch", "--sem-fetch", dest="no_fetch", action="store_true")
+    t = sub.add_parser("tui", help="opens the terminal UI (needs the `tui` extra)")
+    t.add_argument("--theme", choices=tui_themes.THEME_NAMES, help="nordic (default) or neutral")
+    t.add_argument("--project", metavar="NAME", help="preselects this project")
     return p
+
+
+def _textual_installed() -> bool:
+    return importlib.util.find_spec("textual") is not None
+
+
+def _known_project(name: str) -> bool:
+    return any(name in (project.id, project.name) for project in overview.discover())
+
+
+def _launch_tui(
+    *, appearance: tui_themes.Appearance, project: str | None, poll_interval: float
+) -> None:
+    from bifrost.tui.app import run_tui  # lazy: Textual comes with the `tui` extra only
+
+    run_tui(appearance=appearance, project=project, poll_interval=poll_interval)
+
+
+def _tui(args: argparse.Namespace) -> int:
+    if not _textual_installed():
+        print(  # noqa: T201
+            "bifrost tui needs the tui extra; install with: uv sync --extra tui", file=sys.stderr
+        )
+        return 1
+    if not _interactive_terminal():
+        print(  # noqa: T201
+            "bifrost tui needs an interactive terminal (stdin and stdout must be a TTY)",
+            file=sys.stderr,
+        )
+        return 1
+    config = tui_themes.default_config_path()
+    appearance = tui_themes.resolve_appearance(
+        flag=args.theme,
+        env=os.environ,
+        config_theme=tui_themes.read_config_theme(config),
+    )
+    poll_interval = tui_themes.read_poll_interval(config)
+    if args.project is not None and not _known_project(args.project):
+        raise core.BifrostError(f"unknown project: {args.project}", code="PROJECT_UNKNOWN")
+    _launch_tui(appearance=appearance, project=args.project, poll_interval=poll_interval)
+    return 0
 
 
 # Commands that never open the state database.
@@ -894,6 +910,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if args.command in ("connect", "disconnect", "doctor"):
             return _manage(args)
+        if args.command == "tui":
+            return _tui(args)
         result = _execute(args)
     except _TimedOut:
         print("bifrost: timed out with nothing new", file=sys.stderr)  # noqa: T201

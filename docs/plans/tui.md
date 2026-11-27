@@ -2,7 +2,7 @@
 id = "bifrost-tui"
 title = "Terminal UI to manage projects, agents and the execution queue"
 kind = "plan"
-status = "draft"
+status = "done"
 owner = "raldney"
 area = "tui"
 created_at = 2026-11-17

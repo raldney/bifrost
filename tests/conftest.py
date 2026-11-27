@@ -3,6 +3,7 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -85,3 +86,64 @@ def merge_(repo: Path, branch: str) -> None:
     git(repo, "merge", "--no-ff", "-q", "-m", "merge", branch)
     git(repo, "push", "-q", "origin", "integ")
     git(repo, "checkout", "-q", "main")
+
+
+# ── TUI fixtures: a seeded project and the notices (their modules skip without Textual)
+
+ALPHA = "alpha-1a2b3c4d"
+BETA = "beta-5e6f7a8b"
+DELTA = "delta-0f1e2d3c"
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Every notification as (severity, message), recorded before it is shown."""
+    seen: list[tuple[str, str]] = []
+    from bifrost.tui.app import BifrostApp  # lazy: the core runs without the tui extra
+
+    real = BifrostApp.notify
+
+    def record(self: Any, message: object, **options: Any) -> None:
+        seen.append((str(options.get("severity", "information")), str(message)))
+        real(self, message, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(BifrostApp, "notify", record)
+    return seen
+
+
+@pytest.fixture
+def world(tmp_path: Path, repo: Path) -> dict[str, Path]:
+    """alpha: p-1 with a review waiting (author gemini-1), p-2 with a verdict for its author
+    gemini-2 (changes_requested by claude-rev), p-3 ready. Its worktrees name the repository, so
+    the app knows it. beta: one phase and no worktree, so its repository is unknown. delta: only
+    a registry entry, no database."""
+    state = tmp_path / "state"
+    alpha = state / ALPHA / "state.db"
+    con = core.open_db(alpha)
+    try:
+        phase(con, "p-1", touches=("a.txt",))
+        phase(con, "p-2", touches=("b.txt",))
+        phase(con, "p-3", touches=("c.txt",))
+        first = core.start_phase(con, repo, "gemini-1", "p-1", fetch=False)
+        commit_file(Path(first["worktree"]), "a.txt")
+        core.request_review(con, Path(first["worktree"]), "gemini-1", "resumo", "ok")
+        second = core.start_phase(con, repo, "gemini-2", "p-2", fetch=False)
+        commit_file(Path(second["worktree"]), "b.txt")
+        review = int(
+            core.request_review(con, Path(second["worktree"]), "gemini-2", "r", "ok")["review"]
+        )
+        core.claim_review(con, "claude-rev", review)
+        core.submit_review(
+            con, repo, "claude-rev", review, "changes_requested", fetch=False,
+            findings=[{"file": "b.txt", "line": 1, "problem": "falta", "expected": "teste"}],
+        )  # fmt: skip
+    finally:
+        con.close()
+    beta = state / BETA / "state.db"
+    con = core.open_db(beta)
+    try:
+        phase(con, "b-1")
+    finally:
+        con.close()
+    (tmp_path / "projects.toml").write_text(f'[projects.{DELTA}]\npath = "{repo}"\n')
+    return {"alpha": alpha, "beta": beta, "repo": repo}

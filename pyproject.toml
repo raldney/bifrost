@@ -9,9 +9,17 @@ dependencies = []
 [project.optional-dependencies]
 # Only the MCP server layer needs the SDK; the core (bifrost/core.py) does not import `mcp`.
 server = ["mcp==2.3.0", "anyio>=4"]
+# Only `bifrost tui` needs Textual; the CLI imports it lazily and prints the install command without it.
+tui = ["textual==8.2.8"]
 
 [dependency-groups]
-dev = ["pytest>=8.3", "pytest-xdist>=3.6", "ruff>=0.14", "pyright>=1.1.400"]
+dev = [
+    "pytest>=8.3",
+    "pytest-xdist>=3.6",
+    "ruff>=0.14",
+    "pyright>=1.1.400",
+    "pytest-textual-snapshot>=1.0.0",
+]
 
 [tool.uv]
 package = false
