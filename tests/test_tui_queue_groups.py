@@ -25,6 +25,7 @@ from bifrost import core
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.screens import PhaseScreen
 from bifrost.tui.themes import NEUTRAL, NORDIC, Appearance
+from tests.conftest import settle_workers
 
 ALPHA = "alpha-1a2b3c4d"
 FAR_FUTURE = 9_999_999_999.0
@@ -124,8 +125,7 @@ def make_app(
 
 
 async def settle(app: App[None], pilot: Pilot[Any]) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 async def until(pilot: Pilot[Any], condition: Callable[[], bool], timeout: float = 10.0) -> None:

@@ -187,6 +187,7 @@ class BifrostApp(App[None]):
         self._write_ctx: tuple[str, int, frozenset[str], bool] | None = None  # the write running
         self._queue_empty = False  # the queue shows its empty text: the Norse arc may show above it
         self._docs: load.DocsRead | None = None  # None: not read yet for this project
+        self._docs_loading = False  # a read of the documents is on its way
         self._docs_filter = ""
         self._doc_shown: overview.Doc | None = None
         self._body_error: str | None = None  # the shown document could not be read
@@ -1363,6 +1364,7 @@ class BifrostApp(App[None]):
     def _reset_docs(self) -> None:
         """A new project: the documents are read again when the Docs tab is shown."""
         self._docs = None
+        self._docs_loading = False
         self._doc_shown = None
         self._body_error = None
         self._docs_filter = ""
@@ -1400,7 +1402,7 @@ class BifrostApp(App[None]):
 
     @on(TabbedContent.TabActivated, "#tabs")
     def _tab_activated(self, event: TabbedContent.TabActivated) -> None:
-        if event.pane.id == "docs" and self._docs is None:
+        if event.pane.id == "docs" and self._docs is None and not self._docs_loading:
             self._load_docs()
         if event.pane.id == "brain" and self._brain is None:
             self._load_brain()
@@ -1563,6 +1565,7 @@ class BifrostApp(App[None]):
         if project is None:
             return
         generation = self._generation
+        self._docs_loading = True
         self.run_worker(
             lambda: self._read_docs(project, generation, phase_id),
             thread=True, group="docs", exclusive=True, exit_on_error=False,
@@ -1575,6 +1578,7 @@ class BifrostApp(App[None]):
         if generation != self._generation:
             return
         self._docs = read
+        self._docs_loading = False
         self._render_docs()
         if phase_id is not None:
             self._reveal_phase_doc(phase_id, read)
@@ -1635,6 +1639,10 @@ class BifrostApp(App[None]):
 
     def _select_doc_node(self, doc: overview.Doc) -> None:
         tree = self._docs_tree()
+        # A node gets its line only when the tree lays its lines out, and a tree that was just
+        # rebuilt has not done it yet: reading `last_line` does it, so the cursor lands on the
+        # document and not on the first line.
+        _ = tree.last_line
         for group in tree.root.children:
             for leaf in group.children:
                 if isinstance(leaf.data, overview.Doc) and leaf.data.path == doc.path:
