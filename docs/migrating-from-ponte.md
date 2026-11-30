@@ -273,6 +273,15 @@ The old `BIFROST_*` names are read as a fallback. The merge hooks and the legacy
 
 The built-in list of critical files contains both the old and the new `.bifrost/` names, so either one is protected.
 
+### Later cleanups
+
+| Old | New |
+|---|---|
+| `_comum.md` as the default of `common_rules` | `_common.md`. A units directory that only has `_comum.md` keeps using it; rename the file when convenient. |
+| `S3_PREFIXO_CHAVES=dev-<agent>` always in the `env` of `start_phase` | Nothing by default. A repository that needs it writes `[phase_env]` in `.bifrost/config.toml`: `S3_PREFIXO_CHAVES = "dev-{agent}"`. |
+| Indexes `idx_reviews_fase`, `idx_edges_destino`, `idx_agents_abertas`, `idx_reviews_um_aberto` | `idx_reviews_phase`, `idx_edges_target`, `idx_agents_open`, `idx_reviews_one_open`. The old ones are dropped the first time the database is opened; nothing to run. |
+| State only in `~/.local/state/bifrost` | `$XDG_STATE_HOME/bifrost` when the variable is set. An existing database in `~/.local/state/bifrost` keeps being used until the XDG root has one for the repository. |
+
 `bifrost migrate` renames the mirror files (`state.jsonl`, `memory.jsonl`), the server log and the plan markers. It does
 not rewrite config keys: the aliases cover them, and `bifrost doctor` warns about them.
 
