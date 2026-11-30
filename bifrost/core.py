@@ -10,6 +10,7 @@ deterministic rules that answer "what is unblocked right now" (`ready_work`).
 """
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -335,13 +336,15 @@ def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = Non
     merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
     (taken out of the plan for good by `abandon`; checked after MERGED and before the reviews).
     Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
-    now = _now(now)
-    f = _phase(con, phase_id)
+    return _status_from(_phase(con, phase_id), _last_review(con, phase_id), _now(now))
+
+
+def _status_from(f: sqlite3.Row, r: sqlite3.Row | None, now: float) -> str:
+    """The status of the phase `f`, given its last review `r` (None: never asked for one)."""
     if f["merged_sha"]:
         return "MERGED"
     if f["dropped_at"] is not None:
         return "DROPPED"
-    r = _last_review(con, phase_id)
     if r is not None:
         if r["verdict"] == "changes_requested":
             return "CHANGES_REQUESTED"
@@ -375,11 +378,47 @@ def blockers(con: sqlite3.Connection, phase_id: str, now: float | None = None) -
     return _pending_blockers(con, phase_id, _now(now))
 
 
-def _conflict(con: sqlite3.Connection, phase: sqlite3.Row, now: float) -> str | None:
+@dataclasses.dataclass(frozen=True)
+class _Board:
+    """Every phase with its derived status and its dependencies, read once (three queries). The
+    queue asks the same questions of every phase: answering each one from the database made
+    `ready_work` grow with the square of the number of phases."""
+
+    phases: list[sqlite3.Row]
+    status: dict[str, str]
+    waits_on: dict[str, list[str]]  # phase -> the phases that block it, merged or not
+    active: list[sqlite3.Row]  # the phases in ACTIVE_STATUSES, in queue order
+
+    def pending_blockers(self, phase_id: str) -> list[str]:
+        return [
+            i
+            for i in self.waits_on.get(phase_id, [])
+            if self.status[i] not in ("MERGED", "DROPPED")
+        ]
+
+
+def _board(con: sqlite3.Connection, now: float) -> _Board:
+    phases = _phases(con)
+    last = {
+        r["phase_id"]: r
+        for r in con.execute(
+            "SELECT phase_id, verdict FROM reviews"
+            " WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY phase_id)"
+        )
+    }
+    status = {f["id"]: _status_from(f, last.get(f["id"]), now) for f in phases}
+    waits_on: dict[str, list[str]] = {}
+    for r in con.execute("SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY rowid"):
+        waits_on.setdefault(r["to_id"], []).append(r["from_id"])
+    active = [f for f in phases if status[f["id"]] in ACTIVE_STATUSES]
+    return _Board(phases, status, waits_on, active)
+
+
+def _conflict(board: _Board, phase: sqlite3.Row) -> str | None:
     """Lane or files already in use by an active phase (units in a lane do not run together)."""
     mine = json.loads(phase["touches"])
-    for other in _phases(con):
-        if other["id"] == phase["id"] or phase_status(con, other["id"], now) not in ACTIVE_STATUSES:
+    for other in board.active:
+        if other["id"] == phase["id"]:
             continue
         if phase["lane"] and phase["lane"] == other["lane"]:
             return f"lane {phase['lane']} occupied by {other['id']}"
@@ -388,24 +427,18 @@ def _conflict(con: sqlite3.Connection, phase: sqlite3.Row, now: float) -> str | 
     return None
 
 
-def _active(con: sqlite3.Connection, now: float) -> list[str]:
-    return [f["id"] for f in _phases(con) if phase_status(con, f["id"], now) in ACTIVE_STATUSES]
-
-
 def _cfg(config: Config | None) -> Config:
     """The repository configuration; without it, the generic defaults."""
     return config or Config()
 
 
-def _ineligible_reason(
-    con: sqlite3.Connection, phase: sqlite3.Row, now: float, limit: int
-) -> str | None:
-    pending_blockers = _pending_blockers(con, phase["id"], now)
+def _ineligible_reason(board: _Board, phase: sqlite3.Row, limit: int) -> str | None:
+    pending_blockers = board.pending_blockers(phase["id"])
     if pending_blockers:
         return "waits for " + ", ".join(pending_blockers)
-    if (c := _conflict(con, phase, now)) is not None:
+    if (c := _conflict(board, phase)) is not None:
         return c
-    if len(_active(con, now)) >= limit:
+    if len(board.active) >= limit:
         return f"limit of {limit} agents in parallel"
     return None
 
@@ -464,14 +497,15 @@ def ready_work(
     candidates: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}
     waiting: list[dict[str, str]] = []
-    for f in _phases(con):
-        st = phase_status(con, f["id"], now)
+    board = _board(con, now)
+    for f in board.phases:
+        st = board.status[f["id"]]
         if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
             r = _last_review(con, f["id"])
             n = len(json.loads(r["findings"] or "[]")) if r else 0
             p1.append({"priority": 1, "action": "fix", "phase": f["id"], "findings": n})
         elif st in ("OPEN", "ABANDONED"):
-            reason = _ineligible_reason(con, f, now, limit)
+            reason = _ineligible_reason(board, f, limit)
             if reason is not None:
                 waiting.append({"phase": f["id"], "reason": reason})
                 continue
@@ -480,16 +514,15 @@ def ready_work(
                 {"priority": 2, "action": action, "phase": f["id"], "title": f["title"]}
             )
             lanes[f["id"]] = f["lane"]
-    slots = max(limit - len(_active(con, now)), 0)
+    slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
-    all_phases = _phases(con)
-    merged = sum(1 for f in all_phases if f["merged_sha"])
+    merged = sum(1 for f in board.phases if f["merged_sha"])
     return {
         "agent": agent,
         "queue": p1 + p2,
         "waiting": (waiting + deferred)[:10],
-        "active": _active(con, now),
-        "merged": f"{merged}/{len(all_phases)}",
+        "active": [f["id"] for f in board.active],
+        "merged": f"{merged}/{len(board.phases)}",
     }
 
 
@@ -519,7 +552,7 @@ def start_phase(
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
             )
-        reason = _ineligible_reason(con, f, now, limit)
+        reason = _ineligible_reason(_board(con, now), f, limit)
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
