@@ -120,6 +120,7 @@ def test_discover_creates_nothing_when_the_state_root_is_missing(tmp_path: Path)
 
 def test_default_state_root_is_under_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_STATE_HOME")
     _db(tmp_path / ".local" / "state" / "bifrost", "ponte-0f0f0f0f")
 
     projects = overview.discover(registry=tmp_path / "no-registry.toml")
@@ -530,3 +531,15 @@ def test_project_without_a_database_reads_as_empty_and_creates_nothing(tmp_path:
     assert overview.agents(project) == []
     assert overview.events_after(project, 0) == []
     assert not (root / "extrator").exists()
+
+
+def test_default_state_root_follows_xdg_state_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    _db(tmp_path / "xdg" / "bifrost", "alpha-0f0f0f0f")
+
+    projects = overview.discover(registry=tmp_path / "no-registry.toml")
+
+    assert [p.id for p in projects] == ["alpha-0f0f0f0f"]

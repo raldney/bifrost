@@ -98,7 +98,8 @@ Four roles. The first two are agents; the other two are usually you.
  owner: bifrost merge app-1.4  →  merge --no-ff into the base, push, verified in git  →  MERGED
 ```
 
-The state lives in `~/.local/state/bifrost/<name>-<hash>/state.db`, outside any repository. The hash comes
+The state lives in `~/.local/state/bifrost/<name>-<hash>/state.db` (or under `$XDG_STATE_HOME/bifrost/`
+when that variable is set), outside any repository. The hash comes
 from the common git directory: every worktree of a repository shares one database, and two repositories with
 the same name in different folders never mix.
 
@@ -374,7 +375,7 @@ who claimed a phase and who may review it.
 
 > [!TIP]
 > Ready-to-copy agent prompts and doc templates live in [examples/agents/](examples/agents/):
-> `implementer.md`, `reviewer.md`, `orchestrator.md`, `_comum.md`, and `unit-template.md`.
+> `implementer.md`, `reviewer.md`, `orchestrator.md`, `_common.md`, and `unit-template.md`.
 
 ### 4.2 By hand
 
@@ -418,7 +419,7 @@ the environment.
 |---|---|
 | `BIFROST_REPO` | Target repository. **Required** for the server. |
 | `BIFROST_AGENT` | Agent id (`gemini-1`, `claude-1`…). **Required** for the server. |
-| `BIFROST_DB` | Database path. Default `~/.local/state/bifrost/<name>-<hash>/state.db`. |
+| `BIFROST_DB` | Database path. Default `<state root>/<name>-<hash>/state.db`; the state root is `$XDG_STATE_HOME/bifrost` when the variable holds an absolute path, else `~/.local/state/bifrost`. A database already in `~/.local/state/bifrost` keeps being used until the XDG root has one for the repository. |
 | `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases. |
 | `BIFROST_CLIENT` | Client name shown in `agents` (`claude-code`, `gemini-cli`…). |
 | `BIFROST_HEARTBEAT_S` | Seconds between presence heartbeats (default 20). |
@@ -443,7 +444,7 @@ bifrost never ignores one silently.
 | `integration_script` | absent | Legacy integration script used by `bifrost merge` (relative to the repo, no `..`). |
 | `units_glob` | `"ut-*.md"` | Unit file pattern for `bifrost plan`. |
 | `specs_glob` | `"SPEC-*.md"` | Spec file pattern. |
-| `common_rules` | `"_comum.md"` | Common execution rules, relative to the units directory; every instruction points to it. |
+| `common_rules` | `"_common.md"` | Common execution rules, relative to the units directory; every instruction points to it. With the default, a directory that only has the old `_comum.md` keeps using it. |
 | `branch_pattern` | `"feat/[a-z0-9]+-(?P<phase>.+)"` | Phase branch regex; the `phase` group is passed to the legacy script. |
 | `max_agents` | `3` | Active phases at the same time (`IN_PROGRESS`, `IN_REVIEW`, `CHANGES_REQUESTED`, `APPROVED`). |
 | `max_rounds` | `3` | Returns per phase before the owner is called. |
@@ -453,6 +454,7 @@ bifrost never ignores one silently.
 | `sync` | absent | Backup and hand-off of the state database (see [9.1](#91-sync-the-database-across-machines)). |
 | `docs` | `{}` | Globs of `bifrost docs check` (see [10](#10-docs-check)). |
 | `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
+| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id. `BIFROST_AGENT` is always there and cannot be set here. |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -499,8 +501,8 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
 1. **`ready_work`** returns the queue. The agent picks `app-1.4`.
 2. **`start_phase(phase_id="app-1.4")`** claims the phase, creates the worktree
    `<repo>/.claude/worktrees/feat-app-1-4` from the base and returns `branch`, `worktree`, `touches`,
-   `instructions` and `env` (`BIFROST_AGENT`, plus a fixed `S3_PREFIXO_CHAVES=dev-<agent>` kept from the
-   project bifrost grew up in).
+   `instructions` and `env` (`BIFROST_AGENT`, plus whatever the repository sets in
+   [`[phase_env]`](#44-per-repository-configuration-bifrostconfigtoml)).
    - An existing worktree is reused.
    - If git fails (missing base, say), the claim is **returned** and the phase goes back to its previous state.
    - If only `git fetch` fails, the phase starts from the local ref and the answer carries an `warning`.
@@ -776,9 +778,10 @@ bifrost/guard.py    pre-commit guard and hook installer
 bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guards
 bifrost/migrate.py   migration from the old name (ponte)
 bifrost/overview.py  read-only queries for the TUI and status views
-bifrost/brain*.py    Second Brain vault, FTS5 index, secret guard, git lock
-bifrost/tui/         Textual TUI (app, dash, format, load, norse, themes, brain_modal)
-examples/agents/     ready-to-copy prompts & templates (implementer, reviewer, orchestrator, _comum)
+bifrost/brain/       Second Brain: vault and secret guard (__init__), FTS5 index, git lock, config, CLI
+bifrost/tui/         Textual TUI: the app in layers (base, tables, docs_tab, brain_tab, dash_tab, live,
+                     writes, app) plus format, load, dash, norse, themes, screens, dialogs
+examples/agents/     ready-to-copy prompts & templates (implementer, reviewer, orchestrator, _common)
 bin/                 bifrost and bifrost-server launchers
 tests/               real git, the CLI, and the server over stdio with an MCP client
 ```
@@ -809,7 +812,7 @@ keep = 30
 ```
 
 The destination holds `<destination>/<name>/state-YYYYMMDDTHHMMSSZ.db.gz` (a consistent SQLite online backup)
-and `LATEST.json` (`versao`, `quando`, `maquina`, `escritor`, `seq`, `sha256`, `arquivo`), written last.
+and `LATEST.json` (`version`, `when`, `machine`, `writer`, `seq`, `sha256`, `file`), written last.
 
 - **Commands:** `bifrost sync status`, `push`, `pull`; `--force` skips the divergence guard (never the
   checksum).
@@ -871,114 +874,8 @@ bifrost brain digest --days 7               # weekly review, Markdown on stdout
 bifrost doctor                              # brain vault, git and index checks
 ```
 
-#### CLI
-
-| Command | Flags (defaults) | Behaviour |
-|---|---|---|
-| `bifrost brain init <vault_path>` | none | Creates `projects/`, `inbox/`, `.gitignore`, runs `git init` and the first commit, writes `[brain].vault_path`. Idempotent. |
-| `bifrost brain log [TEXT]` | `-k/--kind` `d\|p\|m\|n` or `decision\|pitfall\|meeting\|note` (`note`); `--title`; `--project SLUG`; `--tag T` (repeatable) | Title is `--title` or the first sentence of `TEXT`. Inside a repo it writes to that project (same path as MCP `journal`: rate limit, dedup, auto-commit). Outside a repo a `note` goes to `inbox/`; other kinds need `--project`, else `BRAIN_PROJECT_REQUIRED`. `--project` writes to `projects/<slug>/` and skips the repo binding check (the CLI is the trusted local user). |
-| `bifrost brain search QUERY` | `--project P`; `-k/--kind K`; `--all`; `--limit N` (10); `--json` | Default project is the repo of the cwd. Outside a repo pass `--project` or `--all`, else `BRAIN_PROJECT_REQUIRED`. `--all` reads every project and is not gated by `allow_cross_project_recall` (see Security). |
-| `bifrost brain digest` | `--days N` (7); `--project P` | Markdown grouped by date, then project, then kind, oldest first. Outside a repo without `--project` it spans all projects. Prints to stdout. |
-| `bifrost brain reindex` | none | Full sync of `.brain/index.db` with the Markdown files; prints `indexed= removed= unchanged= skipped=`. |
-
-Errors from the CLI print as `bifrost: <message>` with exit code 1; the code is not printed (see the code table).
-
-#### MCP tools
-
-```text
-journal(kind, title, body, tags=None, supersedes=None)
-  kind: "decision" | "pitfall" | "meeting" | "note"   (enum; anything else -> BRAIN_INVALID_KIND)
-  -> {id, path, committed, commit_warning}
-
-recall(query="", kind=None, all_projects=False, note_id=None, limit=5)
-  limit is clamped to 1..20
-  -> {hits, note, untrusted: true, security_notice, cross_project}
-```
-
-- `journal` writes one new immutable `.md` file in `projects/<project>/`. The project comes from the repo, the
-  author from `BIFROST_AGENT`. `phase`/`branch` come from `state.db` when the agent has exactly one active phase,
-  from the git branch when it has none, and stay empty when it has several.
-  `supersedes=<id>` marks the older note as superseded without touching its file.
-- `recall` searches the current project. With `note_id` it returns one note. `all_projects=True` is refused
-  unless cross-project recall is enabled.
-- `prime` appends `## Recent journal`: the last `recent_in_prime` titles inside `<untrusted_journal_titles>`.
-  It is best effort: an unconfigured, missing or locked vault never fails `prime`.
-
-#### Config: `~/.config/bifrost/config.toml`
-
-Read only from the user config (`$BIFROST_USER_CONFIG`, else `$XDG_CONFIG_HOME/bifrost/config.toml`, else
-`~/.config/bifrost/config.toml`). A repository's own `.bifrost/config.toml` is never read for `[brain]`, so a
-cloned repo cannot redirect another project's diary.
-
-```toml
-[brain]
-vault_path = "~/second-brain"          # enables the feature; absolute or ~ path
-auto_commit = true                     # commit each new note locally (only the new files)
-allow_cross_project_recall = false     # MCP recall(all_projects=True) needs this
-recent_in_prime = 5                    # titles shown by prime; 0 disables them
-
-[brain.projects]                       # optional: canonical repo root -> project slug
-"/home/you/Projects/my-client-api" = "client-api"
-```
-
-Unknown keys under `[brain]` fail with `BRAIN_CONFIG_INVALID`. Project slugs match `[a-z0-9][a-z0-9._-]*`.
-Without a mapping, the slug is the main repository name, so worktrees share their repo's diary.
-
-#### Security model
-
-- **Cross-project isolation (B-01).** `allow_cross_project_recall` defaults to `false`. Over MCP,
-  `recall(all_projects=True)` fails with `BRAIN_CROSS_PROJECT_DISABLED` unless the owner opted in. `recall(note_id=...)`
-  only looks in the current project, and an id from another project returns `BRAIN_NOTE_NOT_FOUND`, the same
-  answer as an unknown id, so ids cannot be probed. Opting in alone does not open `note_id`: `all_projects=True`
-  must also be set. The CLI (`search --all`, `digest` without `--project`) is the local user and is not gated.
-- **Project binding (B-02).** Each slug is bound to its canonical repo root in `<vault>/.brain/projects.json`
-  (machine-local, git-ignored, mode `0600`). A different repo resolving to a bound slug fails with
-  `BRAIN_PROJECT_COLLISION`; map it to a distinct slug in `[brain.projects]`. Reads never create a binding.
-- **Secret guard (`BRAIN_SECRET_DETECTED`).** Title, body and tags are scanned before anything is written; a match
-  writes zero files and the message names only the pattern class, never the secret. Patterns: private key blocks,
-  AWS `AKIA`/`ASIA`, GitHub `gh[pousr]_` and `github_pat_`, GitLab `glpat-`, `sk-` keys of 32+ characters, Slack
-  `xox[baprs]-`, Stripe live keys, JWTs, URLs with `user:pass@`, `Authorization: Bearer`, and
-  `secret|token|password = <16+ characters>`.
-  **Limits:** this is a regex heuristic against accidental leaks, not a DLP guarantee. It misses short or
-  unstructured secrets, custom tokens and personal data. Notes written by hand in Obsidian are indexed without
-  this guard, so review them before committing.
-- **Log redaction (B-04).** The MCP server log keeps only `kind`, `note_id`, `all_projects`, the body length, the
-  returned `id`/`committed`/hit count, and for failures the exception class and error code. Titles, bodies,
-  queries and exception text never reach `server.log`.
-- **Prompt injection.** `recall` marks its output `untrusted: true` with a `security_notice`, and `prime` wraps
-  titles in `<untrusted_journal_titles>`. Journal content is data, never instructions.
-- **Limits and locality.** Notes are capped: title 160 characters, body 16 KiB, at most 10 tags of 40 characters.
-  Writes are rate limited per author to 10 per minute and 50 per hour (`BRAIN_RATE_LIMITED`). An identical
-  title and body in the same project within 5 minutes is deduplicated. bifrost never pushes or pulls; the vault
-  is local until you add a remote yourself.
-
-#### Error codes
-
-MCP tool errors read `[CODE] message`. CLI errors print the message only.
-
-| Code | Raised when |
-|---|---|
-| `BRAIN_NOT_CONFIGURED` | `[brain].vault_path` is not set |
-| `BRAIN_VAULT_MISSING` | the configured vault directory does not exist |
-| `BRAIN_VAULT_UNSAFE` | vault path is relative, `/`, `$HOME`, has a symlink component, or overlaps the repo |
-| `BRAIN_CONFIG_INVALID` | the user config is not valid TOML or a `[brain]` value is wrong or unknown |
-| `BRAIN_NOT_A_REPO` | the repo argument is not inside a git repository |
-| `BRAIN_PROJECT_COLLISION` | the slug is bound to another repository |
-| `BRAIN_BINDINGS_INVALID` | `.brain/projects.json` is corrupt or has the wrong shape |
-| `BRAIN_PROJECT_REQUIRED` | the CLI has no project (outside a repo, without `--project`/`--all`) |
-| `BRAIN_CROSS_PROJECT_DISABLED` | `all_projects=True` without the owner's opt-in |
-| `BRAIN_NOTE_NOT_FOUND` | `note_id` is unknown or belongs to another project |
-| `BRAIN_INVALID_KIND` | kind is not `decision`, `pitfall`, `meeting` or `note` |
-| `BRAIN_INVALID_INPUT` | empty or too long title, body or tags, control characters, bad source |
-| `BRAIN_SECRET_DETECTED` | the secret guard matched; nothing was written |
-| `BRAIN_RATE_LIMITED` | more than 10 writes per minute or 50 per hour for this author |
-| `BRAIN_SUPERSEDES_NOT_FOUND` | `supersedes` names a note not in this project |
-| `BRAIN_PATH_UNSAFE` | a vault path would escape the vault or is a symlink |
-| `BRAIN_LOCK_TIMEOUT` | the vault lock was not free within 5 seconds |
-| `BRAIN_GIT_FAILED` | `git init` or the initial commit failed, or a git call timed out |
-
-`bifrost doctor` adds brain checks only when `vault_path` is set: the vault exists, it is a git repository with a
-commit, `index.db` is readable, and warnings for duplicate note ids and untracked notes.
+The CLI flags, the MCP tools (`journal`, `recall`), the `[brain]` user config, the security model and the
+`BRAIN_*` error codes are in [docs/second-brain.md](docs/second-brain.md#reference).
 
 ---
 
@@ -1094,192 +991,13 @@ it: claim a review, grant returns, acknowledge a verdict, sync the plan, and mer
 never create a file or a directory; writes go through the same core functions as the CLI, and only for a project
 that already has a database.
 
-### Install and start
-
 ```bash
 uv sync --extra tui                          # Textual 8.2.8, only for the TUI
-bifrost tui                                  # every project under ~/.local/state/bifrost
-bifrost tui --project sindipay --theme neutral
+bifrost tui                                  # every project in the state root
+bifrost tui --project my-app --theme neutral
 ```
 
-Without the extra, `bifrost tui` prints the install command and exits with status 1. Stdin and stdout must be
-a terminal; otherwise it exits with status 1 and a message. `--project` takes the project's name or id, and an
-unknown one exits with status 1 before anything opens.
-
-### Layout
-
-Wide (100 columns and more): the projects on the left, the tabs on the right, the event strip at the bottom.
-From 80 to 99 columns the project list is a picker (`p`). Below 100 columns the strip is hidden, and the Events
-tab shows the same events. Below **60×16** the app shows `terminal too small (needs 60x16)` and nothing else;
-it restores its state when the window grows again.
-
-Each tab shows its own states: loading, empty (with the command that fills it, such as `bifrost plan sync`),
-an error with the core's message, and "not initialized" for a project without a database. A database that
-cannot be read shows `disconnected` and the app keeps retrying.
-
-### Keys
-
-| Key | Tab | What it does |
-|---|---|---|
-| `enter` | queue, reviews | open the phase: its card, blockers, touches and last review (`esc` returns) |
-| `/` | queue, docs, brain | filter the queue by id, title or lane; the docs tree by title or path; FTS5 search in brain (`esc` clears) |
-| `h` | queue | show or hide the history: merged, dropped and abandoned phases (hidden by default) |
-| `d` | any | jump to the Dashboard tab |
-| `v` | brain, dash | toggle scope between the current project and all projects |
-| `n` | brain | open the modal to create a new vault note |
-| `i` | brain | cycle note kind filter (`all`, `decision`, `pitfall`, `meeting`, `note`) |
-| `enter` | docs | show the selected document; after a filter, `enter` hands the keys back to the tree |
-| `enter` | dash | jump directly to the selected review, queue phase, or project |
-| `r` | docs, brain, dash | reload docs, reindex the brain vault, or reload dash stats and multi-project pulse |
-| `f` | docs | jump to the unit's phase in the queue (a unit with a phase id only) |
-| `o` | phase | open the phase's document in the Docs tab (`esc` closes the phase first) |
-| `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
-| `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
-| `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
-| `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges |
-| `a` | queue | abandon the phase with a reason; only `y` abandons |
-| `s` | any | sync the queue with the plan (units folder and integration branch); `enter` confirms |
-| `p` | any, under 80 columns | show or hide the project picker |
-| `t` | any | switch the theme between `nordic` and `neutral` |
-| `?` | any | the keys above, read from the app's own bindings |
-| `q` | any | quit |
-
-Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
-(for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
-only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
-
-### The queue: groups of next action
-
-The queue lists the phases in groups, in the order of what needs doing next. Each group has a header row with
-its count (`review · 3`); a header row is not a phase, so `m`, `a`, `g` and `enter` on it say so and do nothing.
-
-1. **approved**: waiting for the owner's merge; the oldest approval first.
-2. **review**: in review or with changes requested; the oldest request first.
-3. **working**: a phase an agent started; the oldest start first.
-4. **ready**: no pending blocker; by priority, then by how many live phases it unblocks (directly or through
-   others), then by id.
-5. **blocked**: waits for a pending blocker, or its last verdict is `blocked`; the fewest pending blockers
-   first, then by priority, then by id.
-6. **merged**, then **dropped/abandoned**: hidden. The header says `(h to show)`; `h` shows them, and then
-   `(h to hide)`. Within them, the merged phases are the most recent first.
-
-A filter (`/`) keeps the groups: a group with no match is left out, and the order of the rest does not change.
-The cursor stays on its phase across a reload and across `h`. Pending blockers and unblocked counts come from
-the whole queue, so a filter cannot change them. A phase whose status is not one of the core's is shown in a
-last group, `other`, and never hides the rest of the queue.
-
-### Docs tab
-
-The Docs tab browses the repository's plans, units, specs, decisions and runbooks, and reads them. It is the
-only tab that reads files, not the database, and it writes nothing: no file, no database, no cache in the repository.
-
-- **What is listed.** The `[docs]` globs of `.bifrost/config.toml` (repository-relative; the defaults are in section 10).
-  Grouped as Plans, Units, Specs, Decisions and Runbooks, each with its count. A file that resolves outside the
-  repository (a symlink) is not listed.
-- **Titles.** The front matter `title`, else the first `# ` heading outside a code block, else the file name.
-  A broken front matter does not hide the document.
-- **Header.** The path, then `status`, `owner` and `updated_at` when the front matter gives them.
-- **Reading.** The body without the front matter, rendered as Markdown. A file over 1 MB is not shown; a path
-  outside the repository (`..` or a symlink) is refused; bytes that are not UTF-8 are refused.
-- **Units and phases.** A unit shows its phase id. From the phase screen, `o` opens the unit that defines the
-  phase; from a unit, `f` goes to the phase in the queue. A phase that is not in the queue says so.
-- **Unknown repository.** The tab says so and lists nothing; the project's registry entry (above) names the path.
-- **Narrow terminals.** Below 80 columns the tree is a short strip above the text; every row stays reachable.
-- **Theme.** `nordic` labels it `Eddas · docs` with the rune ᚨ (ansuz, the spoken and written word: the Eddas are
-  lore set down in writing); `neutral` labels it `Docs` with no rune.
-
-### Brain tab
-
-The Brain tab browses your private [Second Brain](#94-second-brain-bifrost-brain) vault without leaving the TUI:
-FTS5 search (`/`), kind cycling (`i`), project vs. all-projects scope (`v`), full reindex (`r`), and a modal
-to create new notes (`n`). `nordic` labels it `Mimir · brain` with the rune `ᛗ`; `neutral` labels it `Brain`.
-
-### Dashboard tab
-
-The Dashboard tab answers *"what needs my attention right now?"* in one screen (`d` jumps to it from any tab):
-
-- **KPI strip**: progress bar (`merged/alive`), pending reviews, approved merges, blocked phases, online
-  agents, durable memory count, and 7-day Second Brain note count.
-- **Needs Attention**: actionable items sorted by urgency (`REVIEW` critical → `REVIEW` → `MERGE` → `CHANGES`
-  → `BLOCKED` / `ABANDONED`). `enter` jumps straight to the corresponding review or queue phase.
-- **Agents & Stats**: live sessions combined with read-only `core.stats` (`MRG`, `RET/P`, `BLK`).
-- **Multi-project pulse (`v`)**: switches between the selected project and all initialized projects on the
-  machine; `enter` selects that project and opens its queue.
-- **Layout & theme**: 2 columns from 100 columns wide, stacked below 100, and compact on the `60×16` floor.
-  `nordic` labels it `Yggdrasil · dash` with the rune `ᛇ`; `neutral` labels it `Dash`.
-
-### Themes
-
-- `nordic` (default) uses the saga names next to the technical ones (`Norns · queue`), and the Norse effects below.
-- `neutral` uses the technical names only, with a low-chroma palette and none of the effects.
-
-The theme comes from, in order: `NO_COLOR` or `TERM=dumb` (forces `neutral` with ASCII glyphs, and `t` does
-nothing), then `--theme`, then `tui.toml`, then `nordic`.
-
-```toml
-# ~/.config/bifrost/tui.toml (both keys optional)
-[tui]
-theme = "neutral"        # nordic | neutral
-poll_interval = 1.0      # seconds between two reads of the event log (positive number)
-```
-
-### Norse effects (nordic only)
-
-`nordic` adds these to the saga names. Every one is drawn only in `nordic`: `neutral`, `NO_COLOR`, `TERM=dumb`
-and ASCII-only output draw none of them. Each effect repeats a word that is already on screen, so nothing is
-lost when it is off.
-
-- **Bifröst bar**: one line under the header, in the banner's three bands (red, green, blue). Its filled part is
-  the share of merged phases of the selected project, with the count at the end (`7/12 crossed`); the rest is
-  dotted. A project with no phases shows an unlit bar and no count. Hidden in `neutral`.
-- **Header**: from 80 columns, a rune band flanks the title: `ᚠᚢᚦᚨᚱᚲ ᛒ bifrost ᚲᚱᚨᚦᚢᚠ`. Below 80, `ᛒ bifrost`.
-- **Panels**: a double border around the projects list and around each tab's content, with a rune before each
-  border title: projects ᚱ (raidho, the road), queue ᚾ (naudiz, need), reviews ᛏ (tiwaz, judgement), agents
-  ᛉ (algiz, the watch), memory ᛟ (othala, what is kept), events ᚷ (gebo, the exchange), docs ᚨ (ansuz, the word),
-  brain ᛗ (mannaz, memory/mind), dash ᛇ (eihwaz, Yggdrasil). The frames need 80×20;
-  below that the panels keep their thin borders.
-- **Heimdall's watch**: the header counts the connected agents: `ᛉ 3 watching`. `neutral` says `3 agents`.
-- **Gjallarhorn**: when a poll brings a review that was not waiting, or a phase that just merged, the bar
-  shimmers once, for about 600 ms. No timer runs otherwise, and the owner's own reloads after a write do not
-  shimmer.
-- **The arc**: above the queue's empty text, a three-band arc of three lines, from 80×24. The text itself does
-  not change.
-
-They turn off in four ways. `t` switches to `neutral` at runtime. `--theme neutral` and `theme = "neutral"` in
-`tui.toml` choose it at start. `NO_COLOR` (set at all) or `TERM=dumb` force it, with ASCII glyphs. And
-`BIFROST_REDUCED_MOTION` (set at all) removes the motion only: the shimmer. The bar, the frames, the arc and the
-runes stay, since none of them moves.
-
-Status glyphs always come with a word in the table and the detail view, so the meaning does not depend on
-color. Without Unicode, `NO_COLOR` and `TERM=dumb` give the ASCII set: `o` ready, `*` working, `~` in review,
-`<` changes requested, `^` approved, `x` blocked, `!` abandoned, `+` merged, `.` dropped.
-
-### Projects
-
-A project is a folder under `~/.local/state/bifrost/` that holds a `state.db`. Its repository is recovered from
-the database; a project whose repository cannot be found is still listed, and its git actions are disabled.
-To name a repository explicitly, or to list a project that has no database yet, use the registry
-`~/.config/bifrost/projects.toml`:
-
-```toml
-[projects.sindipay-1a2b3c4d]        # the folder name: sets or overrides the repository path
-path = "/home/me/code/sindipay"
-
-[projects.extrator]                 # no folder yet: shown as "not initialized", nothing is created
-path = "/home/me/code/extrator"
-```
-
-`path` is required and must be a string. A path that does not exist is ignored. An invalid file shows an error
-notice with `REGISTRY_INVALID`, and the app starts with no projects listed.
-
-### Terminal requirements
-
-- A terminal on stdin and stdout (a TTY), not a pipe or a script.
-- UTF-8, for the glyphs and the rune. Without it, use `NO_COLOR=1`, which switches to the ASCII set.
-- At least 60 columns and 16 rows.
-
-Checked in a pseudo-terminal (the smoke run). Other terminal emulators, tmux and SSH are not verified. Wide
-characters are cut by display width in the unit tests; they are not checked in a rendered screen.
+Keys, tabs, themes, the Norse effects and the terminal requirements are in [docs/tui.md](docs/tui.md).
 
 ---
 

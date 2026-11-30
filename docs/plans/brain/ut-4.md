@@ -21,7 +21,7 @@ updated_at = 2026-11-25
 
 # Unit brain-4: CLI `bifrost brain` subcommands and `doctor` diagnostics
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` (D8) first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` (D8) first.
 
 ## Scope
 Deliver the human-facing CLI (`bifrost brain init|log|search|digest|reindex`) in `bifrost/brain_cli.py`,

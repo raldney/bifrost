@@ -16,9 +16,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost import brain_git
 from bifrost.brain import KINDS, parse_frontmatter, read_nofollow, safe_vault_path
-from bifrost.brain_config import SLUG_RE
+from bifrost.brain import git as brain_git
+from bifrost.brain.config import SLUG_RE
 from bifrost.errors import BifrostError
 
 MAX_FILE_BYTES = 1024 * 1024

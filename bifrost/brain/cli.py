@@ -21,8 +21,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bifrost import brain, brain_git, brain_index, connect
-from bifrost.brain_config import BrainConfig, check_vault_path, load_config, user_config_path
+from bifrost import brain, connect
+from bifrost.brain import git as brain_git
+from bifrost.brain import index as brain_index
+from bifrost.brain.config import BrainConfig, check_vault_path, load_config, user_config_path
 from bifrost.errors import BifrostError
 
 KIND_ALIASES = {"d": "decision", "p": "pitfall", "m": "meeting", "n": "note"}

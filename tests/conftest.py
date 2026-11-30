@@ -68,7 +68,7 @@ def con(tmp_path: Path):
     c.close()
 
 
-def phase(  # noqa: PLR0913
+def phase(
     con, phase_id: str, *, blocked_by=(), lane=None, touches=None, critical=False, priority=2
 ):
     # without `touches` the review is refused (safe default): tests use an open scope, unless `()`
@@ -86,6 +86,17 @@ def merge_(repo: Path, branch: str) -> None:
     git(repo, "merge", "--no-ff", "-q", "-m", "merge", branch)
     git(repo, "push", "-q", "origin", "integ")
     git(repo, "checkout", "-q", "main")
+
+
+async def settle_workers(app: Any, pilot: Any) -> None:
+    """Waits until the app has no worker left and its messages are handled. One result often starts
+    the next worker (the document list, then the body): a single wait returned before the second
+    one, and the test read a half-drawn screen when the machine was busy."""
+    for _ in range(20):
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        if all(worker.is_finished for worker in app.workers):
+            return
 
 
 # ── TUI fixtures: a seeded project and the notices (their modules skip without Textual)

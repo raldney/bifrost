@@ -21,7 +21,7 @@ from bifrost.tui import actions, dialogs, themes
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.screens import PhaseScreen
 from bifrost.tui.themes import NORDIC
-from tests.conftest import DELTA
+from tests.conftest import DELTA, settle_workers
 
 Notice = tuple[str, str]
 
@@ -46,8 +46,7 @@ def make_app(
 
 
 async def settle(app: App[None], pilot: Pilot[None]) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 def tab(app: App[None], pane: str) -> None:

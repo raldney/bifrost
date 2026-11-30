@@ -10,6 +10,7 @@ deterministic rules that answer "what is unblocked right now" (`ready_work`).
 """
 
 import contextlib
+import dataclasses
 import hashlib
 import json
 import os
@@ -39,6 +40,11 @@ _CRITICAL = "critical"
 _LEGACY_CRITICAL = "critica"  # stored by versions before the English rename
 ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
+ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
+# index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
+_LEGACY_INDEXES = (
+    "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
+)  # fmt: skip
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS phases (
@@ -80,10 +86,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     acked INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_reviews_fase ON reviews(phase_id, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_phase ON reviews(phase_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
     WHERE verdict IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_edges_destino ON edges(to_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(to_id);
 CREATE TABLE IF NOT EXISTS agents (
     session TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
@@ -91,7 +97,7 @@ CREATE TABLE IF NOT EXISTS agents (
     cwd TEXT, client TEXT,
     started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
 );
-CREATE INDEX IF NOT EXISTS idx_agents_abertas ON agents(agent) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agents_open ON agents(agent) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -110,14 +116,14 @@ def _repo_identity(repo: Path) -> str:
         ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
     )  # fmt: skip
-    common_rules = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else repo
-    common_rules = common_rules.resolve()
+    common_dir = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else repo
+    common_dir = common_dir.resolve()
     name = (
-        common_rules.parent.name
-        if common_rules.name == ".git"
-        else common_rules.name.removesuffix(".git")
+        common_dir.parent.name
+        if common_dir.name == ".git"
+        else common_dir.name.removesuffix(".git")
     )
-    return f"{name}-{hashlib.sha1(str(common_rules).encode()).hexdigest()[:8]}"
+    return f"{name}-{hashlib.sha1(str(common_dir).encode()).hexdigest()[:8]}"
 
 
 def repo_name(repo: Path) -> str:
@@ -126,10 +132,27 @@ def repo_name(repo: Path) -> str:
     return _repo_identity(repo).rsplit("-", 1)[0]
 
 
+def _home_state_root() -> Path:
+    return Path.home() / ".local" / "state" / "bifrost"
+
+
+def state_root() -> Path:
+    """Where every repository's state folder lives: `$XDG_STATE_HOME/bifrost` when the variable
+    holds an absolute path (the XDG rule: a relative one is ignored), else
+    `~/.local/state/bifrost`."""
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    return Path(xdg) / "bifrost" if xdg and Path(xdg).is_absolute() else _home_state_root()
+
+
 def state_path(repo: Path) -> Path:
-    """`~/.local/state/bifrost/<name>-<hash>/state.db`: outside the tree, the same for every
-    worktree of the repository and never versioned."""
-    return Path.home() / ".local" / "state" / "bifrost" / _repo_identity(repo) / "state.db"
+    """`<state root>/<name>-<hash>/state.db` (see `state_root`): outside the tree, the same for
+    every worktree of the repository and never versioned. A database that already exists under
+    `~/.local/state/bifrost` keeps being used while `$XDG_STATE_HOME` has none for this repository:
+    versions before the variable was read always wrote there, and that state must not vanish."""
+    identity = _repo_identity(repo)
+    path = state_root() / identity / "state.db"
+    legacy = _home_state_root() / identity / "state.db"
+    return legacy if not path.exists() and legacy.exists() else path
 
 
 def open_db(path: Path | str) -> sqlite3.Connection:
@@ -153,7 +176,20 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
     if "dropped_reason" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
+    _drop_legacy_indexes(con)
     _index_one_open(con)
+
+
+def _drop_legacy_indexes(con: sqlite3.Connection) -> None:
+    """The indexes created under their Portuguese names: the schema has just created each one
+    again under its English name, so the old copy only costs writes. Read first, so a database
+    that has none (every one, after the first open) takes no write lock here."""
+    marks = ",".join("?" * len(_LEGACY_INDEXES))
+    found = con.execute(
+        f"SELECT name FROM sqlite_master WHERE type='index' AND name IN ({marks})", _LEGACY_INDEXES
+    ).fetchall()
+    for r in found:
+        con.execute(f"DROP INDEX IF EXISTS {r['name']}")
 
 
 def _index_one_open(con: sqlite3.Connection) -> None:
@@ -162,7 +198,7 @@ def _index_one_open(con: sqlite3.Connection) -> None:
     `bifrost doctor --repair`) marks the extras SUPERSEDED and creates it."""
     with contextlib.suppress(sqlite3.IntegrityError):
         con.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_um_aberto"
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {ONE_OPEN_REVIEW_INDEX}"
             " ON reviews(phase_id) WHERE verdict IS NULL"
         )
 
@@ -278,7 +314,7 @@ def _reaches(con: sqlite3.Connection, source: str, target: str) -> bool:
     return False
 
 
-def upsert_phase(  # noqa: PLR0913
+def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     con: sqlite3.Connection,
     id: str,
     *,
@@ -335,13 +371,15 @@ def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = Non
     merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
     (taken out of the plan for good by `abandon`; checked after MERGED and before the reviews).
     Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
-    now = _now(now)
-    f = _phase(con, phase_id)
+    return _status_from(_phase(con, phase_id), _last_review(con, phase_id), _now(now))
+
+
+def _status_from(f: sqlite3.Row, r: sqlite3.Row | None, now: float) -> str:
+    """The status of the phase `f`, given its last review `r` (None: never asked for one)."""
     if f["merged_sha"]:
         return "MERGED"
     if f["dropped_at"] is not None:
         return "DROPPED"
-    r = _last_review(con, phase_id)
     if r is not None:
         if r["verdict"] == "changes_requested":
             return "CHANGES_REQUESTED"
@@ -375,11 +413,47 @@ def blockers(con: sqlite3.Connection, phase_id: str, now: float | None = None) -
     return _pending_blockers(con, phase_id, _now(now))
 
 
-def _conflict(con: sqlite3.Connection, phase: sqlite3.Row, now: float) -> str | None:
+@dataclasses.dataclass(frozen=True)
+class _Board:
+    """Every phase with its derived status and its dependencies, read once (three queries). The
+    queue asks the same questions of every phase: answering each one from the database made
+    `ready_work` grow with the square of the number of phases."""
+
+    phases: list[sqlite3.Row]
+    status: dict[str, str]
+    waits_on: dict[str, list[str]]  # phase -> the phases that block it, merged or not
+    active: list[sqlite3.Row]  # the phases in ACTIVE_STATUSES, in queue order
+
+    def pending_blockers(self, phase_id: str) -> list[str]:
+        return [
+            i
+            for i in self.waits_on.get(phase_id, [])
+            if self.status[i] not in ("MERGED", "DROPPED")
+        ]
+
+
+def _board(con: sqlite3.Connection, now: float) -> _Board:
+    phases = _phases(con)
+    last = {
+        r["phase_id"]: r
+        for r in con.execute(
+            "SELECT phase_id, verdict FROM reviews"
+            " WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY phase_id)"
+        )
+    }
+    status = {f["id"]: _status_from(f, last.get(f["id"]), now) for f in phases}
+    waits_on: dict[str, list[str]] = {}
+    for r in con.execute("SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY rowid"):
+        waits_on.setdefault(r["to_id"], []).append(r["from_id"])
+    active = [f for f in phases if status[f["id"]] in ACTIVE_STATUSES]
+    return _Board(phases, status, waits_on, active)
+
+
+def _conflict(board: _Board, phase: sqlite3.Row) -> str | None:
     """Lane or files already in use by an active phase (units in a lane do not run together)."""
     mine = json.loads(phase["touches"])
-    for other in _phases(con):
-        if other["id"] == phase["id"] or phase_status(con, other["id"], now) not in ACTIVE_STATUSES:
+    for other in board.active:
+        if other["id"] == phase["id"]:
             continue
         if phase["lane"] and phase["lane"] == other["lane"]:
             return f"lane {phase['lane']} occupied by {other['id']}"
@@ -388,24 +462,18 @@ def _conflict(con: sqlite3.Connection, phase: sqlite3.Row, now: float) -> str | 
     return None
 
 
-def _active(con: sqlite3.Connection, now: float) -> list[str]:
-    return [f["id"] for f in _phases(con) if phase_status(con, f["id"], now) in ACTIVE_STATUSES]
-
-
 def _cfg(config: Config | None) -> Config:
     """The repository configuration; without it, the generic defaults."""
     return config or Config()
 
 
-def _ineligible_reason(
-    con: sqlite3.Connection, phase: sqlite3.Row, now: float, limit: int
-) -> str | None:
-    pending_blockers = _pending_blockers(con, phase["id"], now)
+def _ineligible_reason(board: _Board, phase: sqlite3.Row, limit: int) -> str | None:
+    pending_blockers = board.pending_blockers(phase["id"])
     if pending_blockers:
         return "waits for " + ", ".join(pending_blockers)
-    if (c := _conflict(con, phase, now)) is not None:
+    if (c := _conflict(board, phase)) is not None:
         return c
-    if len(_active(con, now)) >= limit:
+    if len(board.active) >= limit:
         return f"limit of {limit} agents in parallel"
     return None
 
@@ -464,14 +532,15 @@ def ready_work(
     candidates: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}
     waiting: list[dict[str, str]] = []
-    for f in _phases(con):
-        st = phase_status(con, f["id"], now)
+    board = _board(con, now)
+    for f in board.phases:
+        st = board.status[f["id"]]
         if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
             r = _last_review(con, f["id"])
             n = len(json.loads(r["findings"] or "[]")) if r else 0
             p1.append({"priority": 1, "action": "fix", "phase": f["id"], "findings": n})
         elif st in ("OPEN", "ABANDONED"):
-            reason = _ineligible_reason(con, f, now, limit)
+            reason = _ineligible_reason(board, f, limit)
             if reason is not None:
                 waiting.append({"phase": f["id"], "reason": reason})
                 continue
@@ -480,16 +549,15 @@ def ready_work(
                 {"priority": 2, "action": action, "phase": f["id"], "title": f["title"]}
             )
             lanes[f["id"]] = f["lane"]
-    slots = max(limit - len(_active(con, now)), 0)
+    slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
-    all_phases = _phases(con)
-    merged = sum(1 for f in all_phases if f["merged_sha"])
+    merged = sum(1 for f in board.phases if f["merged_sha"])
     return {
         "agent": agent,
         "queue": p1 + p2,
         "waiting": (waiting + deferred)[:10],
-        "active": _active(con, now),
-        "merged": f"{merged}/{len(all_phases)}",
+        "active": [f["id"] for f in board.active],
+        "merged": f"{merged}/{len(board.phases)}",
     }
 
 
@@ -497,7 +565,7 @@ def _worktree_name(branch: str) -> str:
     return branch.replace("/", "-")
 
 
-def start_phase(  # noqa: PLR0913
+def start_phase(
     con: sqlite3.Connection,
     repo: Path,
     agent: str,
@@ -519,7 +587,7 @@ def start_phase(  # noqa: PLR0913
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
             )
-        reason = _ineligible_reason(con, f, now, limit)
+        reason = _ineligible_reason(_board(con, now), f, limit)
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
@@ -551,7 +619,7 @@ def start_phase(  # noqa: PLR0913
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
         "instructions": f["instructions"],
-        "env": {"BIFROST_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
+        "env": {"BIFROST_AGENT": agent, **_cfg(config).phase_environment(agent)},
     }
     if warning:
         output["warning"] = warning
@@ -712,7 +780,7 @@ def _write_request(
     return int(review_id or 0)
 
 
-def request_review(  # noqa: PLR0913
+def request_review(
     con: sqlite3.Connection,
     cwd: Path,
     agent: str,
@@ -921,7 +989,7 @@ def _verify_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> N
         )
 
 
-def _check_verdict(  # noqa: PLR0913
+def _check_verdict(
     r: sqlite3.Row,
     f: sqlite3.Row,
     repo: Path,
@@ -956,7 +1024,7 @@ def _check_verdict(  # noqa: PLR0913
     return []
 
 
-def submit_review(  # noqa: PLR0913
+def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `verdict`
     con: sqlite3.Connection,
     repo: Path,
     agent: str,
@@ -1356,7 +1424,7 @@ def events_since(
     ]  # fmt: skip
 
 
-def agent_connect(  # noqa: PLR0913
+def agent_connect(
     con: sqlite3.Connection,
     agent: str,
     *,
@@ -1371,7 +1439,7 @@ def agent_connect(  # noqa: PLR0913
         return _insert_session(con, agent, pid=pid, cwd=cwd, client=client, now=now)
 
 
-def _insert_session(  # noqa: PLR0913
+def _insert_session(
     con: sqlite3.Connection,
     agent: str,
     *,
@@ -1406,7 +1474,7 @@ def _in_slot(agent: str, base: str) -> bool:
     return re.fullmatch(re.escape(base) + r"-\d+", agent) is not None
 
 
-def agent_connect_slot(  # noqa: PLR0913
+def agent_connect_slot(
     con: sqlite3.Connection,
     base: str,
     *,

@@ -92,7 +92,7 @@ def plan_sync(
     with closing(opener(db)) as con:
         summary = plan.synchronize(
             con, repo, units, base_branch=base_branch, plan="plan",
-            common_rules=units_dir / cfg.common_rules, config=cfg,
+            common_rules=cfg.common_rules_file(units_dir), config=cfg,
         )  # fmt: skip
     return Done(
         f"plan sync: {summary['phases']} phases; new {len(summary['new'])}, "
@@ -205,7 +205,7 @@ def blocker(project: overview.Project, *, needs_repo: bool) -> str | None:
 # ── critical actions: the owner's go-ahead, then the core's own checks ──────────────────────────
 
 
-def merge(  # noqa: PLR0913
+def merge(
     db: Path,
     repo: Path,
     phase: str,
@@ -242,7 +242,7 @@ def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db)
     return Done(f"phase {phase} dropped: no review and no merge", load.ALL_TABS)
 
 
-def merge_preview(  # noqa: PLR0913
+def merge_preview(
     db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
 ) -> Preview:
     head = str(review["head_sha"])[:8]

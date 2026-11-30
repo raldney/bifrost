@@ -23,7 +23,7 @@ def open_rows(con, phase_id):
 
 def _insert_open(con, phase_id, when):
     """Reproduces an old/inconsistent db: another open review in the same phase."""
-    con.execute("DROP INDEX IF EXISTS idx_reviews_um_aberto")
+    con.execute("DROP INDEX IF EXISTS idx_reviews_one_open")
     return con.execute(
         "INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests, changed_files,"
         " commits, created_at) VALUES (?,?,?,?,?,?,?,?)",
@@ -112,7 +112,7 @@ def test_doctor_flags_phase_with_multiple_open_reviews_and_repair_fixes(con, rep
     assert core.phases_with_duplicate_review(con) == {}
     assert con.execute("SELECT status FROM reviews WHERE id=?", (r1["review"],)).fetchone()[0] == "SUPERSEDED"  # fmt: skip  # noqa: E501
     # the unique index exists again after the repair
-    assert con.execute("SELECT 1 FROM sqlite_master WHERE name='idx_reviews_um_aberto'").fetchone()
+    assert con.execute("SELECT 1 FROM sqlite_master WHERE name='idx_reviews_one_open'").fetchone()
 
 
 def test_doctor_verification_on_open_reviews(tmp_path, con, repo):

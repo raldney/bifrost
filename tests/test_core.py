@@ -15,7 +15,7 @@ def ids(queue):
     return [x["phase"] for x in queue["queue"]]
 
 
-def deliver(con, repo, agent, phase_id, file="a.txt", *, config=None):  # noqa: PLR0913
+def deliver(con, repo, agent, phase_id, file="a.txt", *, config=None):
     """Starts the phase, commits a file in its worktree, requests review; returns both."""
     data = core.start_phase(con, repo, agent, phase_id, now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]
@@ -111,6 +111,52 @@ def test_each_agent_call_renews_lease(con, repo):
     assert core.phase_status(con, "a", middle + core.PHASE_LEASE_S - 60) == "IN_PROGRESS"
 
 
+def test_state_follows_xdg_state_home(repo, monkeypatch, tmp_path):
+    monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert core.state_path(repo).parent.parent == tmp_path / "xdg" / "bifrost"
+    # the XDG rule: a relative path is ignored
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    assert core.state_path(repo).parent.parent == tmp_path / "home" / ".local/state/bifrost"
+
+
+def test_state_written_before_xdg_was_read_is_still_found(repo, monkeypatch, tmp_path):
+    monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("XDG_STATE_HOME")
+    old = core.state_path(repo)
+    core.open_db(old).close()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert core.state_path(repo) == old
+    # once the XDG root has a database for this repository, it wins
+    new = tmp_path / "xdg" / "bifrost" / old.parent.name / "state.db"
+    core.open_db(new).close()
+    assert core.state_path(repo) == new
+
+
+def test_indexes_with_the_old_names_are_dropped_on_open(tmp_path):
+    path = tmp_path / "state.db"
+    con = core.open_db(path)
+    con.execute("CREATE INDEX idx_reviews_fase ON reviews(phase_id, id)")
+    con.execute("CREATE INDEX idx_edges_destino ON edges(to_id)")
+    con.execute(
+        "CREATE UNIQUE INDEX idx_reviews_um_aberto ON reviews(phase_id) WHERE verdict IS NULL"
+    )
+    con.close()
+    con = core.open_db(path)
+    names = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    con.close()
+    assert not names & {"idx_reviews_fase", "idx_edges_destino", "idx_reviews_um_aberto"}
+    assert {"idx_reviews_phase", "idx_edges_target", "idx_agents_open"} <= names
+    assert core.ONE_OPEN_REVIEW_INDEX in names
+
+
+def test_start_phase_hands_the_configured_phase_env(con, repo):
+    phase(con, "a")
+    cfg = Config(phase_env={"APP_KEY_PREFIX": "dev-{agent}", "STAGE": "local"})
+    d = core.start_phase(con, repo, "g1", "a", now=T0, config=cfg)
+    assert d["env"] == {"BIFROST_AGENT": "g1", "APP_KEY_PREFIX": "dev-g1", "STAGE": "local"}
+
+
 # ── start_phase ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -119,7 +165,7 @@ def test_start_phase_creates_worktree_from_base_and_isolates_environment(con, re
     d = core.start_phase(con, repo, "g1", "a", now=T0)
     assert d["branch"] == "feat/t-a" and d["base_branch"] == "integ"
     assert d["worktree"].endswith(".claude/worktrees/feat-t-a")
-    assert d["env"] == {"BIFROST_AGENT": "g1", "S3_PREFIXO_CHAVES": "dev-g1"}
+    assert d["env"] == {"BIFROST_AGENT": "g1"}
     base = git(repo, "rev-parse", "origin/integ")
     assert git(repo, "merge-base", "feat/t-a", "origin/integ") == base
     with pytest.raises(BifrostError, match="IN_PROGRESS"):
@@ -368,6 +414,7 @@ def test_inbox_query_uses_index_and_not_directory_scan(con):
 
 
 def test_state_lives_outside_repo(repo, monkeypatch, tmp_path):
+    monkeypatch.delenv("XDG_STATE_HOME")
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
     path = core.state_path(repo)
     assert path.parent.parent == tmp_path / "home" / ".local/state/bifrost"

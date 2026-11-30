@@ -24,7 +24,7 @@ updated_at = 2026-11-25
 
 # Unit brain-3: MCP `journal`/`recall` tools, `prime` integration, log redaction and contract tests
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` (D1, D5, D7) first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` (D1, D5, D7) first.
 
 ## Scope
 Expose `journal` and `recall` over the MCP server (`bifrost/server.py`), integrate sanitized recent

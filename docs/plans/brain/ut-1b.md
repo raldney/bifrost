@@ -21,7 +21,7 @@ updated_at = 2026-11-25
 
 # Unit brain-1b: Non-blocking vault lock, surgical git auto-commit and concurrency hardening
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` (D4) first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` (D4) first.
 
 ## Scope
 Add cross-process locking (`vault.lock`) and rock-solid surgical Git auto-commit (`bifrost/brain_git.py`)

@@ -1,6 +1,6 @@
-# Common Rules (`_comum.md`)
+# Common Rules (`_common.md`)
 
-Place this file in your units directory (e.g. `docs/plans/units/_comum.md`). `bifrost plan sync` points every phase's instructions to it.
+Place this file in your units directory (e.g. `docs/plans/units/_common.md`). `bifrost plan sync` points every phase's instructions to it.
 
 ---
 

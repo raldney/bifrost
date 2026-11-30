@@ -38,6 +38,16 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "T20", "C901", "PLR0913"]
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 
+[tool.ruff.lint.pylint]
+# The functions here take their options as keyword-only arguments (`now`, `config`, `fetch`...),
+# which PLR0913 counts like positional ones: the default of 5 flagged every one of them.
+max-args = 8
+
+[tool.ruff.lint.per-file-ignores]
+# Printing is what these two do: the CLI's output and the log line.
+"bifrost/cli.py" = ["T201"]
+"bifrost/log.py" = ["T201"]
+
 [tool.pyright]
 pythonVersion = "3.14"
 typeCheckingMode = "strict"

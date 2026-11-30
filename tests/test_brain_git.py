@@ -11,7 +11,9 @@ from typing import Any
 
 import pytest
 
-from bifrost import brain, brain_config, brain_git
+from bifrost import brain
+from bifrost.brain import config as brain_config
+from bifrost.brain import git as brain_git
 from bifrost.errors import BifrostError
 from tests.conftest import git
 

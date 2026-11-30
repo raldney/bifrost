@@ -164,7 +164,10 @@ _RESTART_WARNING = (
 def _code_changed() -> bool:
     """Some bifrost .py was changed after this process started (stale server)."""
     try:
-        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _STARTED
+        here = Path(__file__).parent
+        # the server's own code: this folder and the Second Brain package it imports
+        code = [*here.glob("*.py"), *(here / "brain").glob("*.py")]
+        return max(p.stat().st_mtime for p in code) > _STARTED
     except OSError:
         return False
 
@@ -642,7 +645,7 @@ def _register_reviewer(server: MCPServer) -> None:
 
 def _register_admin(server: MCPServer) -> None:
     @server.tool(annotations=_annotate(idempotent=True, destructive=True))  # overwrites the phase
-    def upsert_phase(  # noqa: PLR0913
+    def upsert_phase(  # noqa: PLR0913 - the tool's arguments are its published JSON schema
         id: str,
         plan: str,
         phase: str,

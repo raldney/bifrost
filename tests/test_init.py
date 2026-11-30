@@ -88,13 +88,16 @@ def test_generated_toml_loads_with_defaults(target):
 
 
 def test_every_config_key_appears_with_documented_default(target):
-    """Uncommenting all keys (except `integration_script`, `review_gate`, `merge` and `sync`, which have no default) must give the default Config."""  # noqa: E501
+    """Uncommenting all keys (except `integration_script`, `review_gate`, `merge`, `sync` and `phase_env`, which have no default) must give the default Config."""  # noqa: E501
     init_module.start(target)
     text = (target / ".bifrost" / "config.toml").read_text()
     for field_name in dataclasses.fields(config.Config):
         assert re.search(rf"^# {field_name.name} = ", text, re.M), field_name.name
     ativo = re.sub(
-        r"^# (?!integration_script |review_gate |merge |sync )(\w+ = )", r"\1", text, flags=re.M
+        r"^# (?!integration_script |review_gate |merge |sync |phase_env )(\w+ = )",
+        r"\1",
+        text,
+        flags=re.M,
     )
     (target / ".bifrost" / "config.toml").write_text(ativo)
     assert config.load(target) == config.Config()
