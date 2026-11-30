@@ -25,8 +25,10 @@ BUILTIN_CRITICAL = (
 )
 DEFAULT_BRANCH_PATTERN = r"feat/[a-z0-9]+-(?P<phase>.+)"
 FILES_PLACEHOLDER = "{files}"
+AGENT_PLACEHOLDER = "{agent}"
 DEFAULT_COMMON_RULES = Path("_common.md")
 _LEGACY_COMMON_RULES = Path("_comum.md")  # the default before the English rename
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LEGACY_FILES_PLACEHOLDER = "{arquivos}"
 
 # Old (Portuguese) spelling -> English key. The old one is still read; `legacy_keys` lists it.
@@ -117,6 +119,8 @@ class Config:
     )  # `[specs]` table, read by specs.py
     sync: SyncCfg | None = None  # absent = the feature is off
     docs: DocsCfg = DocsCfg()
+    # `[phase_env]`: extra variables `start_phase` hands to the agent; `{agent}` is its id
+    phase_env: dict[str, str] = field(default_factory=dict[str, str])
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -126,6 +130,10 @@ class Config:
         if self.common_rules == DEFAULT_COMMON_RULES and not path.exists() and legacy.exists():
             return legacy
         return path
+
+    def phase_environment(self, agent: str) -> dict[str, str]:
+        """`[phase_env]` with `{agent}` replaced by the agent's id."""
+        return {k: v.replace(AGENT_PLACEHOLDER, agent) for k, v in self.phase_env.items()}
 
     def is_critical(self, file: str) -> bool:
         """`critical_paths`: an item ending in "/" matches everything under the directory; the
@@ -312,6 +320,19 @@ def _docs(key: str, value: Any) -> DocsCfg:
     return DocsCfg(**{k: _globs(f"{key}.{k}", v) for k, v in t.items()})
 
 
+def _phase_env(key: str, value: Any) -> dict[str, str]:
+    output: dict[str, str] = {}
+    for name, text in _table(key, value).items():
+        if not _ENV_NAME.fullmatch(name):
+            raise ValueError(f"'{key}.{name}' is not a valid environment variable name")
+        if name == "BIFROST_AGENT":
+            raise ValueError(f"'{key}.{name}' is set by bifrost and cannot be overridden")
+        if not isinstance(text, str):
+            raise ValueError(f"'{key}.{name}' must be a string, got {text!r}")
+        output[name] = text
+    return output
+
+
 _READERS: dict[str, Callable[[str, Any], Any]] = {
     "critical_paths": _items_tuple,
     "protected_branches": _item_set,
@@ -328,6 +349,7 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "merge": _merge,
     "sync": _sync,
     "docs": _docs,
+    "phase_env": _phase_env,
 }
 
 

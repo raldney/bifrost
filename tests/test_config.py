@@ -453,6 +453,26 @@ def test_similar_file_to_builtin_is_not_critical(con, repo):
     assert _criticality(con, repo, ".bifrost/config.toml.bak", config.Config()) == "normal"
 
 
+# ── [phase_env] and the common rules file ──────────────────────────────────────────────────────
+
+
+def test_phase_env_is_read_and_fills_the_agent(tmp_path):
+    write(tmp_path, '[phase_env]\nAPP_KEY_PREFIX = "dev-{agent}"\nSTAGE = "local"\n')
+    c = config.load(tmp_path)
+    assert c.phase_environment("g1") == {"APP_KEY_PREFIX": "dev-g1", "STAGE": "local"}
+    assert config.Config().phase_environment("g1") == {}
+
+
+@pytest.mark.parametrize(
+    "body",
+    ['"not a name" = "x"', 'BIFROST_AGENT = "someone-else"', "PORT = 8080"],
+)
+def test_phase_env_refuses_bad_names_and_values(tmp_path, body):
+    write(tmp_path, f"[phase_env]\n{body}\n")
+    with pytest.raises(BifrostError, match="phase_env"):
+        config.load(tmp_path)
+
+
 def test_common_rules_default_falls_back_to_the_old_file_name(tmp_path):
     cfg = config.Config()
     assert cfg.common_rules_file(tmp_path) == tmp_path / "_common.md"

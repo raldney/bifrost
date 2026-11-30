@@ -128,6 +128,13 @@ def test_indexes_with_the_old_names_are_dropped_on_open(tmp_path):
     assert core.ONE_OPEN_REVIEW_INDEX in names
 
 
+def test_start_phase_hands_the_configured_phase_env(con, repo):
+    phase(con, "a")
+    cfg = Config(phase_env={"APP_KEY_PREFIX": "dev-{agent}", "STAGE": "local"})
+    d = core.start_phase(con, repo, "g1", "a", now=T0, config=cfg)
+    assert d["env"] == {"BIFROST_AGENT": "g1", "APP_KEY_PREFIX": "dev-g1", "STAGE": "local"}
+
+
 # ── start_phase ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -136,7 +143,7 @@ def test_start_phase_creates_worktree_from_base_and_isolates_environment(con, re
     d = core.start_phase(con, repo, "g1", "a", now=T0)
     assert d["branch"] == "feat/t-a" and d["base_branch"] == "integ"
     assert d["worktree"].endswith(".claude/worktrees/feat-t-a")
-    assert d["env"] == {"BIFROST_AGENT": "g1", "S3_PREFIXO_CHAVES": "dev-g1"}
+    assert d["env"] == {"BIFROST_AGENT": "g1"}
     base = git(repo, "rev-parse", "origin/integ")
     assert git(repo, "merge-base", "feat/t-a", "origin/integ") == base
     with pytest.raises(BifrostError, match="IN_PROGRESS"):

@@ -602,7 +602,7 @@ def start_phase(
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
         "instructions": f["instructions"],
-        "env": {"BIFROST_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
+        "env": {"BIFROST_AGENT": agent, **_cfg(config).phase_environment(agent)},
     }
     if warning:
         output["warning"] = warning

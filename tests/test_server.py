@@ -83,7 +83,7 @@ def test_full_flow_over_protocol(repo, tmp_path):
         queue = data(await s.call_tool("ready_work", {}))["queue"]
         assert [x["phase"] for x in queue] == ["a"]
         ini = data(await s.call_tool("start_phase", {"phase_id": "a"}))
-        assert ini["env"]["S3_PREFIXO_CHAVES"] == "dev-g1" and ini["touches"] == ["a.txt"]
+        assert ini["env"] == {"BIFROST_AGENT": "g1"} and ini["touches"] == ["a.txt"]
         commit_file(Path(ini["worktree"]), "a.txt")
         request = data(
             await s.call_tool(
