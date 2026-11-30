@@ -25,6 +25,8 @@ BUILTIN_CRITICAL = (
 )
 DEFAULT_BRANCH_PATTERN = r"feat/[a-z0-9]+-(?P<phase>.+)"
 FILES_PLACEHOLDER = "{files}"
+DEFAULT_COMMON_RULES = Path("_common.md")
+_LEGACY_COMMON_RULES = Path("_comum.md")  # the default before the English rename
 _LEGACY_FILES_PLACEHOLDER = "{arquivos}"
 
 # Old (Portuguese) spelling -> English key. The old one is still read; `legacy_keys` lists it.
@@ -103,7 +105,7 @@ class Config:
     integration_script: Path | None = None  # integration script, relative to the repo
     units_glob: str = "ut-*.md"
     specs_glob: str = "SPEC-*.md"
-    common_rules: Path = Path("_comum.md")  # common execution rules, next to the units
+    common_rules: Path = DEFAULT_COMMON_RULES  # common execution rules, next to the units
     branch_pattern: str = DEFAULT_BRANCH_PATTERN  # regex with the `phase` group
     max_agents: int = 3
     max_rounds: int = 3  # returns (changes_requested) per phase before calling the owner
@@ -115,6 +117,15 @@ class Config:
     )  # `[specs]` table, read by specs.py
     sync: SyncCfg | None = None  # absent = the feature is off
     docs: DocsCfg = DocsCfg()
+
+    def common_rules_file(self, units_dir: Path) -> Path:
+        """The common rules of the units in `units_dir`. With the default name, a directory that
+        only has the old default (`_comum.md`) keeps using it."""
+        path = units_dir / self.common_rules
+        legacy = units_dir / _LEGACY_COMMON_RULES
+        if self.common_rules == DEFAULT_COMMON_RULES and not path.exists() and legacy.exists():
+            return legacy
+        return path
 
     def is_critical(self, file: str) -> bool:
         """`critical_paths`: an item ending in "/" matches everything under the directory; the

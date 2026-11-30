@@ -188,7 +188,7 @@ def _plan_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
             units,
             base_branch=args.base_branch,
             plan=ref,
-            common_rules=Path(args.dir) / cfg.common_rules,
+            common_rules=cfg.common_rules_file(Path(args.dir)),
             config=cfg,
         )
         if pruned is not None:

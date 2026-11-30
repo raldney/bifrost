@@ -92,7 +92,7 @@ def plan_sync(
     with closing(opener(db)) as con:
         summary = plan.synchronize(
             con, repo, units, base_branch=base_branch, plan="plan",
-            common_rules=units_dir / cfg.common_rules, config=cfg,
+            common_rules=cfg.common_rules_file(units_dir), config=cfg,
         )  # fmt: skip
     return Done(
         f"plan sync: {summary['phases']} phases; new {len(summary['new'])}, "

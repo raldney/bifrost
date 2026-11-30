@@ -28,7 +28,7 @@ def test_without_file_applies_generic_defaults(tmp_path):
     assert c.integration_script is None
     assert (c.units_glob, c.specs_glob) == ("ut-*.md", "SPEC-*.md")
     assert c.max_agents == 3 and c.max_rounds == 3
-    assert c.common_rules == Path("_comum.md")
+    assert c.common_rules == Path("_common.md")
     assert re.fullmatch(c.branch_pattern, "feat/ut-1.4").group("phase") == "1.4"
     assert re.fullmatch(c.branch_pattern, "feat/t2-a").group("phase") == "a"  # digit in the plan
 
@@ -451,3 +451,15 @@ def test_configured_critical_still_counts_with_builtin(con, repo):
 
 def test_similar_file_to_builtin_is_not_critical(con, repo):
     assert _criticality(con, repo, ".bifrost/config.toml.bak", config.Config()) == "normal"
+
+
+def test_common_rules_default_falls_back_to_the_old_file_name(tmp_path):
+    cfg = config.Config()
+    assert cfg.common_rules_file(tmp_path) == tmp_path / "_common.md"
+    (tmp_path / "_comum.md").write_text("# Regras\n")
+    assert cfg.common_rules_file(tmp_path) == tmp_path / "_comum.md"
+    (tmp_path / "_common.md").write_text("# Rules\n")
+    assert cfg.common_rules_file(tmp_path) == tmp_path / "_common.md"
+    # a name the config chose is never replaced
+    chosen = config.Config(common_rules=Path("rules.md"))
+    assert chosen.common_rules_file(tmp_path) == tmp_path / "rules.md"

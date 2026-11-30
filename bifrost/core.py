@@ -116,14 +116,14 @@ def _repo_identity(repo: Path) -> str:
         ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True, text=True, check=False,
     )  # fmt: skip
-    common_rules = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else repo
-    common_rules = common_rules.resolve()
+    common_dir = Path(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else repo
+    common_dir = common_dir.resolve()
     name = (
-        common_rules.parent.name
-        if common_rules.name == ".git"
-        else common_rules.name.removesuffix(".git")
+        common_dir.parent.name
+        if common_dir.name == ".git"
+        else common_dir.name.removesuffix(".git")
     )
-    return f"{name}-{hashlib.sha1(str(common_rules).encode()).hexdigest()[:8]}"
+    return f"{name}-{hashlib.sha1(str(common_dir).encode()).hexdigest()[:8]}"
 
 
 def repo_name(repo: Path) -> str:

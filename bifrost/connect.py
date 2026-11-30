@@ -70,8 +70,8 @@ def repo_root(start_from: Path) -> Path | None:
     )  # fmt: skip
     if r.returncode != 0 or not r.stdout.strip():
         return None
-    common_rules = Path(r.stdout.strip())
-    return common_rules.parent if common_rules.name == ".git" else common_rules
+    common_dir = Path(r.stdout.strip())
+    return common_dir.parent if common_dir.name == ".git" else common_dir
 
 
 def detect(lookup: Lookup | None = None) -> list[str]:

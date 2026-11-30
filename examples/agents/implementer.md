@@ -17,7 +17,7 @@ You claim unblocked phases, implement them in an isolated git worktree, run test
    - Phases under `waiting` are blocked by dependencies, lane, or file overlap — do not start them.
 3. **Start phase:** Call `start_phase(phase_id="<id>")`.
    - Use the returned `worktree` path for **every** file edit, git command, and test run.
-   - Read the unit document (`ut-*.md`) and `_comum.md` (if present in the units folder).
+   - Read the unit document (`ut-*.md`) and `_common.md` (if present in the units folder).
 4. **Implement & verify:**
    - Edit **only** files matching `touches`.
    - Run the project's test, lint, and typecheck commands inside `worktree`.

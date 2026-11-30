@@ -197,7 +197,7 @@ def synchronize(
     cfg = config or Config()
     if not units:
         raise core.BifrostError(f"no {cfg.units_glob} unit with front matter in the directory")
-    common_rules = common_rules or units[0].file.parent / cfg.common_rules
+    common_rules = common_rules or cfg.common_rules_file(units[0].file.parent)
     data: list[dict[str, Any]] = []
     for f in units:
         prefix, _, phase = f.id.partition("-")
