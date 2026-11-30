@@ -149,7 +149,7 @@ class BifrostApp(App[None]):
         Binding("q", "quit", "quit"),
     ]
 
-    def __init__(  # noqa: PLR0913
+    def __init__(
         self,
         *,
         state_root: Path | None,
@@ -1422,7 +1422,7 @@ class BifrostApp(App[None]):
             thread=True, group="brain", exclusive=True, exit_on_error=False,
         )  # fmt: skip
 
-    def _read_brain(  # noqa: PLR0913
+    def _read_brain(
         self,
         project: overview.Project | None,
         generation: int,

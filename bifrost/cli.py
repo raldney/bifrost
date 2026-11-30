@@ -100,7 +100,7 @@ def _follow(con: sqlite3.Connection, args: argparse.Namespace) -> None:
         for e in core.events_since(con, last):
             last = e["id"]
             clock = time.strftime("%H:%M:%S", time.localtime(e["ts"]))
-            print(f"{clock}  {_sentence(e)}", flush=True)  # noqa: T201
+            print(f"{clock}  {_sentence(e)}", flush=True)
             if args.notify and e["kind"] in _NOTIFY_KINDS:
                 _notify("bifrost", _sentence(e))
         if args.once:
@@ -167,7 +167,7 @@ def _plan_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
         if args.out:
             Path(args.out).write_text(_INDEX_HEADER + text + "\n", encoding="utf-8")
             return {"index": args.out}
-        print(text)  # noqa: T201
+        print(text)
         return None
     specs = [Path(d) for d in args.specs or ()] or plan.discover_specs(Path(args.dir), cfg)
     log(
@@ -201,7 +201,7 @@ def _plan_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
             )
         return summary
     text: str = plan.table(con, units)
-    print(text)  # noqa: T201
+    print(text)
     return None
 
 
@@ -210,7 +210,7 @@ def _memory_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespac
     log(f"{args.command}: syncing {repo / memory.FILE} with the database")
     memory.synchronize(con, repo)
     if args.command == "prime":
-        print(memory.prime(con, repo))  # noqa: T201
+        print(memory.prime(con, repo))
         return None
     if args.command == "remember":
         mid = memory.remember(con, args.text, tag=args.tag, author=os.environ.get("BIFROST_AGENT"))
@@ -249,7 +249,7 @@ def _repo(args: argparse.Namespace) -> Path:
 
 
 def _print(parsed: Any) -> None:
-    print(json.dumps(parsed, ensure_ascii=False, indent=2))  # noqa: T201
+    print(json.dumps(parsed, ensure_ascii=False, indent=2))
 
 
 def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -274,10 +274,10 @@ def _stats(con: sqlite3.Connection) -> Any:
         f"{'agent':14} {'phases':>5} {'merged':>6} {'reviews':>7} {'returned':>8} {'ret/phase':>9}"
         "  BLOCKER MAJOR MINOR"
     )
-    print(header)  # noqa: T201
+    print(header)
     for name, a in s.items():
         x = a["findings"]
-        print(  # noqa: T201
+        print(
             f"{name:14} {a['phases']:>5} {a['merged']:>6} {a['reviews']:>7} {a['returned']:>8} "
             f"{a['returns_per_phase']:>9}  "
             f"{x['BLOCKER']:>7} {x['MAJOR']:>5} {x['MINOR']:>5}"
@@ -382,8 +382,8 @@ def _specs(args: argparse.Namespace) -> int:
         _print(specs.to_json(rel))
     else:
         for p in rel.problems:
-            print(f"{p.level}: {p.message}")  # noqa: T201
-        print(f"{rel.units} specs, {rel.errors} errors, {rel.warnings} warnings")  # noqa: T201
+            print(f"{p.level}: {p.message}")
+        print(f"{rel.units} specs, {rel.errors} errors, {rel.warnings} warnings")
     return rel.code()
 
 
@@ -397,11 +397,39 @@ def _docs(args: argparse.Namespace) -> int:
         _print(docscheck.to_json(rel))
     else:
         for line in docscheck.lines(rel):
-            print(line)  # noqa: T201
+            print(line)
     return rel.code(strict=args.strict)
 
 
-def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
+def _data_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """seed and export: phases in from a JSON file, the whole state out as JSON lines."""
+    if args.command == "seed":
+        phases = core.seed_phases(json.loads(Path(args.file).read_text()))
+        return core.seed(con, repo, phases, fetch=not args.no_fetch)
+    lines = core.export_jsonl(con)
+    text = "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n"
+    if args.out:
+        Path(args.out).write_text(text)
+        return {"exported": len(lines), "file": args.out}
+    sys.stdout.write(text)
+    return None
+
+
+def _review_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """claim and submit: the reviewer's two steps, from the terminal."""
+    if args.command == "claim":
+        core.claim_review(con, args.agent, args.review)
+        return {"review": args.review, "claimed_by": args.agent}
+    findings = json.loads(args.findings) if args.findings else None
+    if args.user_ok:
+        _confirm_human_ok(con, args.review)
+    return core.submit_review(
+        con, repo, args.agent, args.review, args.verdict, notes=args.notes,
+        findings=findings, user_ok=args.user_ok, fetch=not args.no_fetch,
+    )  # fmt: skip
+
+
+def _execute(args: argparse.Namespace) -> Any:
     repo = _repo(args)
     con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
@@ -419,28 +447,10 @@ def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
                 )
             case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state":
                 return _extras(con, repo, args)
-            case "seed":
-                phases = core.seed_phases(json.loads(Path(args.file).read_text()))
-                return core.seed(con, repo, phases, fetch=not args.no_fetch)
-            case "export":
-                lines = core.export_jsonl(con)
-                text = "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n"
-                if args.out:
-                    Path(args.out).write_text(text)
-                    return {"exported": len(lines), "file": args.out}
-                sys.stdout.write(text)
-                return None
-            case "claim":
-                core.claim_review(con, args.agent, args.review)
-                return {"review": args.review, "claimed_by": args.agent}
-            case "submit":
-                findings = json.loads(args.findings) if args.findings else None
-                if args.user_ok:
-                    _confirm_human_ok(con, args.review)
-                return core.submit_review(
-                    con, repo, args.agent, args.review, args.verdict, notes=args.notes,
-                    findings=findings, user_ok=args.user_ok, fetch=not args.no_fetch,
-                )  # fmt: skip
+            case "seed" | "export":
+                return _data_command(con, repo, args)
+            case "claim" | "submit":
+                return _review_command(con, repo, args)
             case _:
                 raise core.BifrostError(f"unknown command: {args.command}")
     finally:
@@ -466,9 +476,9 @@ def _print_results(results: list[connect.Result]) -> int:
     }  # fmt: skip
     for r in results:
         mark = _MARK.get(r.action, "-- " if r.action != "failed" else "XX ")
-        print(f"{mark}{r.client:7} {text[r.action]}  {r.detail}".rstrip())  # noqa: T201
+        print(f"{mark}{r.client:7} {text[r.action]}  {r.detail}".rstrip())
         for cmd in r.commands:
-            print(f"      {cmd}")  # noqa: T201
+            print(f"      {cmd}")
     return 1 if any(r.action == "failed" for r in results) else 0
 
 
@@ -493,7 +503,7 @@ def _manage(args: argparse.Namespace) -> int:
         con = core.open_db(db)
         try:
             for phase_id, ids in core.repair_open_reviews(con).items():
-                print(f"repaired {phase_id}: reviews {ids} marked SUPERSEDED")  # noqa: T201
+                print(f"repaired {phase_id}: reviews {ids} marked SUPERSEDED")
         finally:
             con.close()
     checks = connect.diagnose(repo, db_path=db)
@@ -505,9 +515,9 @@ def _manage(args: argparse.Namespace) -> int:
         checks.append(connect.probe_server(repo, db=db))
     for v in checks:
         mark = "!!" if v.ok and v.warning else "ok" if v.ok else "XX"
-        print(f"{mark}  {v.name:22} {v.detail}")  # noqa: T201
+        print(f"{mark}  {v.name:22} {v.detail}")
         if not v.ok and v.hint:
-            print(f"      -> {v.hint}")  # noqa: T201
+            print(f"      -> {v.hint}")
     return 0 if all(v.ok for v in checks) else 1
 
 
@@ -566,12 +576,12 @@ def _start(args: argparse.Namespace) -> int:
         Path(args.repo or os.environ.get("BIFROST_REPO") or ".").resolve(), force=args.force
     )
     for warning in result.warnings:
-        print(f"warning: {warning}", file=sys.stderr)  # noqa: T201
+        print(f"warning: {warning}", file=sys.stderr)
     status_text = "created" if result.config_created else "already exists (use --force to redo it)"
-    print(f"{status_text}: {config_module.FILE}")  # noqa: T201
+    print(f"{status_text}: {config_module.FILE}")
     if result.gitignore_changed:
-        print(f".gitignore: added {init_module.IGNORED_LINE}")  # noqa: T201
-    print(  # noqa: T201
+        print(f".gitignore: added {init_module.IGNORED_LINE}")
+    print(
         "\nNext steps:\n"
         "  1. bifrost connect                  # registers bifrost in the installed MCP clients\n"
         "  2. bifrost plan sync <units-dir> --plan <plan.md> --base-branch <integration>\n"
@@ -595,7 +605,7 @@ def _migrate(args: argparse.Namespace) -> int:
     text = {"migrated": "migrated", "simulated": "would migrate", "nothing": "nothing to do",
              "warning": "WARNING", "failed": "FAILED"}  # fmt: skip
     for p in steps:
-        print(f"{mark[p.action]}{p.name:22} {text[p.action]}  {p.detail}".rstrip())  # noqa: T201
+        print(f"{mark[p.action]}{p.name:22} {text[p.action]}  {p.detail}".rstrip())
     return 1 if any(p.action == "failed" for p in steps) else 0
 
 
@@ -630,7 +640,7 @@ def _check_legacy(repo: Path) -> list[connect.Check]:
 def _install_hook(args: argparse.Namespace) -> int:
     repo = Path(args.repo or os.environ.get("BIFROST_REPO") or ".").resolve()
     hook, changed = guard.install_hook(repo)
-    print(f"{'installed' if changed else 'already installed'}: {hook}")  # noqa: T201
+    print(f"{'installed' if changed else 'already installed'}: {hook}")
     return 0
 
 
@@ -864,12 +874,10 @@ def _launch_tui(
 
 def _tui(args: argparse.Namespace) -> int:
     if not _textual_installed():
-        print(  # noqa: T201
-            "bifrost tui needs the tui extra; install with: uv sync --extra tui", file=sys.stderr
-        )
+        print("bifrost tui needs the tui extra; install with: uv sync --extra tui", file=sys.stderr)
         return 1
     if not _interactive_terminal():
-        print(  # noqa: T201
+        print(
             "bifrost tui needs an interactive terminal (stdin and stdout must be a TTY)",
             file=sys.stderr,
         )
@@ -914,10 +922,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _tui(args)
         result = _execute(args)
     except _TimedOut:
-        print("bifrost: timed out with nothing new", file=sys.stderr)  # noqa: T201
+        print("bifrost: timed out with nothing new", file=sys.stderr)
         return 2
     except core.BifrostError as e:
-        print(f"bifrost: {e}", file=sys.stderr)  # noqa: T201
+        print(f"bifrost: {e}", file=sys.stderr)
         return 1
     if result is not None:
         _print(result)

@@ -645,7 +645,7 @@ def _register_reviewer(server: MCPServer) -> None:
 
 def _register_admin(server: MCPServer) -> None:
     @server.tool(annotations=_annotate(idempotent=True, destructive=True))  # overwrites the phase
-    def upsert_phase(  # noqa: PLR0913
+    def upsert_phase(  # noqa: PLR0913 - the tool's arguments are its published JSON schema
         id: str,
         plan: str,
         phase: str,

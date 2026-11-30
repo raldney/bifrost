@@ -183,7 +183,7 @@ def _instruction(unit: Unit, common_rules: Path) -> str:
     )
 
 
-def synchronize(  # noqa: PLR0913
+def synchronize(
     con: sqlite3.Connection,
     repo: Path,
     units: list[Unit],

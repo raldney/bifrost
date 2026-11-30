@@ -15,7 +15,7 @@ def ids(queue):
     return [x["phase"] for x in queue["queue"]]
 
 
-def deliver(con, repo, agent, phase_id, file="a.txt", *, config=None):  # noqa: PLR0913
+def deliver(con, repo, agent, phase_id, file="a.txt", *, config=None):
     """Starts the phase, commits a file in its worktree, requests review; returns both."""
     data = core.start_phase(con, repo, agent, phase_id, now=T0)
     wt = repo / data["worktree"].split("/projeto/")[-1]

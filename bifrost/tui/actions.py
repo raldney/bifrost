@@ -205,7 +205,7 @@ def blocker(project: overview.Project, *, needs_repo: bool) -> str | None:
 # ── critical actions: the owner's go-ahead, then the core's own checks ──────────────────────────
 
 
-def merge(  # noqa: PLR0913
+def merge(
     db: Path,
     repo: Path,
     phase: str,
@@ -242,7 +242,7 @@ def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db)
     return Done(f"phase {phase} dropped: no review and no merge", load.ALL_TABS)
 
 
-def merge_preview(  # noqa: PLR0913
+def merge_preview(
     db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
 ) -> Preview:
     head = str(review["head_sha"])[:8]

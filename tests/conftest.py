@@ -68,7 +68,7 @@ def con(tmp_path: Path):
     c.close()
 
 
-def phase(  # noqa: PLR0913
+def phase(
     con, phase_id: str, *, blocked_by=(), lane=None, touches=None, critical=False, priority=2
 ):
     # without `touches` the review is refused (safe default): tests use an open scope, unless `()`

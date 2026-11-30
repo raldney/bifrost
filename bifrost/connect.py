@@ -211,7 +211,7 @@ def _already_connected(client: str, repo: Path, agent: str, launcher: Path, runn
     )
 
 
-def _connect_one(  # noqa: PLR0913
+def _connect_one(
     client: str, repo: Path, agent: str, launcher: Path, runner: Runner, force: bool
 ) -> Result:
     if client == "opencode":
@@ -227,7 +227,7 @@ def _connect_one(  # noqa: PLR0913
     return Result(client, "connected", f"agent {agent}")
 
 
-def connect(  # noqa: PLR0913
+def connect(
     repo: Path,
     clients: Sequence[str],
     *,

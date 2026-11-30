@@ -144,7 +144,7 @@ def filter_groups(groups: Sequence[QueueGroup], text: str) -> list[QueueGroup]:
     return kept
 
 
-def group_header(  # noqa: PLR0913
+def group_header(
     label: str, count: int, *, hidden: bool, show_hidden: bool, wide: bool, ascii_only: bool
 ) -> str:
     """`label · count`; a hidden group says how to show it (or hide it again). Narrow: `(h)`."""

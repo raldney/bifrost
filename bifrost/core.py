@@ -278,7 +278,7 @@ def _reaches(con: sqlite3.Connection, source: str, target: str) -> bool:
     return False
 
 
-def upsert_phase(  # noqa: PLR0913
+def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     con: sqlite3.Connection,
     id: str,
     *,
@@ -497,7 +497,7 @@ def _worktree_name(branch: str) -> str:
     return branch.replace("/", "-")
 
 
-def start_phase(  # noqa: PLR0913
+def start_phase(
     con: sqlite3.Connection,
     repo: Path,
     agent: str,
@@ -712,7 +712,7 @@ def _write_request(
     return int(review_id or 0)
 
 
-def request_review(  # noqa: PLR0913
+def request_review(
     con: sqlite3.Connection,
     cwd: Path,
     agent: str,
@@ -921,7 +921,7 @@ def _verify_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> N
         )
 
 
-def _check_verdict(  # noqa: PLR0913
+def _check_verdict(
     r: sqlite3.Row,
     f: sqlite3.Row,
     repo: Path,
@@ -956,7 +956,7 @@ def _check_verdict(  # noqa: PLR0913
     return []
 
 
-def submit_review(  # noqa: PLR0913
+def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `verdict`
     con: sqlite3.Connection,
     repo: Path,
     agent: str,
@@ -1356,7 +1356,7 @@ def events_since(
     ]  # fmt: skip
 
 
-def agent_connect(  # noqa: PLR0913
+def agent_connect(
     con: sqlite3.Connection,
     agent: str,
     *,
@@ -1371,7 +1371,7 @@ def agent_connect(  # noqa: PLR0913
         return _insert_session(con, agent, pid=pid, cwd=cwd, client=client, now=now)
 
 
-def _insert_session(  # noqa: PLR0913
+def _insert_session(
     con: sqlite3.Connection,
     agent: str,
     *,
@@ -1406,7 +1406,7 @@ def _in_slot(agent: str, base: str) -> bool:
     return re.fullmatch(re.escape(base) + r"-\d+", agent) is not None
 
 
-def agent_connect_slot(  # noqa: PLR0913
+def agent_connect_slot(
     con: sqlite3.Connection,
     base: str,
     *,
