@@ -13,8 +13,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from bifrost import config as config_module
 from bifrost import (
-    brain_cli,
     connect,
     core,
     docscheck,
@@ -30,8 +30,8 @@ from bifrost import (
     state_mirror,
     sync,
 )
-from bifrost import config as config_module
 from bifrost import init as init_module
+from bifrost.brain import cli as brain_cli
 from bifrost.log import log
 from bifrost.tui import themes as tui_themes
 

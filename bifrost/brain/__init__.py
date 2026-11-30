@@ -18,12 +18,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from bifrost import brain_git, connect, core
-from bifrost.brain_config import SLUG_RE, BrainConfig, check_vault_path, load_config, set_vault_path
+from bifrost import connect, core
+from bifrost.brain import git as brain_git
+from bifrost.brain.config import SLUG_RE, BrainConfig, check_vault_path, load_config, set_vault_path
 from bifrost.errors import BifrostError
 
 if TYPE_CHECKING:
-    from bifrost.brain_index import Diagnostics, Hit, ReindexStats
+    from bifrost.brain.index import Diagnostics, Hit, ReindexStats
 
 KINDS = ("decision", "pitfall", "meeting", "note")
 SOURCES = ("explicit", "cli", "human")
@@ -437,7 +438,7 @@ def _id_of(rel: Path) -> str:
 
 
 def _epoch(when: datetime | None) -> float:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     return brain_index.epoch(when) if when is not None else time.time()
 
@@ -469,7 +470,7 @@ def _open_vault(repo: Path) -> tuple[BrainConfig, ProjectRef, Path]:
 
 
 def _check_rate(conn: sqlite3.Connection, author: str, now_ts: float) -> None:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     for window_s, limit in RATE_LIMITS:
         if brain_index.count_writes(conn, author, now_ts - window_s) >= limit:
@@ -480,7 +481,7 @@ def _check_rate(conn: sqlite3.Connection, author: str, now_ts: float) -> None:
 
 
 def _with_supersedes(conn: sqlite3.Connection, project: str, draft: NoteDraft) -> NoteDraft:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     target_id = draft.supersedes_id or draft.supersedes
     if not target_id:
@@ -493,7 +494,7 @@ def _with_supersedes(conn: sqlite3.Connection, project: str, draft: NoteDraft) -
 
 def _precheck(vault: Path, project: str, draft: NoteDraft, now_ts: float) -> NoteDraft | NoteResult:
     """Under `vault.lock`: dedup, then rate limit, then supersedes validation."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     def run(conn: sqlite3.Connection) -> NoteDraft | NoteResult:
         brain_index.ensure_populated(conn, vault, now_ts)
@@ -508,7 +509,7 @@ def _precheck(vault: Path, project: str, draft: NoteDraft, now_ts: float) -> Not
 
 def _record(vault: Path, rel: Path, now_ts: float) -> None:
     """The note is already on disk; an index hiccup is repaired by the next reindex."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     with contextlib.suppress(sqlite3.Error):
         brain_index.with_index(
@@ -574,7 +575,7 @@ def recall(
 ) -> RecallResult:
     """Search (or fetch by id) notes of the current project. An id outside the scope is
     indistinguishable from an unknown one (B-01)."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     q = q or RecallQuery()
     if q.kind is not None and q.kind not in KINDS:
@@ -593,7 +594,7 @@ def recall(
 
 def recent_titles(repo: Path, limit: int = 5, *, now: datetime | None = None) -> list[str]:
     """Active note titles of the current project, newest first (for `prime`)."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     _, ref, vault = _open_vault(repo)
     return brain_index.recent_titles(vault, ref.slug, limit, _epoch(now))
@@ -609,7 +610,7 @@ def digest(
 ) -> list[Hit]:
     """Notes of the last `days` days, oldest first. Another project, or all of them, needs the
     cross-project opt-in (B-01)."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     cfg, ref, vault = _open_vault(repo)
     if all_projects:
@@ -622,7 +623,7 @@ def digest(
 
 
 def reindex(repo: Path, *, now: datetime | None = None) -> ReindexStats:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     _, _, vault = _open_vault(repo)
     return brain_index.reindex(vault, _epoch(now))
@@ -630,7 +631,7 @@ def reindex(repo: Path, *, now: datetime | None = None) -> ReindexStats:
 
 def diagnostics(vault_root: Path) -> Diagnostics:
     """Read-only vault health for `doctor`: duplicate ids, untracked notes, index readability."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     return brain_index.diagnostics(vault_root)
 

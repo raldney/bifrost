@@ -164,7 +164,10 @@ _RESTART_WARNING = (
 def _code_changed() -> bool:
     """Some bifrost .py was changed after this process started (stale server)."""
     try:
-        return max(p.stat().st_mtime for p in Path(__file__).parent.glob("*.py")) > _STARTED
+        here = Path(__file__).parent
+        # the server's own code: this folder and the Second Brain package it imports
+        code = [*here.glob("*.py"), *(here / "brain").glob("*.py")]
+        return max(p.stat().st_mtime for p in code) > _STARTED
     except OSError:
         return False
 

@@ -12,7 +12,9 @@ from typing import Any
 
 import pytest
 
-from bifrost import brain, brain_cli, brain_git, cli
+from bifrost import brain, cli
+from bifrost.brain import cli as brain_cli
+from bifrost.brain import git as brain_git
 from bifrost.errors import BifrostError
 from tests.test_brain import make_repo, write_user_config
 
@@ -77,7 +79,7 @@ def test_init_works_without_git_and_prints_vault_and_config(
 
 
 def brain_cfg_text() -> str:
-    from bifrost.brain_config import user_config_path
+    from bifrost.brain.config import user_config_path
 
     return user_config_path().read_text()
 

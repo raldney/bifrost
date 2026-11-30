@@ -46,8 +46,9 @@ from textual.widgets.data_table import RowDoesNotExist, RowKey
 from textual.widgets.option_list import Option
 from textual.worker import Worker, WorkerState
 
-from bifrost import brain, brain_index, core, overview
+from bifrost import brain, core, overview
 from bifrost import config as config_module
+from bifrost.brain import index as brain_index
 from bifrost.errors import BifrostError
 from bifrost.tui import actions, dash, dialogs, load, norse, themes
 from bifrost.tui import format as fmt

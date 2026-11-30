@@ -10,8 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from bifrost import brain, brain_config, brain_git, brain_index
-from bifrost.brain_index import SearchQuery
+from bifrost import brain
+from bifrost.brain import config as brain_config
+from bifrost.brain import git as brain_git
+from bifrost.brain import index as brain_index
+from bifrost.brain.index import SearchQuery
 from bifrost.errors import BifrostError
 from tests.conftest import commit_file, git
 

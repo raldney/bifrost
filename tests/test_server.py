@@ -18,7 +18,8 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.server.mcpserver.exceptions import ToolError
 
-from bifrost import brain, brain_config, core, memory, server
+from bifrost import brain, core, memory, server
+from bifrost.brain import config as brain_config
 from bifrost.errors import BifrostError
 from tests.conftest import commit_file, git
 

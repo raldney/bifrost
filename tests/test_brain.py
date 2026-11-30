@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from bifrost import brain, brain_config
+from bifrost import brain
+from bifrost.brain import config as brain_config
 from bifrost.errors import BifrostError
 from tests.conftest import commit_file, git
 
