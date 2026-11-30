@@ -111,6 +111,23 @@ def test_each_agent_call_renews_lease(con, repo):
     assert core.phase_status(con, "a", middle + core.PHASE_LEASE_S - 60) == "IN_PROGRESS"
 
 
+def test_indexes_with_the_old_names_are_dropped_on_open(tmp_path):
+    path = tmp_path / "state.db"
+    con = core.open_db(path)
+    con.execute("CREATE INDEX idx_reviews_fase ON reviews(phase_id, id)")
+    con.execute("CREATE INDEX idx_edges_destino ON edges(to_id)")
+    con.execute(
+        "CREATE UNIQUE INDEX idx_reviews_um_aberto ON reviews(phase_id) WHERE verdict IS NULL"
+    )
+    con.close()
+    con = core.open_db(path)
+    names = {r["name"] for r in con.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    con.close()
+    assert not names & {"idx_reviews_fase", "idx_edges_destino", "idx_reviews_um_aberto"}
+    assert {"idx_reviews_phase", "idx_edges_target", "idx_agents_open"} <= names
+    assert core.ONE_OPEN_REVIEW_INDEX in names
+
+
 # ── start_phase ─────────────────────────────────────────────────────────────────────────────
 
 

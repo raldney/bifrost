@@ -40,6 +40,11 @@ _CRITICAL = "critical"
 _LEGACY_CRITICAL = "critica"  # stored by versions before the English rename
 ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
+ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
+# index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
+_LEGACY_INDEXES = (
+    "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
+)  # fmt: skip
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS phases (
@@ -81,10 +86,10 @@ CREATE TABLE IF NOT EXISTS reviews (
     acked INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_reviews_fase ON reviews(phase_id, id);
+CREATE INDEX IF NOT EXISTS idx_reviews_phase ON reviews(phase_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
     WHERE verdict IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_edges_destino ON edges(to_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(to_id);
 CREATE TABLE IF NOT EXISTS agents (
     session TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
@@ -92,7 +97,7 @@ CREATE TABLE IF NOT EXISTS agents (
     cwd TEXT, client TEXT,
     started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
 );
-CREATE INDEX IF NOT EXISTS idx_agents_abertas ON agents(agent) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_agents_open ON agents(agent) WHERE ended_at IS NULL;
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -154,7 +159,20 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
     if "dropped_reason" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
+    _drop_legacy_indexes(con)
     _index_one_open(con)
+
+
+def _drop_legacy_indexes(con: sqlite3.Connection) -> None:
+    """The indexes created under their Portuguese names: the schema has just created each one
+    again under its English name, so the old copy only costs writes. Read first, so a database
+    that has none (every one, after the first open) takes no write lock here."""
+    marks = ",".join("?" * len(_LEGACY_INDEXES))
+    found = con.execute(
+        f"SELECT name FROM sqlite_master WHERE type='index' AND name IN ({marks})", _LEGACY_INDEXES
+    ).fetchall()
+    for r in found:
+        con.execute(f"DROP INDEX IF EXISTS {r['name']}")
 
 
 def _index_one_open(con: sqlite3.Connection) -> None:
@@ -163,7 +181,7 @@ def _index_one_open(con: sqlite3.Connection) -> None:
     `bifrost doctor --repair`) marks the extras SUPERSEDED and creates it."""
     with contextlib.suppress(sqlite3.IntegrityError):
         con.execute(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_reviews_um_aberto"
+            f"CREATE UNIQUE INDEX IF NOT EXISTS {ONE_OPEN_REVIEW_INDEX}"
             " ON reviews(phase_id) WHERE verdict IS NULL"
         )
 
