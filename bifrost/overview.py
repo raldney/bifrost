@@ -2,7 +2,7 @@
 
 Projects
   A project is a folder `<state_root>/<id>/` that holds `state.db` (one database per repository,
-  see `core.state_path`). The default state root is `~/.local/state/bifrost`. The folder name is
+  see `core.state_path`). The default state root is `core.state_root()`. The folder name is
   the project id; its name is the id without the 8-hex hash suffix.
   The database does not store the repository path. `discover` recovers it from `phases.worktree`
   (`<repo>/.claude/worktrees/<branch>`), or else from `agents.cwd` (walking up to a folder with
@@ -195,7 +195,7 @@ class MemoryFact:
 
 
 def _default_state_root() -> Path:
-    return Path.home() / ".local" / "state" / "bifrost"
+    return core.state_root()
 
 
 def _default_registry() -> Path:

@@ -132,10 +132,27 @@ def repo_name(repo: Path) -> str:
     return _repo_identity(repo).rsplit("-", 1)[0]
 
 
+def _home_state_root() -> Path:
+    return Path.home() / ".local" / "state" / "bifrost"
+
+
+def state_root() -> Path:
+    """Where every repository's state folder lives: `$XDG_STATE_HOME/bifrost` when the variable
+    holds an absolute path (the XDG rule: a relative one is ignored), else
+    `~/.local/state/bifrost`."""
+    xdg = os.environ.get("XDG_STATE_HOME", "")
+    return Path(xdg) / "bifrost" if xdg and Path(xdg).is_absolute() else _home_state_root()
+
+
 def state_path(repo: Path) -> Path:
-    """`~/.local/state/bifrost/<name>-<hash>/state.db`: outside the tree, the same for every
-    worktree of the repository and never versioned."""
-    return Path.home() / ".local" / "state" / "bifrost" / _repo_identity(repo) / "state.db"
+    """`<state root>/<name>-<hash>/state.db` (see `state_root`): outside the tree, the same for
+    every worktree of the repository and never versioned. A database that already exists under
+    `~/.local/state/bifrost` keeps being used while `$XDG_STATE_HOME` has none for this repository:
+    versions before the variable was read always wrote there, and that state must not vanish."""
+    identity = _repo_identity(repo)
+    path = state_root() / identity / "state.db"
+    legacy = _home_state_root() / identity / "state.db"
+    return legacy if not path.exists() and legacy.exists() else path
 
 
 def open_db(path: Path | str) -> sqlite3.Connection:

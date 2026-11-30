@@ -111,6 +111,28 @@ def test_each_agent_call_renews_lease(con, repo):
     assert core.phase_status(con, "a", middle + core.PHASE_LEASE_S - 60) == "IN_PROGRESS"
 
 
+def test_state_follows_xdg_state_home(repo, monkeypatch, tmp_path):
+    monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert core.state_path(repo).parent.parent == tmp_path / "xdg" / "bifrost"
+    # the XDG rule: a relative path is ignored
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    assert core.state_path(repo).parent.parent == tmp_path / "home" / ".local/state/bifrost"
+
+
+def test_state_written_before_xdg_was_read_is_still_found(repo, monkeypatch, tmp_path):
+    monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.delenv("XDG_STATE_HOME")
+    old = core.state_path(repo)
+    core.open_db(old).close()
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    assert core.state_path(repo) == old
+    # once the XDG root has a database for this repository, it wins
+    new = tmp_path / "xdg" / "bifrost" / old.parent.name / "state.db"
+    core.open_db(new).close()
+    assert core.state_path(repo) == new
+
+
 def test_indexes_with_the_old_names_are_dropped_on_open(tmp_path):
     path = tmp_path / "state.db"
     con = core.open_db(path)
@@ -392,6 +414,7 @@ def test_inbox_query_uses_index_and_not_directory_scan(con):
 
 
 def test_state_lives_outside_repo(repo, monkeypatch, tmp_path):
+    monkeypatch.delenv("XDG_STATE_HOME")
     monkeypatch.setattr(core.Path, "home", lambda: tmp_path / "home")
     path = core.state_path(repo)
     assert path.parent.parent == tmp_path / "home" / ".local/state/bifrost"
