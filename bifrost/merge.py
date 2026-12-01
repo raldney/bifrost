@@ -125,10 +125,22 @@ def merge_phase(
     git(integration_checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
     m = git(integration_checkout, "merge", "--no-ff", "-q", "-m", msg, sha, check=False)
     if m.returncode != 0:
+        unmerged = git(
+            integration_checkout, "diff", "--name-only", "--diff-filter=U", "-z", check=False
+        ).stdout
+        conflicting = [a for a in unmerged.split("\0") if a]
         git(integration_checkout, "merge", "--abort", check=False)
+        returned = ""
+        if conflicting:  # a real conflict, not another failure: the author can fix it
+            review = core.return_for_conflict(con, phase_id, r["id"], conflicting)
+            returned = (
+                f"\nthe phase went back to {r['implemented_by']} as review {review} "
+                "(changes_requested)"
+            )
         raise BifrostError(
             f"merge of {sha[:8]} into {base} failed (conflict?); the merge was aborted:\n"
-            + (m.stdout + m.stderr).strip(),
+            + (m.stdout + m.stderr).strip()
+            + returned,
             code="MERGE_CONFLICT",
         )
     error = ""

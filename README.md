@@ -573,7 +573,9 @@ With neither `integration_script` nor `--script`, the merge is **native**:
 1. The phase branch's HEAD must equal the approved review's `head_sha` (`MERGE_HEAD_DIVERGED`).
 2. Each `[merge].checks` command runs in the phase's worktree (`MERGE_CHECK_FAILED`).
 3. In the integration checkout, which must be clean and on the phase's `base_branch` (`MERGE_WRONG_BASE`),
-   bifrost fast-forwards the base, runs `git merge --no-ff` of the approved sha (`MERGE_CONFLICT` aborts it)
+   bifrost fast-forwards the base, runs `git merge --no-ff` of the approved sha (`MERGE_CONFLICT` aborts it and
+   hands the phase back to its author as `changes_requested`, one finding per conflicting file, without
+   counting as a round)
    and pushes, with up to 3 attempts (`MERGE_PUSH_FAILED`).
 4. git must confirm the sha is an ancestor of `origin/<base>`. The phase becomes `MERGED` and the review's
    verdict becomes `merged`.

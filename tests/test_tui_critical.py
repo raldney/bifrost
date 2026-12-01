@@ -306,10 +306,12 @@ def test_merge_conflict_is_shown_and_nothing_is_marked_merged(tmp_path):
     assert "[MERGE_CONFLICT]" in text
     after = snapshot(repo, placed)
     assert after["merged_sha"] is None
-    assert after["verdicts"] == before["verdicts"] == ["approved"]
+    # the approved review stays; bifrost hands the phase back to its author with the conflict
+    assert before["verdicts"] == ["approved"]
+    assert after["verdicts"] == ["approved", "changes_requested"]
     assert after["integ_head"] == before["integ_head"]
     assert "merge_confirmed" in after["kinds"]  # the owner did confirm; the git step refused
-    assert after["kinds"][-1] == "merge_confirmed"  # no merge or verdict event after the refusal
+    assert after["kinds"][-2:] == ["merge_confirmed", "review_decided"]
     assert git(integration(repo), "status", "--porcelain") == ""
 
 

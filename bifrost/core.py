@@ -41,6 +41,7 @@ _LEGACY_CRITICAL = "critica"  # stored by versions before the English rename
 ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
 ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
+SYSTEM_REVIEWER = "bifrost"  # the reviewer of a verdict bifrost itself recorded
 # index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
 _LEGACY_INDEXES = (
     "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
@@ -929,6 +930,33 @@ def _write_request(
     return int(review_id or 0)
 
 
+def _check_may_request(con: sqlite3.Connection, f: sqlite3.Row, agent: str, cfg: Config) -> None:
+    """What the database alone says about a review request: the phase is alive, it is the
+    agent's and it has returns left."""
+    if f["dropped_at"] is not None and not f["merged_sha"]:
+        raise BifrostError(
+            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
+            code="PHASE_DROPPED",
+        )
+    if f["claimed_by"] != agent:
+        raise BifrostError(
+            f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
+            code="PHASE_RESERVED_BY_OTHER_AGENT",
+        )
+    returned = con.execute(
+        "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
+        " AND COALESCE(claimed_by, '')<>?",
+        (f["id"], SYSTEM_REVIEWER),
+    ).fetchone()[0]  # a merge conflict is not a round the author lost
+    if returned >= cfg.max_rounds + f["extra_rounds"]:
+        cap = cfg.max_rounds + f["extra_rounds"]
+        raise BifrostError(
+            f"limit of {cap} returns reached in '{f['id']}': stop and "
+            f"report to the owner; they can allow one more with `bifrost grant-round {f['id']}`",
+            code="RETURN_LIMIT_REACHED",
+        )
+
+
 def request_review(
     con: sqlite3.Connection,
     cwd: Path,
@@ -959,26 +987,7 @@ def request_review(
             code="BRANCH_PROTECTED",
         )
     f = _phase_of_branch(con, branch)
-    if f["dropped_at"] is not None and not f["merged_sha"]:
-        raise BifrostError(
-            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
-            code="PHASE_DROPPED",
-        )
-    if f["claimed_by"] != agent:
-        raise BifrostError(
-            f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
-            code="PHASE_RESERVED_BY_OTHER_AGENT",
-        )
-    returned = con.execute(
-        "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
-    ).fetchone()[0]
-    if returned >= cfg.max_rounds + f["extra_rounds"]:
-        cap = cfg.max_rounds + f["extra_rounds"]
-        raise BifrostError(
-            f"limit of {cap} returns reached in '{f['id']}': stop and "
-            f"report to the owner; they can allow one more with `bifrost grant-round {f['id']}`",
-            code="RETURN_LIMIT_REACHED",
-        )
+    _check_may_request(con, f, agent, cfg)
     dirty = _git(cwd, "status", "--porcelain").stdout.strip()
     if dirty:
         raise BifrostError(
@@ -1275,6 +1284,58 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
     return {"review": review_id, "phase": f["id"], "verdict": verdict}
+
+
+def return_for_conflict(
+    con: sqlite3.Connection,
+    phase_id: str,
+    approved_review: int,
+    files: list[str],
+    now: float | None = None,
+) -> int:
+    """The approved phase no longer merges into its base: hands it back to its author with one
+    finding per conflicting file (see `return_to_author`)."""
+    base = _phase(con, phase_id)["base_branch"]
+    expected = f"merge origin/{base} into the branch, resolve, commit and request review again"
+    findings = [
+        {"file": a, "line": 0, "problem": f"merge conflict with {base}", "expected": expected,
+         "severity": "BLOCKER"}
+        for a in (files or ["(merge)"])
+    ]  # fmt: skip
+    notes = f"the approved commit conflicts with {base}; nothing was merged"
+    return return_to_author(
+        con, phase_id, approved_review, findings, notes, reason="merge_conflict", now=now
+    )
+
+
+def return_to_author(
+    con: sqlite3.Connection,
+    phase_id: str,
+    approved_review: int,
+    findings: list[dict[str, Any]],
+    notes: str,
+    *,
+    reason: str,
+    now: float | None = None,
+) -> int:
+    """An approved phase bifrost could not merge goes back to its author as a `changes_requested`
+    verdict from bifrost. The approved review stays as it was (history); the new one is what the
+    author sees in the inbox. It does not count as a return against `max_rounds`."""
+    now = _now(now)
+    with transaction(con):
+        r = con.execute("SELECT * FROM reviews WHERE id=?", (approved_review,)).fetchone()
+        review_id = con.execute(
+            """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
+               changed_files, commits, stat, criticality, status, claimed_by, verdict, notes,
+               findings, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?)""",
+            (phase_id, r["implemented_by"], r["head_sha"], r["summary"], r["tests"],
+             r["changed_files"], r["commits"], r["stat"], r["criticality"], SYSTEM_REVIEWER,
+             notes, json.dumps(findings), now),
+        ).lastrowid  # fmt: skip
+        _event(con, "review_decided", SYSTEM_REVIEWER, phase_id, now, review=review_id,
+               verdict="changes_requested", reason=reason)  # fmt: skip
+    return int(review_id or 0)
 
 
 def inbox(

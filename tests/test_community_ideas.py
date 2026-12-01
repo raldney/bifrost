@@ -10,10 +10,14 @@ import pytest
 from bifrost import config, core, plan
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
+from bifrost.merge import merge_phase
+from tests import test_native_merge
 from tests.conftest import commit_file, git, phase
+from tests.test_native_merge import cfg as merge_cfg
 
 T0 = 1_000_000.0
 MINUTE = 60
+built = test_native_merge.built  # the fixture: an APPROVED phase and an integration checkout
 
 
 def started(con, repo, agent, phase_id, **kw):
@@ -217,6 +221,28 @@ def test_status_says_how_long_a_phase_has_gone_without_a_commit(con, repo):
     late = row(t0 + 90 * MINUTE)
     assert late["status"] == "IN_PROGRESS" and late["idle_minutes"] == 90 and late["stalled"]
     assert "stalled" not in core.status(con, t0)["phases"][0]  # without the repo: not measured
+
+
+# ── a conflict goes back to the author ───────────────────────────────────────────────────────
+
+
+def test_merge_conflict_hands_the_phase_back_to_its_author(built, repo):
+    con, _, wt, integration_checkout, approved = built
+    commit_file(integration_checkout, "a.txt", "outra coisa\n", "conflita")
+    git(integration_checkout, "push", "-q", "origin", "staging")
+    with pytest.raises(BifrostError, match="went back to g1") as e:
+        merge_phase(con, repo, merge_cfg(integration_checkout), "cancel-1.1")
+    assert e.value.code == "MERGE_CONFLICT"
+    assert core.phase_status(con, "cancel-1.1") == "CHANGES_REQUESTED"
+    verdict = core.inbox(con, "g1")[-1]
+    assert verdict["verdict"] == "changes_requested" and verdict["review"] != approved
+    assert verdict["findings"][0]["file"] == "a.txt"
+    assert "merge conflict with staging" in verdict["findings"][0]["problem"]
+    # it is not a round the author lost: the limit of returns still has all its room
+    git(wt, "fetch", "-q", "origin", "staging")
+    git(wt, "merge", "-q", "-X", "ours", "-m", "resolve", "origin/staging")
+    again = core.request_review(con, wt, "g1", "r", "ok", now=T0, config=Config(max_rounds=1))
+    assert again["review"] > verdict["review"]
 
 
 # ── config and units ─────────────────────────────────────────────────────────────────────────
