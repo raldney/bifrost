@@ -186,6 +186,20 @@ def test_returned_phase_expires_only_when_the_repository_sets_a_limit(con, repo)
     assert fix == [{"priority": 1, "action": "fix", "phase": "a", "findings": 1}]
 
 
+# ── shared paths ─────────────────────────────────────────────────────────────────────────────
+
+
+def test_shared_paths_do_not_make_two_phases_wait_for_each_other(con, repo):
+    phase(con, "a", touches=("src/a/**", "package-lock.json"))
+    phase(con, "b", touches=("src/b/**", "package-lock.json"))
+    started(con, repo, "g1", "a")
+    waiting = core.ready_work(con, "g2", T0)["waiting"]
+    assert waiting == [{"phase": "b", "reason": "files contested with a"}]
+    cfg = Config(shared_paths=("package-lock.json",))
+    assert [x["phase"] for x in core.ready_work(con, "g2", T0, config=cfg)["queue"]] == ["b"]
+    started(con, repo, "g2", "b", config=cfg)  # and it can really start
+
+
 # ── stalled phases ───────────────────────────────────────────────────────────────────────────
 
 
@@ -206,6 +220,22 @@ def test_status_says_how_long_a_phase_has_gone_without_a_commit(con, repo):
 
 
 # ── config and units ─────────────────────────────────────────────────────────────────────────
+
+
+def test_the_new_keys_are_read_from_the_config(tmp_path):
+    (tmp_path / ".bifrost").mkdir()
+    (tmp_path / ".bifrost" / "config.toml").write_text(
+        "max_changed_files = 40\nmax_changed_lines = 800\nreview_other_family = true\n"
+        'shared_paths = ["uv.lock"]\nstalled_after_minutes = 45\nreturned_expiry_minutes = 90\n'
+        '[review_gate]\nverify = ["pytest -q"]\ntests_glob = ["spec/**"]\n'
+    )
+    c = config.load(tmp_path)
+    assert (c.max_changed_files, c.max_changed_lines, c.review_other_family) == (40, 800, True)
+    assert (c.shared_paths, c.stalled_after_minutes, c.returned_expiry_minutes) == (
+        ("uv.lock",), 45, 90,
+    )  # fmt: skip
+    assert c.review_gate is not None and c.review_gate.commands == ()
+    assert c.review_gate.verify == ("pytest -q",) and c.review_gate.tests_glob == ("spec/**",)
 
 
 @pytest.mark.parametrize(

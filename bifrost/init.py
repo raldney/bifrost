@@ -64,6 +64,10 @@ _DESCRIPTIONS: dict[str, str] = {
         "true: the reviewer must be of another agent family than the author (claude-1 cannot "
         "review claude-2; gemini-1 can)."
     ),
+    "shared_paths": (
+        "Globs of files every phase may touch at the same time (lock files, a routes index): "
+        "they never make two phases wait for each other."
+    ),
     "stalled_after_minutes": (
         "A phase in progress with no commit for this long shows as stalled in `bifrost status`."
     ),

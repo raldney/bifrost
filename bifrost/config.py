@@ -141,6 +141,7 @@ class Config:
     max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
     max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
     review_other_family: bool = False  # the reviewer must be of another agent family
+    shared_paths: tuple[str, ...] = ()  # globs that never make two phases contend for files
     stalled_after_minutes: int = 120  # a phase in progress with no commit for this long is stalled
     # a returned or blocked phase whose author's claim ran out this long ago can be taken by
     # another agent; 0 = never
@@ -404,6 +405,7 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "max_changed_files": _count,
     "max_changed_lines": _count,
     "review_other_family": _flag,
+    "shared_paths": _items_tuple,
     "stalled_after_minutes": _integer,
     "returned_expiry_minutes": _count,
 }

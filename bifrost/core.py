@@ -472,15 +472,20 @@ def _board(con: sqlite3.Connection, now: float, cfg: Config | None = None) -> _B
     return _Board(phases, status, waits_on, active)
 
 
-def _conflict(board: _Board, phase: sqlite3.Row) -> str | None:
+def _contended(touches: str, shared: tuple[str, ...]) -> list[str]:
+    """The phase's `touches` minus the patterns `shared_paths` lets every phase use at once."""
+    return [p for p in json.loads(touches) if not any(p == s or matches(p, s) for s in shared)]
+
+
+def _conflict(board: _Board, phase: sqlite3.Row, shared: tuple[str, ...] = ()) -> str | None:
     """Lane or files already in use by an active phase (units in a lane do not run together)."""
-    mine = json.loads(phase["touches"])
+    mine = _contended(phase["touches"], shared)
     for other in board.active:
         if other["id"] == phase["id"]:
             continue
         if phase["lane"] and phase["lane"] == other["lane"]:
             return f"lane {phase['lane']} occupied by {other['id']}"
-        if _overlaps(mine, json.loads(other["touches"])):
+        if _overlaps(mine, _contended(other["touches"], shared)):
             return f"files contested with {other['id']}"
     return None
 
@@ -490,11 +495,13 @@ def _cfg(config: Config | None) -> Config:
     return config or Config()
 
 
-def _ineligible_reason(board: _Board, phase: sqlite3.Row, limit: int) -> str | None:
+def _ineligible_reason(
+    board: _Board, phase: sqlite3.Row, limit: int, shared: tuple[str, ...] = ()
+) -> str | None:
     pending_blockers = board.pending_blockers(phase["id"])
     if pending_blockers:
         return "waits for " + ", ".join(pending_blockers)
-    if (c := _conflict(board, phase)) is not None:
+    if (c := _conflict(board, phase, shared)) is not None:
         return c
     if len(board.active) >= limit:
         return f"limit of {limit} agents in parallel"
@@ -564,7 +571,7 @@ def ready_work(
             n = len(json.loads(r["findings"] or "[]")) if r else 0
             p1.append({"priority": 1, "action": "fix", "phase": f["id"], "findings": n})
         elif st in ("OPEN", "ABANDONED"):
-            reason = _ineligible_reason(board, f, limit)
+            reason = _ineligible_reason(board, f, limit, cfg.shared_paths)
             if reason is not None:
                 waiting.append({"phase": f["id"], "reason": reason})
                 continue
@@ -612,7 +619,7 @@ def start_phase(
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
             )
-        reason = _ineligible_reason(_board(con, now, cfg), f, limit)
+        reason = _ineligible_reason(_board(con, now, cfg), f, limit, cfg.shared_paths)
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
