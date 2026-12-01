@@ -43,6 +43,7 @@ _LEGACY_MARKERS = (
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
+    "stack_on",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -77,6 +78,7 @@ class Unit:
     plan: str | None
     absorbs: tuple[str, ...] = ()
     checks: tuple[str, ...] = ()  # the unit's own commands, run by request_review
+    stack_on: str | None = None  # the dependency this unit starts from once it is APPROVED
 
     @property
     def phase(self) -> str:
@@ -113,6 +115,7 @@ def read_unit(file: Path) -> Unit | None:
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
         absorbs=tuple(meta.get("absorbs", ())), checks=tuple(meta.get("checks", ())),
+        stack_on=meta.get("stack_on"),
     )  # fmt: skip
 
 
@@ -165,8 +168,10 @@ def read_units(
         log(f"plan: {a} absorbed by {d} (leaves the queue)")
     units = [f for f in all_units.values() if f.id not in owner_of]
     for i, f in enumerate(units):
-        deps = dict.fromkeys(owner_of.get(d, d) for d in f.depends_on if owner_of.get(d, d) != f.id)
-        units[i] = replace(f, depends_on=tuple(deps))
+        parent = owner_of.get(f.stack_on, f.stack_on) if f.stack_on else None
+        wanted = [*f.depends_on, *([parent] if parent else [])]
+        deps = dict.fromkeys(owner_of.get(d, d) for d in wanted if owner_of.get(d, d) != f.id)
+        units[i] = replace(f, depends_on=tuple(deps), stack_on=parent)
     units.sort(key=lambda f: _natural(f.id))
     return units
 
@@ -208,7 +213,7 @@ def synchronize(
              "base_branch": base_branch,
              "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
-             "checks": list(f.checks),
+             "checks": list(f.checks), "stack_on": f.stack_on,
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {

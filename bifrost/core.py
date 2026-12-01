@@ -191,6 +191,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
     if "slot" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
+    if "stack_on" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN stack_on TEXT")
     review_columns = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
     if "evidence" not in review_columns:
         con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
@@ -350,29 +352,37 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     touches: Iterable[str] = (),
     blocked_by: Iterable[str] = (),
     checks: Iterable[str] = (),
+    stack_on: str | None = None,
 ) -> None:
     """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
     merged, claim) is never touched by an upsert. Cycles are refused. `checks` are the phase's
-    own commands, run by `request_review` like `[review_gate].verify`."""
-    blocked_by = list(blocked_by)
+    own commands, run by `request_review` like `[review_gate].verify`. `stack_on` names the one
+    dependency this phase may start from once it is APPROVED, before its merge."""
+    blocked_by = list(dict.fromkeys([*blocked_by, *([stack_on] if stack_on else [])]))
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
     with transaction(con):
         for b in blocked_by:
             _phase(con, b)
             if b == id or _reaches(con, id, b):
                 raise BifrostError(f"cycle: '{b}' already depends on '{id}'", code="PHASE_CYCLE")
+        if stack_on and _phase(con, stack_on)["base_branch"] != base_branch:
+            raise BifrostError(
+                f"phase '{id}' stacks on '{stack_on}', which has another base branch",
+                code="PHASE_FIELD_INVALID",
+            )
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
-                                   critical, lane, touches, branch, base_branch, checks)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                   critical, lane, touches, branch, base_branch, checks, stack_on)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
                  branch=excluded.branch, base_branch=excluded.base_branch,
-                 checks=excluded.checks""",
+                 checks=excluded.checks, stack_on=excluded.stack_on""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
-             json.dumps(sorted(touches)), branch, base_branch, json.dumps(list(checks))),
+             json.dumps(sorted(touches)), branch, base_branch, json.dumps(list(checks)),
+             stack_on),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
         con.executemany(
@@ -438,7 +448,17 @@ def _pending_blockers(con: sqlite3.Connection, phase_id: str, now: float) -> lis
             "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
         ).fetchall()
     ]
-    return [i for i in ids if phase_status(con, i, now) not in ("MERGED", "DROPPED")]
+    parent = _phase(con, phase_id)["stack_on"]
+    return [i for i in ids if phase_status(con, i, now) not in _satisfied(i == parent)]
+
+
+_DONE = ("MERGED", "DROPPED")
+
+
+def _satisfied(stacked: bool) -> tuple[str, ...]:
+    """The statuses of a dependency that let the dependent start: over, or, for the phase it
+    stacks on, APPROVED (its branch is what the dependent grows from)."""
+    return (*_DONE, "APPROVED") if stacked else _DONE
 
 
 def blockers(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> list[str]:
@@ -456,12 +476,14 @@ class _Board:
     status: dict[str, str]
     waits_on: dict[str, list[str]]  # phase -> the phases that block it, merged or not
     active: list[sqlite3.Row]  # the phases in ACTIVE_STATUSES, in queue order
+    parent: dict[str, str]  # phase -> the phase it stacks on
 
     def pending_blockers(self, phase_id: str) -> list[str]:
+        parent = self.parent.get(phase_id)
         return [
             i
             for i in self.waits_on.get(phase_id, [])
-            if self.status[i] not in ("MERGED", "DROPPED")
+            if self.status[i] not in _satisfied(i == parent)
         ]
 
 
@@ -480,7 +502,8 @@ def _board(con: sqlite3.Connection, now: float, cfg: Config | None = None) -> _B
     for r in con.execute("SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY rowid"):
         waits_on.setdefault(r["to_id"], []).append(r["from_id"])
     active = [f for f in phases if status[f["id"]] in ACTIVE_STATUSES]
-    return _Board(phases, status, waits_on, active)
+    parent = {f["id"]: f["stack_on"] for f in phases if f["stack_on"]}
+    return _Board(phases, status, waits_on, active, parent)
 
 
 def _contended(touches: str, shared: tuple[str, ...]) -> list[str]:
@@ -492,13 +515,19 @@ def _conflict(board: _Board, phase: sqlite3.Row, shared: tuple[str, ...] = ()) -
     """Lane or files already in use by an active phase (units in a lane do not run together)."""
     mine = _contended(phase["touches"], shared)
     for other in board.active:
-        if other["id"] == phase["id"]:
+        if other["id"] == phase["id"] or _stacked_pair(phase, other):
             continue
         if phase["lane"] and phase["lane"] == other["lane"]:
             return f"lane {phase['lane']} occupied by {other['id']}"
         if _overlaps(mine, _contended(other["touches"], shared)):
             return f"files contested with {other['id']}"
     return None
+
+
+def _stacked_pair(a: sqlite3.Row, b: sqlite3.Row) -> bool:
+    """One stacks on the other: they share a history on purpose, so neither lane nor files are a
+    conflict between the two."""
+    return a["stack_on"] == b["id"] or b["stack_on"] == a["id"]
 
 
 def _cfg(config: Config | None) -> Config:
@@ -635,6 +664,7 @@ def start_phase(
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
         previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"], f["slot"])
+        stacked = _stack_branch(con, f)
         handover = _handover(con, f, agent)
         slot = _free_slot(con, f)
         con.execute(
@@ -642,7 +672,7 @@ def start_phase(
             (agent, now + PHASE_LEASE_S, slot, phase_id),
         )
     try:
-        destination, reused, warning = _prepare_worktree(repo, f, fetch)
+        destination, reused, warning = _prepare_worktree(repo, f, fetch, stacked)
     except BaseException:
         # git failed after the claim was stored: put the phase back as it was, so the lane and the
         # agent slot are not stuck until the claim expires
@@ -666,6 +696,8 @@ def start_phase(
         "instructions": f["instructions"],
         "env": {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, phase_id, slot)},
     }
+    if stacked is not None:
+        output["stacked_on"] = {"phase": f["stack_on"], "branch": stacked}
     if handover is not None:
         output["handover"] = handover
     if warning:
@@ -711,9 +743,35 @@ def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, 
     return trail
 
 
-def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
+def _stack_branch(con: sqlite3.Connection, f: sqlite3.Row) -> str | None:
+    """The branch the stacked phase `f` grows from and is compared against: its parent's, while
+    the parent is not merged. After that the base holds the parent's commits and the phase is
+    like any other."""
+    if not f["stack_on"]:
+        return None
+    parent = _phase(con, f["stack_on"])
+    over = parent["merged_sha"] or parent["dropped_at"] is not None
+    return None if over else str(parent["branch"])
+
+
+def _stack_ref(cwd: Path, branch: str) -> str:
+    """The parent's branch as git knows it here: the local one (the freshest: its worktree lives
+    in this repository), else the remote's."""
+    for ref in (f"refs/heads/{branch}", f"origin/{branch}"):
+        if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
+            return ref
+    raise BifrostError(
+        f"branch '{branch}' of the phase this one stacks on does not exist here",
+        code="STACK_PARENT_MISSING",
+    )
+
+
+def _prepare_worktree(
+    repo: Path, f: sqlite3.Row, fetch: bool, stacked: str | None = None
+) -> tuple[Path, bool, str | None]:
     """Creates (or reuses) the phase's worktree. A failing fetch does not stop the work, but becomes
-    a warning: the branch is created from the base's local ref, which may be behind the remote."""
+    a warning: the branch is created from the base's local ref, which may be behind the remote.
+    A stacked phase (`stacked` = its parent's branch) is created from that branch instead."""
     warning = None
     if fetch and (error := _update_base(repo, f["base_branch"])) is not None:
         warning = (
@@ -723,7 +781,7 @@ def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bo
     destination = repo / ".claude" / "worktrees" / _worktree_name(f["branch"])
     reused = destination.exists()
     if not reused:
-        ref = _base_ref(repo, f["base_branch"])
+        ref = _stack_ref(repo, stacked) if stacked else _base_ref(repo, f["base_branch"])
         exists = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
         if exists.returncode == 0:
             _git(repo, "worktree", "add", "-q", str(destination), f["branch"])
@@ -1003,7 +1061,9 @@ def request_review(
         raise BifrostError(
             "there are uncommitted files; commit to the branch before the review:\n" + dirty
         )
-    ref = _base_ref(cwd, f["base_branch"])
+    # a stacked phase is compared against its parent's branch: the reviewer sees its own work only
+    stacked = _stack_branch(con, f)
+    ref = _stack_ref(cwd, stacked) if stacked else _base_ref(cwd, f["base_branch"])
     commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
     if commits == 0:
         raise BifrostError(f"0 commits in {ref}..HEAD: nothing to review")
@@ -1426,12 +1486,31 @@ def status(
             row["stalled"] = not waiting and row["idle_minutes"] >= cfg.stalled_after_minutes
         if waiting:
             row["needs_answer"] = True
+        row.update(_status_extras(con, repo, f, st, cfg))
         phases.append(row)
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {
         "merged": f"{sum(1 for f in alive if f['status'] == 'MERGED')}/{len(alive)}",
         "phases": phases,
     }
+
+
+def _status_extras(
+    con: sqlite3.Connection, repo: Path | None, f: sqlite3.Row, st: str, cfg: Config
+) -> dict[str, Any]:
+    """What only some phases have to say in `status`: the phase it stacks on (with `parent_moved`
+    when the parent's branch has commits this one does not: merge it in)."""
+    extras: dict[str, Any] = {}
+    if f["stack_on"]:
+        extras["stacked_on"] = f["stack_on"]
+        parent = _stack_branch(con, f)
+        if parent is not None and repo is not None and st in ACTIVE_STATUSES:
+            behind = _git(
+                repo, "merge-base", "--is-ancestor", f"refs/heads/{parent}",
+                f"refs/heads/{f['branch']}", check=False,
+            ).returncode  # fmt: skip
+            extras["parent_moved"] = behind == 1  # 1 = not an ancestor; other codes = no such ref
+    return extras
 
 
 def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> dict[str, Any]:
@@ -1627,7 +1706,9 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
 
 _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
-     "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks"}
+     "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks",
+     "stack_on",
+    }
 )  # fmt: skip
 
 

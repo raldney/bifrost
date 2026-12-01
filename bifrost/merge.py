@@ -80,10 +80,19 @@ def _integration(repo: Path, cfg: Config, base: str) -> Path:
     return destination
 
 
-def prepare(con: sqlite3.Connection, repo: Path, phase_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
+def prepare(
+    con: sqlite3.Connection, repo: Path, phase_id: str, *, together: frozenset[str] = frozenset()
+) -> tuple[sqlite3.Row, sqlite3.Row]:
     """Pre-flight (before asking the owner): returns (phase, approved review); refuses if the
-    branch's HEAD is not the approved sha."""
+    branch's HEAD is not the approved sha, or if the phase stacks on one that is not merged yet
+    (unless that one is in `together`: the phases being merged in the same run, before it)."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (phase_id,)).fetchone()
+    parent = f["stack_on"]
+    if parent and parent not in together and core.phase_status(con, parent) != "MERGED":
+        raise BifrostError(
+            f"phase {phase_id} stacks on {parent}, which is not merged yet: merge {parent} first",
+            code="MERGE_PARENT_PENDING",
+        )
     r = con.execute(
         "SELECT * FROM reviews WHERE phase_id=? AND verdict='approved' ORDER BY id DESC LIMIT 1",
         (phase_id,),

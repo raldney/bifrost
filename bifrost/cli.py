@@ -348,15 +348,37 @@ def _mergeable(
     that do not, with the reason."""
     ready: list[tuple[str, int]] = []
     skipped: list[dict[str, str]] = []
-    for phase in [f["id"] for f in core.status(con)["phases"] if f["status"] == "APPROVED"]:
+    for phase in _parents_first(con, core.status(con)["phases"]):
         try:
             _, r = owner.merge_gate(con, phase, user_ok=user_ok)
-            merge.prepare(con, repo, phase)
+            merge.prepare(con, repo, phase, together=frozenset(p for p, _ in ready))
         except core.BifrostError as e:
             skipped.append({"phase": phase, "reason": str(e)})
             continue
         ready.append((phase, r["id"]))
     return ready, skipped
+
+
+def _parents_first(con: sqlite3.Connection, phases: list[dict[str, Any]]) -> list[str]:
+    """The APPROVED phases in queue order, except that a phase stacked on another approved one
+    comes after it (its branch carries the parent's commits)."""
+    approved = [f["id"] for f in phases if f["status"] == "APPROVED"]
+    parent = {
+        r["id"]: r["stack_on"]
+        for r in con.execute("SELECT id, stack_on FROM phases WHERE stack_on IS NOT NULL")
+    }
+    ordered: list[str] = []
+
+    def place(phase: str) -> None:
+        if phase in ordered:
+            return
+        if parent.get(phase) in approved:
+            place(parent[phase])
+        ordered.append(phase)
+
+    for phase in approved:
+        place(phase)
+    return ordered
 
 
 def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:

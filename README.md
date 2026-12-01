@@ -287,11 +287,26 @@ bifrost plan show docs/plans/units        # only prints the state table
 
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
 (file patterns the phase may change), `checks` (commands `request_review` runs for this unit, kept as
-evidence),
+evidence), `stack_on` (see below),
 `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
 `updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
 [migration guide](docs/migrating-from-ponte.md#renamed-in-english)). Writing a field in both spellings is an error.
+
+**Stacked units.** A unit normally starts only after its dependencies are merged. With
+`stack_on = "app-1.3"` (which also makes it depend on `app-1.3`) it starts as soon as `app-1.3` is
+`APPROVED`, without waiting for the owner's merge:
+
+- its worktree is created from the parent's branch, not from the base;
+- its review is compared against the parent's branch, so the reviewer and the size limits see only its
+  own work, and overlapping `touches` or a shared lane between the two are not a conflict;
+- it is merged only after the parent (`MERGE_PARENT_PENDING` until then; `merge --queue` orders them). The
+  merge is `--no-ff`, so its history already holds the parent's commits and nothing is rebased;
+- if the parent goes back to its author and gets new commits, `bifrost status` shows `parent_moved` on the
+  stacked phase: its agent merges the parent's branch into its own.
+
+Both units must have the same base branch. Only `APPROVED` unlocks the start: a parent still in review
+changes too often.
 
 **Specs** (`--specs DIR`, repeatable, or discovered in `docs/specs/<area>/` next to `docs/plans`):
 `SPEC-*.md` files with the same front matter. A spec overrides the unit with the same `id`, and with
@@ -758,6 +773,7 @@ code changed after the server started ("restart the client session").
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
 | `REVIEW_TOO_LARGE` · `REVIEWER_SAME_FAMILY` | over `max_changed_files`/`max_changed_lines` · reviewer of the author's family with `review_other_family` |
 | `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` | `propose_phase`/`request_scope` without text · no such request · already answered |
+| `PHASE_FIELD_INVALID` · `STACK_PARENT_MISSING` | `stack_on` across base branches · the parent's branch does not exist here |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |
@@ -768,7 +784,7 @@ code changed after the server started ("restart the client session").
 | `MERGE_NOT_VERIFIED` | head not in the base, or the fetch failed |
 | `MERGE_HEAD_DIVERGED` · `MERGE_CHECK_FAILED` · `MERGE_WRONG_BASE` · `MERGE_DIRTY` | native merge: head moved · a check failed · wrong base checked out · dirty checkout |
 | `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `after` hook failed |
-| `MERGE_NO_BRANCH` · `MERGE_NO_WORKTREE` | native merge: phase branch or worktree missing |
+| `MERGE_NO_BRANCH` · `MERGE_NO_WORKTREE` · `MERGE_PARENT_PENDING` | native merge: phase branch or worktree missing · the phase stacks on one not merged yet |
 | `NO_VERDICT_TO_ACK` · `PHASE_CYCLE` | `ack` without a verdict · circular dependency |
 | `DROP_REASON_REQUIRED` · `PHASE_ALREADY_MERGED` · `PHASE_ALREADY_DROPPED` · `PHASE_IN_USE` · `PHASE_HAS_DEPENDENTS` · `PHASE_DROPPED` | `abandon` refusals, and `request_review` on a dropped phase |
 | `SYNC_NOT_CONFIGURED` · `SYNC_DIVERGED` · `SYNC_CHECKSUM` · `SYNC_NO_STATE` | `sync`: no `[sync]` · divergence guard · bad checksum · nothing to send or fetch |
@@ -1012,7 +1028,9 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   merges them all, one at a time, after one answer.
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle
   agent from inside MCP.
-- **No branch stacking.** A phase starts only after its dependencies are merged.
+- **Stacking is one level of trust deep.** `stack_on` lets a phase start from an `APPROVED` parent, not from
+  one still in progress or in review, and nothing rebases for you: when the parent moves, the stacked
+  phase's agent merges it in.
 - **One writer at a time** for the synced database.
 - `touches` uses segment globs: `*` and `?` never cross `/`, `**` does; a lone `*` matches only root files.
 
