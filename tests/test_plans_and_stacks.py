@@ -804,3 +804,37 @@ def test_a_batch_never_resets_away_an_edit_made_while_it_ran(con, repo, tmp_path
     assert (git(repo, "rev-parse", "HEAD") == start) is undone
     assert ("NOT pushed" in str(e.value)) is not undone
     assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3
+
+
+def test_an_approved_plan_and_an_answer_wake_the_agent_and_are_told_once(con, repo):
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+    sent = plans.submit(con, "g1", "a", "plano", T0)["plan"]
+    asked = requests.ask_owner(con, "g1", "a", "qual lib?", T0)["request"]
+
+    def news(renew=False):
+        queue = core.ready_work(con, "g1", T0, renew=renew, config=PLAN)["queue"]
+        return [(q["action"], q.get("plan") or q.get("request")) for q in queue]
+
+    assert news() == []  # nothing decided: a wait keeps waiting
+    plans.decide(con, "c1", sent, "approved", config=PLAN, now=T0)
+    requests.decide(con, asked, grant=False, answer="httpx", answering=True, now=T0)
+    assert news() == [("plan_approved", sent), ("read_answer", asked)]
+    assert news() == [("plan_approved", sent), ("read_answer", asked)]  # a wait consumes nothing
+    queue = core.ready_work(con, "g1", T0, config=PLAN)["queue"]  # the agent reads its queue
+    assert [q["answer"] for q in queue if q["action"] == "read_answer"] == ["httpx"]
+    assert news() == []  # told once
+    assert core.ready_work(con, "c1", T0, config=PLAN)["queue"] == []  # nobody else's news
+
+
+def test_a_database_written_before_the_answers_were_told_is_migrated(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "antes.db"
+    old = sqlite3.connect(path)
+    old.executescript(core.SCHEMA)
+    old.execute("ALTER TABLE requests DROP COLUMN acked")
+    old.commit()
+    old.close()
+    con = core.open_db(path)
+    assert "acked" in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}

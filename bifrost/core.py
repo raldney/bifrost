@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS requests (
     payload TEXT NOT NULL DEFAULT '{}',
     status TEXT NOT NULL DEFAULT 'open',
     answer TEXT,
+    acked INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL, decided_at REAL
 );
 CREATE TABLE IF NOT EXISTS plans (
@@ -191,28 +192,28 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     return con
 
 
+# New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them).
+_ADDED_COLUMNS = (
+    ("phases", "extra_rounds", "INTEGER NOT NULL DEFAULT 0"),
+    ("phases", "dropped_at", "REAL"),
+    ("phases", "dropped_reason", "TEXT"),
+    ("phases", "checks", "TEXT NOT NULL DEFAULT '[]'"),
+    ("phases", "slot", "INTEGER"),
+    ("phases", "stack_on", "TEXT"),
+    ("phases", "plan_review", "INTEGER NOT NULL DEFAULT 0"),
+    ("phases", "review_mode", "TEXT NOT NULL DEFAULT 'agent'"),
+    ("reviews", "evidence", "TEXT"),
+    ("requests", "acked", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+
 def _migrate(con: sqlite3.Connection) -> None:
-    """New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them)."""
-    columns = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
-    if "extra_rounds" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN extra_rounds INTEGER NOT NULL DEFAULT 0")
-    if "dropped_at" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
-    if "dropped_reason" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
-    if "checks" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
-    if "slot" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
-    if "stack_on" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN stack_on TEXT")
-    if "plan_review" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN plan_review INTEGER NOT NULL DEFAULT 0")
-    if "review_mode" not in columns:
-        con.execute("ALTER TABLE phases ADD COLUMN review_mode TEXT NOT NULL DEFAULT 'agent'")
-    review_columns = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
-    if "evidence" not in review_columns:
-        con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
+    present: dict[str, set[str]] = {}
+    for table, column, definition in _ADDED_COLUMNS:
+        if table not in present:
+            present[table] = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if column not in present[table]:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     _drop_legacy_indexes(con)
     _index_one_open(con)
 
@@ -648,7 +649,9 @@ def ready_work(
     config: Config | None = None,
 ) -> dict[str, Any]:
     """The agent's queue: P1 fix what the reviewer sent back, send or fix a plan that is owed,
-    and decide another agent's pending plan (`review_plan`); P2 start an unblocked phase (all
+    decide another agent's pending plan (`review_plan`), and what was decided for this agent
+    since it last looked (`plan_approved`, `read_answer`: shown once, see `_decided`); P2 start an
+    unblocked phase (all
     dependencies MERGED, no lane or file contention). P2 brings at most one phase per lane and only
     the slots that still fit under the limit of parallel agents. `renew=False` only reads (whoever
     waits from outside must not keep another agent's phases alive)."""
@@ -685,6 +688,7 @@ def ready_work(
          "author": r["agent"]}
         for r in reviewable_plans(con, agent, cfg)
     ]  # fmt: skip
+    p1 += _decided(con, agent, p1, deliver=renew)
     slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
     merged = sum(1 for f in board.phases if f["merged_sha"])
@@ -729,17 +733,46 @@ def reviewable_plans(con: sqlite3.Connection, agent: str, cfg: Config) -> list[s
 
 
 def _plan_work(con: sqlite3.Connection, f: sqlite3.Row, cfg: Config) -> list[dict[str, Any]]:
-    """The queue item of a phase in progress that still owes a plan (none sent, or sent back)."""
+    """The queue item of a phase in progress that still owes a plan (none sent, or sent back), or
+    whose plan was approved and the agent was not told yet."""
     if not (f["plan_review"] or cfg.plan_review):
         return []
     r = con.execute(
-        "SELECT status, notes FROM plans WHERE phase_id=? ORDER BY id DESC LIMIT 1", (f["id"],)
+        "SELECT id, status, notes, acked FROM plans WHERE phase_id=? ORDER BY id DESC LIMIT 1",
+        (f["id"],),
     ).fetchone()
     if r is None:
         return [{"priority": 1, "action": "submit_plan", "phase": f["id"]}]
     if r["status"] == "changes_requested":
         return [{"priority": 1, "action": "fix_plan", "phase": f["id"], "notes": r["notes"] or ""}]
+    if r["status"] == "approved" and not r["acked"]:
+        return [{"priority": 1, "action": "plan_approved", "phase": f["id"], "plan": r["id"]}]
     return []
+
+
+def _decided(
+    con: sqlite3.Connection, agent: str, p1: list[dict[str, Any]], *, deliver: bool
+) -> list[dict[str, Any]]:
+    """What the owner answered to this agent (`read_answer`: a question, a scope or a phase
+    request) since it last read its queue. Without these and `plan_approved`, an agent waiting
+    for a verdict on its plan or for an answer had nothing to be woken by.
+
+    They are news, not work: with `deliver` (the agent's own `ready_work`) they are marked as
+    told, together with the `plan_approved` items already in `p1`, and do not come back. A wait
+    reads without `deliver`, so it wakes the agent and leaves the news for it to read."""
+    rows = con.execute(
+        "SELECT * FROM requests WHERE agent=? AND status!='open' AND acked=0 ORDER BY id", (agent,)
+    ).fetchall()
+    answers = [
+        {"priority": 1, "action": "read_answer", "request": r["id"], "kind": r["kind"],
+         "status": r["status"], "phase": r["phase_id"], "answer": r["answer"] or ""}
+        for r in rows
+    ]  # fmt: skip
+    if deliver:
+        con.executemany("UPDATE requests SET acked=1 WHERE id=?", [(r["id"],) for r in rows])
+        told = [(x["plan"],) for x in p1 if x["action"] == "plan_approved"]
+        con.executemany("UPDATE plans SET acked=1 WHERE id=?", told)
+    return answers
 
 
 def _worktree_name(branch: str) -> str:

@@ -43,6 +43,8 @@ INSTRUCTIONS = """Phase coordination between agents.
 Implementer: ready_work -> start_phase (returns worktree, branch and the `touches` scope) ->
 work only inside the scope -> commit -> request_review (summary + tests) -> inbox until the
 verdict arrives -> ack.
+Waiting for your plan's verdict or for the owner's answer: wait_for("queue"); the verdict
+arrives as `plan_approved` or `fix_plan`, the answer as `read_answer`.
 Reviewer: list_pending -> claim_review -> submit_review. A `review_plan` item in ready_work
 is another agent's plan waiting for your verdict: read it in plans_status, then review_plan.
 No agent merges: the project owner merges and bifrost verifies it in git.
@@ -405,7 +407,9 @@ def _register_implementer(server: MCPServer) -> None:
     @server.tool(annotations=_RENEWS)
     def ready_work() -> dict[str, Any]:
         """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase
-        (dependencies merged, no lane or file contention, within the agent limit)."""
+        (dependencies merged, no lane or file contention, within the agent limit). `plan_approved`
+        (write the code now) and `read_answer` (the owner answered: the answer is in the item)
+        are shown once."""
         with _state() as (con, repo, agent):
             return core.ready_work(con, agent, config=config.load(repo))
 
