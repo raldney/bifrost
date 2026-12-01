@@ -27,6 +27,7 @@ from bifrost import (
     overview,
     owner,
     plan,
+    requests,
     specs,
     state_mirror,
     sync,
@@ -272,8 +273,19 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return _merge_command(con, repo, args)
         case "gc":
             return gc.collect(con, repo, dry_run=args.dry_run)
+        case "requests":
+            return _requests_command(con, args)
         case _:
             return _state(con, repo, args)
+
+
+def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+    """`bifrost requests [list|grant ID|decline ID]`: what agents asked of the owner."""
+    if args.action == "list":
+        return requests.listing(con, only_open=not args.all)
+    if args.id is None:
+        raise core.BifrostError(f"requests {args.action} needs the request id")
+    return requests.decide(con, args.id, grant=args.action != "decline", answer=args.answer or "")
 
 
 def _stats(con: sqlite3.Connection) -> Any:
@@ -507,7 +519,10 @@ def _execute(args: argparse.Namespace) -> Any:
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
                 )
-            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state" | "gc":
+            case (
+                "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state" | "gc"
+                | "requests"
+            ):  # fmt: skip
                 return _extras(con, repo, args)
             case "seed" | "export":
                 return _data_command(con, repo, args)
@@ -807,6 +822,15 @@ def build_parser() -> argparse.ArgumentParser:
         "gc", help="removes the worktrees (and merged branches) of MERGED and DROPPED phases"
     )
     gc_cmd.add_argument("--dry-run", action="store_true", help="only lists what would go")
+    requests_cmd = sub.add_parser(
+        "requests", help="what agents asked of the owner: proposed phases and wider scopes"
+    )
+    requests_cmd.add_argument(
+        "action", nargs="?", default="list", choices=("list", "grant", "decline")
+    )
+    requests_cmd.add_argument("id", nargs="?", type=int)
+    requests_cmd.add_argument("--answer", help="a note the agent reads with the answer")
+    requests_cmd.add_argument("--all", action="store_true", help="list the answered ones too")
     state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/state.jsonl (to resume on another PC)"
     )

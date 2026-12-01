@@ -686,6 +686,10 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **Old worktrees pile up:** `bifrost gc` removes the worktree of every `MERGED` or `DROPPED` phase, and the
   local branch of a merged one once git confirms it is in the remote base. A worktree with uncommitted files
   is left alone; `--dry-run` only lists.
+- **An agent found work outside its phase, or needs a file outside `touches`:** it calls `propose_phase` or
+  `request_scope`. `bifrost requests` lists what is waiting; `bifrost requests grant <id>` widens the phase's
+  `touches` at once (write the same paths in the unit, or the next `plan sync` takes them back) or prints a
+  unit skeleton for a proposed phase; `decline <id> --answer "..."` says no.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
@@ -715,6 +719,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `remember(fact, tag)` / `prime()` | everyone | Durable memory (see [9.3](#93-durable-memory-remember-and-prime)). |
 | `journal(...)` / `recall(...)` | everyone | Private Second Brain vault (see [9.4](#94-second-brain-bifrost-brain)). |
 | `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
+| `propose_phase(title, reason, touches?, found_in?)` · `request_scope(phase_id, files, reason)` · `my_requests` | implementer | Work found outside the phase, or files the phase needs outside `touches`: asked of the owner (`bifrost requests`) instead of worked around. |
 
 Also: the prompt `prime`, and the read-only resources `bifrost://status`, `bifrost://queue` (the queue
 without renewing or claiming) and `bifrost://phase/{phase_id}`. Every answer carries an `warning` when bifrost's
@@ -749,6 +754,7 @@ code changed after the server started ("restart the client session").
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
 | `REVIEW_TOO_LARGE` · `REVIEWER_SAME_FAMILY` | over `max_changed_files`/`max_changed_lines` · reviewer of the author's family with `review_other_family` |
+| `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` | `propose_phase`/`request_scope` without text · no such request · already answered |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |
@@ -776,7 +782,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline ID] [--answer T] [--all]` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 

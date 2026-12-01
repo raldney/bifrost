@@ -33,6 +33,9 @@ ESPERADO = {
     "upsert_phase": (False, True, True, False),
     "journal": (False, False, False, False),
     "recall": (True, None, None, False),
+    "propose_phase": (False, False, False, False),
+    "request_scope": (False, False, False, False),
+    "my_requests": (True, None, None, False),
 }
 
 

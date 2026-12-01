@@ -99,6 +99,16 @@ CREATE TABLE IF NOT EXISTS agents (
     started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_agents_open ON agents(agent) WHERE ended_at IS NULL;
+CREATE TABLE IF NOT EXISTS requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    phase_id TEXT,
+    payload TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'open',
+    answer TEXT,
+    created_at REAL NOT NULL, decided_at REAL
+);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,

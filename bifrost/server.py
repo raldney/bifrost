@@ -36,7 +36,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import brain, config, core, env, memory, sync
+from bifrost import brain, config, core, env, memory, requests, sync
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
@@ -391,6 +391,7 @@ def create_server() -> MCPServer:
     _register_implementer(server)
     _register_reviewer(server)
     _register_memory(server)
+    _register_requests(server)
     _register_diagnostics(server)
     _register_read(server)
     if os.environ.get("BIFROST_ADMIN") == "1":
@@ -548,6 +549,34 @@ def _attribution(con: Connection, repo: Path, agent: str) -> tuple[str, str]:
 
 def _hit_dict(hit: Any) -> dict[str, Any]:
     return {**dataclasses.asdict(hit), "tags": list(hit.tags)}
+
+
+def _register_requests(server: MCPServer) -> None:
+    @server.tool(annotations=_WRITES)
+    def propose_phase(
+        title: str, reason: str, touches: list[str] | None = None, found_in: str | None = None
+    ) -> dict[str, Any]:
+        """Work you found that is OUTSIDE your phase (a bug next door, a missing step): record it
+        for the owner instead of fixing it out of scope or dropping it. `found_in` is the phase
+        you were on; `touches` the files you think it needs. The owner turns it into a unit."""
+        with _state() as (con, _repo, agent):
+            return requests.propose_phase(
+                con, agent, title, reason, touches=touches, found_in=found_in
+            )
+
+    @server.tool(annotations=_WRITES)
+    def request_scope(phase_id: str, files: list[str], reason: str) -> dict[str, Any]:
+        """Your phase needs files outside its `touches`: ask the owner for them (paths or globs)
+        instead of committing out of scope. Until it is granted the guard and `request_review`
+        still refuse those files; check the answer with `my_requests`."""
+        with _state() as (con, _repo, agent):
+            return requests.request_scope(con, agent, phase_id, files, reason)
+
+    @server.tool(annotations=_READ_ONLY)
+    def my_requests() -> dict[str, Any]:
+        """What you asked of the owner (`propose_phase`, `request_scope`) and each answer."""
+        with _state() as (con, _repo, agent):
+            return {"requests": requests.listing(con, agent=agent)}
 
 
 def _register_memory(server: MCPServer) -> None:

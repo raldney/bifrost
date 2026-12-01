@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from bifrost import cli, config, core, gc, memory, plan
+from bifrost import cli, config, core, gc, memory, plan, requests
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
@@ -400,3 +400,81 @@ def test_prime_calls_the_facts_hints_and_marks_one_that_cites_a_missing_file(con
 
 def test_prime_without_facts_has_no_hint_notice(con, repo):
     assert memory.HINT_NOTICE not in memory.prime(con, repo)
+
+
+# ── requests to the owner: proposed phases and wider scopes ──────────────────────────────────
+
+
+def test_a_granted_scope_request_widens_the_phase_and_the_review_accepts_the_file(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    commit_file(wt, "shared/util.py", "x = 1\n")
+    with pytest.raises(BifrostError) as e:
+        core.request_review(con, wt, "g1", "r", "ok", now=T0)
+    assert e.value.code == "SCOPE_VIOLATION"
+    asked = requests.request_scope(con, "g1", "a", ["shared/util.py"], "the helper lives there")
+    assert requests.listing(con, agent="g1")[0]["status"] == "open"
+    done = requests.decide(con, asked["request"], grant=True, answer="ok, only that file")
+    assert done["touches"] == ["a.txt", "shared/util.py"]
+    assert core.request_review(con, wt, "g1", "r", "ok", now=T0)["commits"] == 2
+    mine = requests.listing(con, agent="g1")[0]
+    assert (mine["status"], mine["answer"]) == ("granted", "ok, only that file")
+
+
+def test_scope_request_is_only_for_the_agent_holding_the_phase(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    started(con, repo, "g1", "a")
+    with pytest.raises(BifrostError) as e:
+        requests.request_scope(con, "g2", "a", ["b.txt"], "quero")
+    assert e.value.code == "PHASE_RESERVED_BY_OTHER_AGENT"
+    with pytest.raises(BifrostError) as e:
+        requests.request_scope(con, "g1", "a", [" "], "quero")
+    assert e.value.code == "REQUEST_DATA_REQUIRED"
+
+
+def test_a_proposed_phase_waits_for_the_owner_and_comes_back_as_a_unit_skeleton(con, repo):
+    phase(con, "a")
+    asked = requests.propose_phase(
+        con, "g1", "Fix the retry loop", "it never backs off", touches=["src/retry.py"],
+        found_in="a",
+    )  # fmt: skip
+    (waiting,) = requests.listing(con, only_open=True)
+    assert (waiting["kind"], waiting["phase"], waiting["title"]) == (
+        "phase",
+        "a",
+        "Fix the retry loop",
+    )
+    done = requests.decide(con, asked["request"], grant=True)
+    assert 'title = "Fix the retry loop"' in done["unit"]
+    assert 'touches = ["src/retry.py"]' in done["unit"]
+    assert requests.listing(con, only_open=True) == []
+    assert con.execute("SELECT COUNT(*) FROM phases").fetchone()[0] == 1  # the plan is the source
+    with pytest.raises(BifrostError) as e:
+        requests.decide(con, asked["request"], grant=False)
+    assert e.value.code == "REQUEST_DECIDED"
+
+
+def test_declined_request_changes_nothing(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    started(con, repo, "g1", "a")
+    asked = requests.request_scope(con, "g1", "a", ["b.txt"], "quero")
+    done = requests.decide(con, asked["request"], grant=False, answer="split it instead")
+    assert done["status"] == "declined" and "touches" not in done
+    assert con.execute("SELECT touches FROM phases").fetchone()[0] == '["a.txt"]'
+
+
+def test_cli_lists_and_grants_requests(repo, tmp_path, capsys):
+    db = tmp_path / "r.db"
+    con = core.open_db(db)
+    phase(con, "a", touches=("a.txt",))
+    core.start_phase(con, repo, "g1", "a", now=T0)
+    asked = requests.request_scope(con, "g1", "a", ["b.txt"], "quero")["request"]
+    con.close()
+    assert run(repo, db, "requests") == 0
+    assert '"kind": "scope"' in capsys.readouterr().out
+    assert run(repo, db, "requests", "grant", str(asked), "--answer", "vai") == 0
+    assert '"b.txt"' in capsys.readouterr().out
+    assert run(repo, db, "requests") == 0
+    assert capsys.readouterr().out.strip() == "[]"
+    assert run(repo, db, "requests", "grant") == 1
