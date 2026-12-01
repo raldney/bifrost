@@ -785,9 +785,10 @@ code changed after the server started ("restart the client session").
 <details>
 <summary>MCP contract details: annotations, closed values, outputSchema</summary>
 
-- **Annotations:** `status`, `agents`, `list_pending`, `whoami` and `wait_for` are read-only. `ready_work`,
-  `inbox` and `prime` renew the agent's claim or sync memory (idempotent, non-destructive). `ack` and
-  `remember` are idempotent; `claim_review` and `request_review` create state on every call; `start_phase` and
+- **Annotations:** `status`, `agents`, `list_pending`, `whoami` and `wait_for` are read-only. `inbox` and
+  `prime` renew the agent's claim or sync memory (idempotent, non-destructive). `ack` and
+  `remember` are idempotent; `ready_work` renews the claim too but tells its news (`plan_approved`,
+  `read_answer`) once, so it is not; `claim_review` and `request_review` create state on every call; `start_phase` and
   `submit_review` talk to the git remote (`openWorldHint`); `upsert_phase` overwrites (`destructiveHint`).
 - **Closed values** in the JSON Schema (as `enum`): `verdict`, `what` of `wait_for` (`queue`, `inbox`,
   `reviews`) and findings' `severity`. An invalid value still reaches the core and gets the usual message.

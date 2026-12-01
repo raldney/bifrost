@@ -404,7 +404,9 @@ def create_server() -> MCPServer:
 
 
 def _register_implementer(server: MCPServer) -> None:
-    @server.tool(annotations=_RENEWS)
+    # not `_RENEWS`: the news in the queue (`plan_approved`, `read_answer`) are told once, so a
+    # repeated call does not return what the first one did
+    @server.tool(annotations=_WRITES)
     def ready_work() -> dict[str, Any]:
         """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase
         (dependencies merged, no lane or file contention, within the agent limit). `plan_approved`

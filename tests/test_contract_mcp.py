@@ -21,7 +21,7 @@ ESPERADO = {
     "list_pending": (True, None, None, False),
     "whoami": (True, None, None, False),
     "wait_for": (True, None, None, False),
-    "ready_work": (False, False, True, False),
+    "ready_work": (False, False, False, False),  # its news are told once: not repeatable
     "inbox": (False, False, True, False),
     "prime": (False, False, True, False),
     "ack": (False, False, True, False),
