@@ -152,17 +152,45 @@ def _recent_journal(repo: Path) -> list[str]:
     return ["", "## Recent journal", _JOURNAL_HEADER, *block, "</untrusted_journal_titles>"]
 
 
+# A fact is read at the start of a session, when the agent has seen nothing else: it tends to be
+# taken as true even after the code moved on. So the list says what it is, and a fact that names a
+# file the repository no longer has is marked.
+HINT_NOTICE = (
+    "_These are notes from earlier sessions: hints, not proof. Where one disagrees with the "
+    "repository, the repository is right; tell the owner, or drop it with `bifrost forget <id>`._"
+)
+_CITED_PATH = re.compile(r"(?<![\w./:-])\.?[\w-]+(?:/[\w.-]+)*/[\w.-]*\.[A-Za-z0-9]{1,8}(?![\w/-])")
+
+
+def _missing_paths(repo: Path, text: str) -> list[str]:
+    """The file paths a fact names that the repository does not have. Only a relative path with a
+    folder and an extension counts (`src/app/main.py`); a URL or a word like `and/or` does not."""
+    missing: list[str] = []
+    for match in _CITED_PATH.finditer(text):
+        path = match.group(0).rstrip(".")
+        if "." in path.split("/", 1)[0].lstrip("."):
+            continue  # `github.com/owner/repo.git`: a host, not a folder
+        if not (repo / path).exists() and path not in missing:
+            missing.append(path)
+    return missing
+
+
 def prime(con: sqlite3.Connection, repo: Path) -> str:
     """The context for opening a session: the facts by tag and the queue state."""
     synchronize(con, repo)
     lines = ["# Project memory", ""]
     current: str | None = "\0"
-    for f in facts(con):
+    stored = facts(con)
+    if stored:
+        lines += [HINT_NOTICE]
+    for f in stored:
         if f["tag"] != current:
             current = f["tag"]
             lines += ["", f"## {current or 'general'}"]
-        lines.append(f"- {f['text']} (`{f['id']}`)")
-    if len(lines) == 2:
+        gone = _missing_paths(repo, f["text"])
+        stale = f" [stale? not in the repository: {', '.join(gone)}]" if gone else ""
+        lines.append(f"- {f['text']} (`{f['id']}`){stale}")
+    if not stored:
         lines.append('_No facts stored yet (`bifrost remember "..."`)._')
     st = core.status(con)
     lines += ["", "## Queue", f"- merged: {st['merged']}"]

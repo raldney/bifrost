@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from bifrost import cli, config, core, gc, plan
+from bifrost import cli, config, core, gc, memory, plan
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
@@ -379,3 +379,24 @@ def test_a_unit_checks_reach_the_phase(con, repo, tmp_path):
     )
     plan.synchronize(con, repo, plan.read_units(units), base_branch="integ", plan="p")
     assert con.execute("SELECT checks FROM phases").fetchone()[0] == '["pytest tests/a"]'
+
+
+# ── memory is a hint, not proof ──────────────────────────────────────────────────────────────
+
+
+def test_prime_calls_the_facts_hints_and_marks_one_that_cites_a_missing_file(con, repo):
+    commit_file(repo, "src/app/main.py", "x = 1\n")
+    memory.remember(con, "the entry point is src/app/main.py", tag="map")
+    memory.remember(con, "retries live in src/app/retry.py and docs/retry.md", tag="map")
+    memory.remember(con, "see github.com/org/repo/x.git and/or ask", tag="map")
+    text = memory.prime(con, repo)
+    assert memory.HINT_NOTICE in text
+    lines = {line.split(" (`")[0]: line for line in text.splitlines() if line.startswith("- ")}
+    assert "[stale?" not in lines["- the entry point is src/app/main.py"]
+    stale = lines["- retries live in src/app/retry.py and docs/retry.md"]
+    assert stale.endswith("[stale? not in the repository: src/app/retry.py, docs/retry.md]")
+    assert "[stale?" not in lines["- see github.com/org/repo/x.git and/or ask"]
+
+
+def test_prime_without_facts_has_no_hint_notice(con, repo):
+    assert memory.HINT_NOTICE not in memory.prime(con, repo)
