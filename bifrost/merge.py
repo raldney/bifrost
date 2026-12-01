@@ -185,7 +185,14 @@ def _finish(
 ) -> None:
     """After the push: git proves the sha is in the remote base, the phase becomes MERGED and
     the `[merge].after` hooks run."""
-    phase_id, base, sha, branch = f["id"], f["base_branch"], r["head_sha"], f["branch"]
+    _mark_merged(con, integration_checkout, f, r)
+    _after_hooks(cfg, integration_checkout, f, r)
+
+
+def _mark_merged(
+    con: sqlite3.Connection, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row
+) -> None:
+    phase_id, base, sha = f["id"], f["base_branch"], r["head_sha"]
     core._verify_merge(integration_checkout, base, sha, fetch=True)
     with core.transaction(con):
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
@@ -199,6 +206,10 @@ def _finish(
             review=r["id"],
             verdict="merged",
         )
+
+
+def _after_hooks(cfg: Config, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row) -> None:
+    phase_id, base, branch = f["id"], f["base_branch"], f["branch"]
     # both spellings of the phase variable, so hooks written for the old name keep working
     hook_env = {**os.environ, **env.both("BIFROST_PHASE", phase_id), "BIFROST_BRANCH": branch,
                 "BIFROST_BASE_BRANCH": base, "BIFROST_REVIEW": str(r["id"])}  # fmt: skip
@@ -301,11 +312,20 @@ def _batch_base(
         raise
     if not items:
         git(checkout, "reset", "-q", "--hard", start)
-        return {"merged": [], "returned": returned, "skipped": skipped}
+        return {"merged": [], "returned": returned, "skipped": skipped, "failed": []}
     _push(checkout, base)
+    # everything is in the remote base now: one phase's failure must not leave the others
+    # APPROVED, so each is settled on its own and what went wrong is reported, not raised
+    merged: list[str] = []
+    failed: list[dict[str, str]] = []
     for f, r in items:
-        _finish(con, cfg, checkout, f, r)
-    return {"merged": [f["id"] for f, _ in items], "returned": returned, "skipped": skipped}
+        try:
+            _mark_merged(con, checkout, f, r)
+            merged.append(f["id"])
+            _after_hooks(cfg, checkout, f, r)
+        except BifrostError as e:
+            failed.append({"phase": f["id"], "code": e.code, "reason": str(e)})
+    return {"merged": merged, "returned": returned, "skipped": skipped, "failed": failed}
 
 
 def _settle(
@@ -362,13 +382,15 @@ def merge_batch(
 ) -> dict[str, Any]:
     """Merges the approved phases `phase_ids` (parents before the phases stacked on them) as one
     batch per base branch. Returns `merged`, `returned` (handed back to the author: a conflict,
-    or the phase that breaks the combined result) and `skipped` (stacked on one that left).
+    or the phase that breaks the combined result), `skipped` (stacked on one that left) and
+    `failed` (pushed, but its proof in git or one of its `[merge].after` hooks failed; a phase
+    whose hook failed is in `merged` too).
 
     The integration checkout is reset to where it started between attempts; `_integration`
     already refused a checkout with uncommitted changes, so only this run's merges are undone."""
     together = frozenset(phase_ids)
     items = [prepare(con, repo, p, together=together) for p in phase_ids]
-    result: dict[str, Any] = {"merged": [], "returned": [], "skipped": []}
+    result: dict[str, Any] = {"merged": [], "returned": [], "skipped": [], "failed": []}
     for base in dict.fromkeys(f["base_branch"] for f, _ in items):
         part = _batch_base(con, repo, cfg, base, [x for x in items if x[0]["base_branch"] == base])
         for key, value in part.items():

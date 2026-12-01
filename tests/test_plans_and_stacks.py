@@ -405,7 +405,7 @@ def test_batch_merges_everything_with_one_run_of_the_checks(con, repo, tmp_path)
     runs = tmp_path / "runs"
     cfg = batch_cfg(tmp_path, f"open(r'{runs}', 'a').write('x')\n")
     r = merge_batch(con, repo, cfg, ["a", "b", "c"])
-    assert r == {"merged": ["a", "b", "c"], "returned": [], "skipped": []}
+    assert r == {"merged": ["a", "b", "c"], "returned": [], "skipped": [], "failed": []}
     assert runs.read_text() == "x"  # once, on the combined result
     assert [core.phase_status(con, x) for x in "abc"] == ["MERGED"] * 3
     git(repo, "fetch", "-q", "origin", "integ")
@@ -477,7 +477,8 @@ def test_the_queue_puts_a_parent_before_the_phase_stacked_on_it(
     monkeypatch.setattr(cli.owner, "ask_terminal", lambda _q: True)
     db = tmp_path / "estado" / "state.db"
     code, out = run(repo, db, capsys, "merge", "--queue", "--batch")
-    assert code == 0 and out == {"merged": ["z", "b"], "returned": [], "skipped": []}
+    assert code == 0
+    assert out == {"merged": ["z", "b"], "returned": [], "skipped": [], "failed": []}
 
 
 # ── the terminal UI shows the same facts ─────────────────────────────────────────────────────
@@ -612,3 +613,15 @@ def test_an_interrupted_batch_leaves_no_merge_behind(con, repo, tmp_path, monkey
         merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
     assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""
     assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3
+
+
+def test_a_failing_after_hook_does_not_leave_the_rest_of_the_batch_approved(con, repo, tmp_path):
+    three_approved(con, repo)
+    script = tmp_path / "after.py"
+    script.write_text("import os, sys\nsys.exit(1 if os.environ['BIFROST_PHASE'] == 'a' else 0)\n")
+    cfg = Config(merge=MergeCfg(after=(f"{sys.executable} {script}",)))
+    r = merge_batch(con, repo, cfg, ["a", "b", "c"])
+    assert r["merged"] == ["a", "b", "c"]
+    (failure,) = r["failed"]
+    assert (failure["phase"], failure["code"]) == ("a", "MERGE_HOOK_FAILED")
+    assert [core.phase_status(con, x) for x in "abc"] == ["MERGED"] * 3

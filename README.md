@@ -627,7 +627,8 @@ combined result (in that checkout, under `[merge].cwd`) and one push sends every
 result fails, bifrost finds the first phase whose arrival breaks it by bisection (about log2(n) more runs),
 leaves it out, hands it back to its author as `changes_requested` with the failing output, and tries the
 rest again. A phase that conflicts goes back the same way, and a phase stacked on one that left stays
-`APPROVED` and is listed in `skipped`. If the base alone already fails the checks, nothing is merged and no
+`APPROVED` and is listed in `skipped`. After the push every phase is settled on its own: one whose
+`[merge].after` hook fails is listed in `failed` and the others still become `MERGED`. If the base alone already fails the checks, nothing is merged and no
 phase is blamed. Between attempts the checkout is reset to where it started; it was checked to be clean
 first, so only this run's merge commits are undone.
 
