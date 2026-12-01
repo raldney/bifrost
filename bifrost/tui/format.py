@@ -285,6 +285,7 @@ def detail_text(detail: PhaseDetail, *, ascii_only: bool) -> str:
         f"agent: {detail.agent or 'none'}",
         f"touches: {_join(detail.touches)}",
         f"blocked by: {_join(detail.blocked_by)}",
+        *detail.notes,
         "",
         "instructions:",
         detail.instructions,
@@ -306,6 +307,7 @@ def _review_lines(detail: PhaseDetail) -> list[str]:
         "findings: " + " · ".join(f"{s} {counts[s]}" for s in SEVERITIES),
     ]
     lines += [f"  {f.severity} {f.where} {f.problem}" for f in last.findings]
+    lines += [f"  {line}" for line in last.evidence]
     return lines
 
 

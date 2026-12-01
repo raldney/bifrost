@@ -165,6 +165,7 @@ class LastReview:
     implemented_by: str
     summary: str
     findings: tuple[Finding, ...]
+    evidence: tuple[str, ...] = ()  # what bifrost saw: one line per check run or removed test
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,9 @@ class PhaseDetail:
     instructions: str
     last_review: LastReview | None
     plan_path: str | None = None  # where the unit came from (`plan sync`), as written
+    # what `bifrost status` adds for this phase, one line each: stalled, waiting for an answer,
+    # the plan's state, the phase it stacks on, a person as the reviewer
+    notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -621,6 +625,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         card = core.phase_card(con, phase_id, now)
         last = _last_review(con, phase_id)
         plan_path = _plan_path(con, phase_id)
+        notes = _status_notes(con, project, phase_id, now)
     finally:
         con.close()
     return PhaseDetail(
@@ -628,8 +633,50 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         branch=card["branch"], base_branch=card["base_branch"],
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
-        instructions=card["instructions"], last_review=last, plan_path=plan_path,
+        instructions=card["instructions"], last_review=last, plan_path=plan_path, notes=notes,
     )  # fmt: skip
+
+
+_STATUS_TABLES = {
+    "phases": {"stack_on", "plan_review", "review_mode"},
+    "requests": {"kind", "status", "payload"},
+    "plans": {"status"},
+}
+
+
+def _status_notes(
+    con: sqlite3.Connection, project: Project, phase_id: str, now: float | None
+) -> tuple[str, ...]:
+    """The phase's extra facts from `core.status`, as lines. Empty for a database written before
+    those columns existed (it is opened read-only here, so nothing migrates it)."""
+    if not all(_has(con, table, columns) for table, columns in _STATUS_TABLES.items()):
+        return ()
+    cfg = config_module.load_or_default(project.repo) if project.repo else None
+    rows = core.status(con, now, repo=project.repo, config=cfg)["phases"]
+    row = next((r for r in rows if r["id"] == phase_id), None)
+    if row is None:
+        return ()
+    notes: list[str] = []
+    if row.get("stalled"):
+        notes.append(f"stalled: {row['idle_minutes']} min with no commit")
+    if row.get("needs_answer"):
+        asked = con.execute(
+            "SELECT id, payload FROM requests WHERE kind='question' AND status='open'"
+            " AND phase_id=? ORDER BY id",
+            (phase_id,),
+        ).fetchall()
+        notes += [
+            f"needs answer (request {r['id']}): {json.loads(r['payload']).get('question', '')}"
+            for r in asked
+        ]
+    if "plan" in row:
+        notes.append(f"plan: {row['plan']}")
+    if "stacked_on" in row:
+        moved = " (the parent has new commits: merge its branch in)"
+        notes.append(f"stacked on: {row['stacked_on']}{moved if row.get('parent_moved') else ''}")
+    if "review" in row:
+        notes.append(f"reviewer: {row['review']}")
+    return tuple(notes)
 
 
 def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
@@ -641,8 +688,9 @@ def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
 def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
     if not _has(con, "reviews", _DETAIL_REVIEW_COLUMNS):
         return None
+    evidence = "evidence" if _has(con, "reviews", {"evidence"}) else "NULL AS evidence"
     r = con.execute(
-        "SELECT id, verdict, implemented_by, summary, findings FROM reviews"
+        f"SELECT id, verdict, implemented_by, summary, findings, {evidence} FROM reviews"
         " WHERE phase_id=? ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
@@ -651,7 +699,24 @@ def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
     return LastReview(
         review=r["id"], verdict=r["verdict"], implemented_by=r["implemented_by"],
         summary=str(r["summary"] or ""), findings=_findings(r["findings"]),
+        evidence=_evidence(r["evidence"]),
     )  # fmt: skip
+
+
+def _evidence(raw: str | None) -> tuple[str, ...]:
+    """The review's evidence as lines: each check bifrost ran, then each test file removed."""
+    decoded: object = json.loads(raw or "{}")
+    if not _is_table(decoded):
+        return ()
+    lines: list[str] = []
+    checks = decoded.get("checks")
+    for check in checks if _is_list(checks) else []:
+        if _is_table(check):
+            mark = "ok" if check.get("exit_code") == 0 else f"exit {check.get('exit_code')}"
+            lines.append(f"check {mark} ({check.get('seconds')}s): {check.get('command')}")
+    removed = decoded.get("removed_tests")
+    lines += [f"removed test: {a}" for a in (removed if _is_list(removed) else [])]
+    return tuple(lines)
 
 
 def _findings(raw: str | None) -> tuple[Finding, ...]:

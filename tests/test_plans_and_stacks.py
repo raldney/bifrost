@@ -472,3 +472,34 @@ def test_the_queue_puts_a_parent_before_the_phase_stacked_on_it(
     db = tmp_path / "estado" / "state.db"
     code, out = run(repo, db, capsys, "merge", "--queue", "--batch")
     assert code == 0 and out == {"merged": ["z", "b"], "returned": [], "skipped": []}
+
+
+# ── the terminal UI shows the same facts ─────────────────────────────────────────────────────
+
+
+def test_the_phase_detail_shows_the_notes_and_the_evidence(con, repo, tmp_path):
+    from bifrost import overview
+    from bifrost.config import ReviewGate
+    from bifrost.tui import format as fmt
+
+    phase(con, "a")
+    stacked(con, "b", "a", plan_review=True, review="human")
+    approved(con, repo, "g1", "a", "a.txt")
+    wt, _ = started(con, repo, "g2", "b")
+    requests.ask_owner(con, "g2", "b", "qual lib?", T0)
+    plans.decide(con, "c1", plans.submit(con, "g2", "b", "plano", T0)["plan"], "approved")
+    commit_file(wt, "b.txt")
+    ok = f'{sys.executable} -c "print(1)"'
+    cfg = Config(review_gate=ReviewGate(verify=(ok,)))
+    core.request_review(con, wt, "g2", "resumo", "ok", now=T0, config=cfg)
+    db = tmp_path / "estado" / "state.db"
+    project = overview.Project(id="p", name="p", db=db, has_db=True, repo=repo)
+    detail = overview.phase_detail(project, "b", T0)
+    assert detail.notes == (
+        "needs answer (request 1): qual lib?", "plan: approved", "stacked on: a", "reviewer: human",
+    )  # fmt: skip
+    assert detail.last_review is not None
+    (line,) = detail.last_review.evidence
+    assert line.startswith("check ok (") and line.endswith(ok)
+    text = fmt.detail_text(detail, ascii_only=True)
+    assert "stacked on: a\n" in text and f"  {line}" in text

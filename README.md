@@ -1064,6 +1064,8 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   phase's agent merges it in.
 - **`--agent owner` is a convention.** A `review = "human"` phase and an owner-only plan are refused to agents
   over MCP, and the CLI asks for a terminal, under the same caveat as the merge confirmation above.
+- **The TUI only reads the new facts.** The phase detail shows stalled, waiting for an answer, the plan's
+  state, the stack and the review evidence; plans and requests are answered from the CLI.
 - **One writer at a time** for the synced database.
 - `touches` uses segment globs: `*` and `?` never cross `/`, `**` does; a lone `*` matches only root files.
 
