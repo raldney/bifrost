@@ -616,7 +616,8 @@ staging = "."
 The merge does not rewrite the plan table: run `plan sync` again to refresh it.
 
 **Several at once.** `bifrost merge --queue` merges every `APPROVED` phase after one answer, one at a time,
-each with its own checks, and stops at the first failure. Add `--batch` to test them together:
+each with its own checks, and stops at the first failure (a failing `[merge].after` hook is not one: that
+phase is merged already, so it is listed in `failed` and the queue goes on). Add `--batch` to test them together:
 
 ```bash
 bifrost merge --queue --batch

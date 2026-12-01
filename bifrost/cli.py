@@ -353,14 +353,15 @@ def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
     """`bifrost merge --queue`: every APPROVED phase, in queue order, after ONE answer from the
     owner. Each phase still goes through the whole native merge (head check, `[merge].checks`,
     push, proof in git); the first failure stops the queue and what was merged stays merged. A
-    phase that cannot be offered (critical without `--user-ok`, head moved) is skipped and
-    listed."""
+    failing `[merge].after` hook is not such a failure: the phase is merged by then, so it is
+    listed in `failed` and the queue goes on. A phase that cannot be offered (critical without
+    `--user-ok`, head moved) is skipped and listed."""
     cfg = config_module.load(repo)
     if args.script or cfg.integration_script is not None:
         raise core.BifrostError("--queue works with the native merge only (no integration script)")
     ready, skipped = _mergeable(con, repo, user_ok=args.user_ok)
     if not ready:
-        return {"merged": [], "skipped": skipped}
+        return {"merged": [], "skipped": skipped, "failed": []}
     if not _interactive_terminal():
         code = "MERGE_NEEDS_OWNER"
         raise core.BifrostError(owner.terminal_refusal(code), code=code)
@@ -375,11 +376,17 @@ def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
         log(f"merge --queue --batch: merged {result['merged'] or 'nothing'}")
         return {**result, "skipped": skipped + result["skipped"]}
     merged: list[str] = []
+    failed: list[dict[str, str]] = []
     for phase, review in ready:
         owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
         try:
             merge.merge_phase(con, repo, cfg, phase)
         except core.BifrostError as e:
+            if e.code == "MERGE_HOOK_FAILED":  # raised after the phase was merged and pushed
+                log(f"merge --queue: {phase} merged, but a hook after it failed: {e}")
+                merged.append(phase)
+                failed.append({"phase": phase, "code": e.code, "reason": str(e)})
+                continue
             left = [p for p, _ in ready if p not in merged and p != phase]
             raise core.BifrostError(
                 f"the queue stopped at {phase}: {e}\nmerged before it: {merged or 'none'}; "
@@ -388,7 +395,7 @@ def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
             ) from e
         log(f"merge --queue: {phase} merged")
         merged.append(phase)
-    return {"merged": merged, "skipped": skipped}
+    return {"merged": merged, "skipped": skipped, "failed": failed}
 
 
 def _mergeable(

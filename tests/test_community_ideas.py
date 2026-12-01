@@ -2,6 +2,7 @@
 size limits, a reviewer of another family, slots, handover, shared paths, expiry of returned
 phases, stalled phases and the conflict that goes back to its author."""
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -326,6 +327,25 @@ def test_merge_queue_stops_at_the_first_failure_and_keeps_what_merged(
     con = core.open_db(two_approved)
     assert core.phase_status(con, "b") == "MERGED"
     assert core.phase_status(con, "a") == "CHANGES_REQUESTED"
+    con.close()
+
+
+def test_merge_queue_goes_on_when_a_hook_after_the_merge_fails(
+    two_approved, repo, monkeypatch, capsys
+):
+    """The phase is merged and pushed by the time its `after` hook runs: not a reason to stop."""
+    (repo / ".git" / "info" / "exclude").write_text(".claude/\n.bifrost/\n")
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    hook = f'{sys.executable} -c \'import os, sys; sys.exit(os.environ["BIFROST_PHASE"] == "b")\''
+    (repo / ".bifrost" / "config.toml").write_text(f"[merge]\nafter = [{json.dumps(hook)}]\n")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    capsys.readouterr()
+    assert run(repo, two_approved, "merge", "--queue") == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["merged"] == ["b", "a"]
+    assert [(f["phase"], f["code"]) for f in result["failed"]] == [("b", "MERGE_HOOK_FAILED")]
+    con = core.open_db(two_approved)
+    assert [core.phase_status(con, p) for p in ("a", "b")] == ["MERGED", "MERGED"]
     con.close()
 
 
