@@ -42,7 +42,7 @@ _LEGACY_MARKERS = (
 )
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
-    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
+    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -76,6 +76,7 @@ class Unit:
     critical: bool
     plan: str | None
     absorbs: tuple[str, ...] = ()
+    checks: tuple[str, ...] = ()  # the unit's own commands, run by request_review
 
     @property
     def phase(self) -> str:
@@ -111,7 +112,7 @@ def read_unit(file: Path) -> Unit | None:
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
-        absorbs=tuple(meta.get("absorbs", ())),
+        absorbs=tuple(meta.get("absorbs", ())), checks=tuple(meta.get("checks", ())),
     )  # fmt: skip
 
 
@@ -207,6 +208,7 @@ def synchronize(
              "base_branch": base_branch,
              "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
+             "checks": list(f.checks),
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {

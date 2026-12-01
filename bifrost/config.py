@@ -56,14 +56,29 @@ _FORBIDDEN_ALIASES = {"padrao": "pattern", "motivo": "reason"}
 _EMPTY_TOUCHES_VALUES = {"recusar": "refuse", "livre": "allow"}
 
 
+DEFAULT_TESTS_GLOB = (
+    "tests/**",
+    "test/**",
+    "**/test_*",
+    "**/*_test.*",
+    "**/*.test.*",
+    "**/*.spec.*",
+)
+
+
 @dataclass(frozen=True)
 class ReviewGate:
     """Quality gate run by `request_review` over the files the phase changed (`[review_gate]`)."""
 
-    commands: tuple[str, ...]  # each one must contain {files}
+    commands: tuple[str, ...] = ()  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
     extensions: tuple[str, ...] = (".py",)
     timeout_s: int = 300
+    # run as they are on every request (the test suite): bifrost keeps command, exit code and the
+    # tail of the output with the review, so "the tests pass" is not the author's word
+    verify: tuple[str, ...] = ()
+    # a deleted file that matches one of these is reported to the reviewer as a removed test
+    tests_glob: tuple[str, ...] = DEFAULT_TESTS_GLOB
 
 
 @dataclass(frozen=True)
@@ -226,12 +241,14 @@ def _item_set(key: str, value: Any) -> frozenset[str]:
 
 def _review_gate(key: str, value: Any) -> ReviewGate:
     table = _table(key, value)
-    unknown_keys = sorted(set(table) - {"commands", "cwd", "extensions", "timeout_s"})
+    valid = {"commands", "cwd", "extensions", "timeout_s", "verify", "tests_glob"}
+    unknown_keys = sorted(set(table) - valid)
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
-    raw_commands = _items_tuple(f"{key}.commands", table.get("commands"))
-    if not raw_commands:
-        raise ValueError(f"'{key}.commands' must have at least one command")
+    raw_commands = _items_tuple(f"{key}.commands", table.get("commands", []))
+    verify = _items_tuple(f"{key}.verify", table.get("verify", []))
+    if not raw_commands and not verify:
+        raise ValueError(f"'{key}' must have at least one command in `commands` or `verify`")
     commands = tuple(c.replace(_LEGACY_FILES_PLACEHOLDER, FILES_PLACEHOLDER) for c in raw_commands)
     for c in commands:
         if FILES_PLACEHOLDER not in c:
@@ -239,7 +256,15 @@ def _review_gate(key: str, value: Any) -> ReviewGate:
     cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
     ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
     timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
-    return ReviewGate(commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout)
+    tests_glob = (
+        _items_tuple(f"{key}.tests_glob", table["tests_glob"])
+        if "tests_glob" in table
+        else DEFAULT_TESTS_GLOB
+    )
+    return ReviewGate(
+        commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout, verify=verify,
+        tests_glob=tests_glob,
+    )  # fmt: skip
 
 
 def _merge(key: str, value: Any) -> MergeCfg:

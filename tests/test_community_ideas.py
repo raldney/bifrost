@@ -1,0 +1,92 @@
+"""Features taken from other tools and from what people report works: evidence of the checks,
+size limits, a reviewer of another family, slots, handover, shared paths, expiry of returned
+phases, stalled phases and the conflict that goes back to its author."""
+
+import sys
+
+import pytest
+
+from bifrost import core, plan
+from bifrost.config import Config, ReviewGate
+from bifrost.core import BifrostError
+from tests.conftest import commit_file, git, phase
+
+T0 = 1_000_000.0
+
+
+def started(con, repo, agent, phase_id, **kw):
+    data = core.start_phase(con, repo, agent, phase_id, now=kw.pop("now", T0), **kw)
+    return repo / data["worktree"].split("/projeto/")[-1], data
+
+
+def py(code: str) -> str:
+    return f'{sys.executable} -c "{code}"'
+
+
+# ── the checks bifrost runs itself, and what it keeps of them ────────────────────────────────
+
+
+def test_verify_commands_run_and_their_result_is_kept_with_the_review(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    cfg = Config(review_gate=ReviewGate(verify=(py("print('3 passed')"),)))
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=cfg)
+    (check,) = r["evidence"]["checks"]
+    assert check["exit_code"] == 0 and check["tail"] == "3 passed"
+    (pending,) = core.list_pending(con, T0)
+    assert pending["evidence"]["checks"][0]["command"] == check["command"]
+
+
+def test_a_failing_verify_command_refuses_the_request(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    cfg = Config(review_gate=ReviewGate(verify=(py("import sys; print('boom'); sys.exit(3)"),)))
+    with pytest.raises(BifrostError, match=r"exit 3") as e:
+        core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=cfg)
+    assert e.value.code == "REVIEW_GATE_FAILED" and "boom" in str(e.value)
+    assert core.list_pending(con, T0) == []
+
+
+def test_the_phase_own_checks_run_without_a_review_gate(con, repo):
+    core.upsert_phase(
+        con, "a", plan="t", phase="a", slug="a", title="A", instructions="x", base_branch="integ",
+        touches=("**",), checks=[py("print('unit ok')")],
+    )  # fmt: skip
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert [c["tail"] for c in r["evidence"]["checks"]] == ["unit ok"]
+
+
+def test_a_deleted_test_file_is_reported_to_the_reviewer(con, repo):
+    commit_file(repo, "tests/test_old.py", "def test_x(): pass\n")
+    git(repo, "push", "-q", "origin", "HEAD:integ")
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    git(wt, "rm", "-q", "tests/test_old.py")
+    git(wt, "commit", "-q", "-m", "drop")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert r["evidence"] == {"removed_tests": ["tests/test_old.py"]}
+
+
+def test_a_request_with_nothing_to_report_has_no_evidence(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert "evidence" not in r and core.list_pending(con, T0)[0]["evidence"] == {}
+
+
+# ── config and units ─────────────────────────────────────────────────────────────────────────
+
+
+def test_a_unit_checks_reach_the_phase(con, repo, tmp_path):
+    units = tmp_path / "units"
+    units.mkdir()
+    (units / "ut-1.md").write_text(
+        '+++\nid = "p-1"\ntitle = "Um"\ntouches = ["a.txt"]\nchecks = ["pytest tests/a"]\n+++\n'
+    )
+    plan.synchronize(con, repo, plan.read_units(units), base_branch="integ", plan="p")
+    assert con.execute("SELECT checks FROM phases").fetchone()[0] == '["pytest tests/a"]'

@@ -286,7 +286,9 @@ bifrost plan show docs/plans/units        # only prints the state table
 > branch, always pass `--base-branch` (and `--plan`), or merges start being verified against `origin/main`.
 
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
-(file patterns the phase may change), `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
+(file patterns the phase may change), `checks` (commands `request_review` runs for this unit, kept as
+evidence),
+`branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
 `updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
 [migration guide](docs/migrating-from-ponte.md#renamed-in-english)). Writing a field in both spellings is an error.
@@ -474,6 +476,17 @@ Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/state.jsonl
 its base (filtered by `extensions`, default `[".py"]`, and by `cwd`, default `.`). `{files}` becomes those
 paths as separate arguments (no shell). A failing, missing or slow command (`timeout_s`, default 300) refuses
 the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no matching file, nothing runs.
+
+`verify` is a second list, of commands run as they are on every request (the test suite). Together with the
+unit's own `checks`, their command, exit code, duration and last lines are stored with the review and shown to
+the reviewer as `evidence`: "the tests pass" stops being the author's word. A test file the branch deleted
+(`tests_glob`, default `tests/**`, `**/test_*`, `**/*.test.*`…) is listed there too as `removed_tests`.
+
+```toml
+[review_gate]
+commands = ["ruff check {files}"]
+verify = ["uv run pytest -q"]
+```
 
 ---
 
