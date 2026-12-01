@@ -278,6 +278,9 @@ class BifrostApp(App[None]):
                 ):
                     yield Static("", id="dash-state", classes="state")
                     yield Static("", id="dash-kpis")
+                    with Vertical(id="dash-fronts"):
+                        yield Static("FRONTS · REMAINING", id="dash-fronts-heading", classes="heading")
+                        yield DataTable(id="dash-fronts-table", cursor_type="row")
                     with Horizontal(id="dash-body"):
                         with Vertical(id="dash-left"):
                             yield Static(
@@ -646,6 +649,7 @@ class BifrostApp(App[None]):
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
         self._table("#brain-table").add_columns("KIND", "TITLE")
+        self._table("#dash-fronts-table").add_columns("FRONT", "PROGRESS", "LEFT", "WIP", "BLK", "OPEN")
         self._table("#dash-attn-table").add_columns("KIND", "ID", "DETAIL")
         self._table("#dash-stats-table").add_columns("AGENT", "ON", "MRG", "RET/P", "BLK")
         self._table("#dash-projects-table").add_columns(
@@ -1722,8 +1726,10 @@ class BifrostApp(App[None]):
         state = self.query_one("#dash-state", Static)
         kpis_widget = self.query_one("#dash-kpis", Static)
         body = self.query_one("#dash-body")
+        fronts_box = self.query_one("#dash-fronts")
         proj_table = self._table("#dash-projects-table")
         body.display = not self._dash_all
+        fronts_box.display = not self._dash_all
         proj_table.display = self._dash_all
         if self._dash_all:
             state.update("")
@@ -1734,6 +1740,7 @@ class BifrostApp(App[None]):
         if project is None or not project.has_db:
             state.update(actions.NOT_INITIALIZED if project is not None else "")
             kpis_widget.update("")
+            self._table("#dash-fronts-table").clear()
             self._table("#dash-attn-table").clear()
             self._table("#dash-stats-table").clear()
             return
@@ -1752,15 +1759,37 @@ class BifrostApp(App[None]):
             read.brain_recent if read else None,
         )
         kpis_widget.update(
-            dash.format_kpi_strip(
+            dash.format_kpi_rich(
                 kpis,
                 scope=project.name,
                 wide=self._wide,
                 ascii_only=self._appearance.ascii_only,
             )
         )
+        self._render_dash_fronts()
         self._render_dash_attn()
         self._render_dash_stats(read.stats if read else ())
+
+    def _render_dash_fronts(self) -> None:
+        table = self._table("#dash-fronts-table")
+        fronts = dash.compute_fronts(self._data.queue)
+        bar_w = 14 if self._wide else 8
+        with self._cursor_kept(table):
+            table.clear()
+            for f in fronts:
+                bar = dash.progress_bar(
+                    f.merged, f.alive, width=bar_w, ascii_only=self._appearance.ascii_only
+                )
+                wip = f.in_progress + f.review
+                table.add_row(
+                    Text(f.front, style="bold" if f.left > 0 else "dim"),
+                    Text(bar, style="green" if f.left == 0 else "cyan"),
+                    Text(str(f.left), style="bold yellow" if f.left > 0 else "green"),
+                    Text(str(wip), style="cyan" if wip > 0 else "dim"),
+                    Text(str(f.blocked), style="bold red" if f.blocked > 0 else "dim"),
+                    Text(str(f.open), style="" if f.open > 0 else "dim"),
+                    key=f.front,
+                )
 
     def _render_dash_attn(self) -> None:
         table = self._table("#dash-attn-table")
@@ -1769,11 +1798,18 @@ class BifrostApp(App[None]):
             self._data.pending,
             ascii_only=self._appearance.ascii_only,
         )
+        kind_style = {
+            "REVIEW": "bold cyan",
+            "MERGE": "bold green",
+            "CHANGES": "bold yellow",
+            "BLOCKED": "bold red",
+            "ABANDONED": "bold red",
+        }
         with self._cursor_kept(table):
             table.clear()
             for item in items:
                 table.add_row(
-                    Text(item.kind),
+                    Text(item.kind, style=kind_style.get(item.kind, "")),
                     Text(item.ref),
                     Text(item.detail),
                     key=f"{item.target_tab}:{item.target_id}",
@@ -1784,10 +1820,18 @@ class BifrostApp(App[None]):
         rows = dash.merge_agent_rows(
             self._data.agents, stats, self._clock(), ascii_only=self._appearance.ascii_only
         )
+        off = "-" if self._appearance.ascii_only else "—"
         with self._cursor_kept(table):
             table.clear()
             for agent, on, mrg, ret_p, blk in rows:
-                table.add_row(Text(agent), Text(on), Text(mrg), Text(ret_p), Text(blk), key=agent)
+                table.add_row(
+                    Text(agent, style="bold" if on != off else "dim"),
+                    Text(on, style="green" if on != off else "dim"),
+                    Text(mrg),
+                    Text(ret_p),
+                    Text(blk, style="red" if blk != "0" else "dim"),
+                    key=agent,
+                )
 
     def _render_dash_projects(self) -> None:
         table = self._table("#dash-projects-table")
