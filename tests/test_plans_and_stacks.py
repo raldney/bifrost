@@ -908,3 +908,27 @@ def test_a_stopped_batch_says_when_it_could_not_undo_its_merges(
     assert "NOT pushed" in capsys.readouterr().err
     if stopped_by is BifrostError:
         assert "o check parou" in str(e.value) and "NOT pushed" in str(e.value)
+
+
+def test_an_error_after_every_phase_of_the_base_was_returned_is_still_told(
+    con, repo, tmp_path, monkeypatch
+):
+    from bifrost import merge
+
+    three_approved(con, repo)
+    commit_file(repo, "a.txt", "outra coisa\n", "conflita")  # phase a will conflict
+    commit_file(repo, "owner.txt", "v1\n")
+    git(repo, "push", "-q", "origin", "integ")
+    real = merge._settle
+
+    def settle_then_edit(*args):
+        left = real(*args)
+        (repo / "owner.txt").write_text("edited by hand\n")
+        return left
+
+    monkeypatch.setattr(merge, "_settle", settle_then_edit)
+    r = merge_batch(con, repo, batch_cfg(tmp_path), ["a"])
+    assert [x["phase"] for x in r["returned"]] == ["a"]
+    (told,) = r["failed"]
+    assert (told["phase"], told["base"], told["code"]) == ("", "integ", "MERGE_DIRTY")
+    assert (repo / "owner.txt").read_text() == "edited by hand\n"

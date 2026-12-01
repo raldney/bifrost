@@ -433,7 +433,8 @@ def merge_batch(
     An error that stops one base (a dirty checkout, a base that fails the checks alone, a push
     refused) is raised only while nothing happened yet. Once a phase was merged or returned, the
     result is what the owner needs: the phases of that base are listed in `failed` with the
-    error and stay APPROVED, and the other bases still run.
+    error and stay APPROVED (one entry with an empty `phase` when none was left), and the
+    other bases still run.
 
     The integration checkout is reset to where it started between attempts; `_integration`
     already refused a checkout with uncommitted changes, so only this run's merges are undone.
@@ -450,9 +451,11 @@ def merge_batch(
             if not (result["merged"] or result["returned"]):
                 raise
             settled = {x["phase"] for key in ("returned", "skipped") for x in result[key]}
+            stopped = [f["id"] for f, _ in mine if f["id"] not in settled]
+            log(f"merge --batch: base {base} stopped: {e}")
+            # with every phase of the base already returned, the error still has to be told
             result["failed"] += [
-                {"phase": f["id"], "code": e.code, "reason": str(e)}
-                for f, _ in mine
-                if f["id"] not in settled
+                {"phase": p, "base": base, "code": e.code, "reason": str(e)}
+                for p in stopped or [""]
             ]
     return result
