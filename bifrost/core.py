@@ -1240,7 +1240,10 @@ def plan_state(con: sqlite3.Connection, phase_id: str) -> str | None:
 
 
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
-    """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only."""
+    """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only.
+    `compare_with` is the branch `files` and `stat` were measured against, the one to diff the
+    head with: the base, or the parent's branch for a phase stacked on one not merged yet (then
+    `stacked_on` names the parent). Against the base, such a diff would show the parent's work."""
     now = _now(now)
     lines = con.execute(
         """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
@@ -1249,7 +1252,15 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
            ORDER BY r.id""",
         (now,),
     ).fetchall()
-    modes = {f["id"]: _get(f, "review_mode", "agent") for f in _phases(con)}
+    phases = {f["id"]: f for f in _phases(con)}
+    modes = {i: _get(f, "review_mode", "agent") for i, f in phases.items()}
+
+    def comparison(phase_id: str, base: str) -> dict[str, str]:
+        parent = phases.get(_get(phases[phase_id], "stack_on") or "")
+        if parent is None or parent["merged_sha"] or parent["dropped_at"] is not None:
+            return {"compare_with": base}
+        return {"compare_with": parent["branch"], "stacked_on": parent["id"]}
+
     return [
         {"review": r["id"], "phase": r["phase_id"], "title": r["title"],
          "implemented_by": r["implemented_by"], "branch": r["branch"],
@@ -1257,7 +1268,7 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
          "criticality": _criticality(r["criticality"]),
          "evidence": json.loads(_get(r, "evidence") or "{}"),
-         "reviewer": modes[r["phase_id"]]}
+         "reviewer": modes[r["phase_id"]], **comparison(r["phase_id"], r["base_branch"])}
         for r in lines
     ]  # fmt: skip
 

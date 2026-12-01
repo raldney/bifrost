@@ -221,6 +221,15 @@ def test_the_review_of_a_stacked_phase_shows_only_its_own_work(con, repo):
     commit_file(wt_b, "b.txt")
     r = core.request_review(con, wt_b, "g2", "resumo", "ok", now=T0)
     assert (r["files"], r["commits"]) == (["b.txt"], 1)
+    (waiting,) = core.list_pending(con, T0)
+    parent_branch = con.execute("SELECT branch FROM phases WHERE id='a'").fetchone()[0]
+    assert (waiting["compare_with"], waiting["stacked_on"]) == (parent_branch, "a")
+    # the reviewer's diff against it is the phase's own work, as `files` says
+    diff = git(wt_b, "diff", "--name-only", f"{waiting['compare_with']}...{waiting['head_sha']}")
+    assert diff.split() == ["b.txt"]
+    con.execute("UPDATE phases SET merged_sha='x' WHERE id='a'")  # merged: like any other phase
+    (waiting,) = core.list_pending(con, T0)
+    assert waiting["compare_with"] == "integ" and "stacked_on" not in waiting
 
 
 def test_a_stacked_phase_is_not_merged_before_its_parent(con, repo):

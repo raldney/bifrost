@@ -689,7 +689,9 @@ def _register_memory(server: MCPServer) -> None:
 def _register_reviewer(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def list_pending() -> Pending:
-        """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff)."""
+        """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff).
+        Diff the head against `compare_with` (the base, or the parent's branch of a stacked
+        phase): against anything else you would review work that is not this phase's."""
         with _state() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
