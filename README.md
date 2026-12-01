@@ -288,6 +288,7 @@ bifrost plan show docs/plans/units        # only prints the state table
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
 (file patterns the phase may change), `checks` (commands `request_review` runs for this unit, kept as
 evidence), `stack_on` (see below), `plan_review` (`true`: an approved plan before any code review),
+`review` (`"agent"`, the default, or `"human"`: only the owner reviews the code),
 `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
 `updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
@@ -714,6 +715,9 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
   `return <id> --notes "..."`; `plan_reviewer = "owner"` makes that the only way). `request_review` answers
   `PLAN_NOT_APPROVED` until then. An approved plan is final and stays with the phase if another agent takes
   it over.
+- **A person reviews the code:** a unit with `review = "human"` is refused to agents (`REVIEW_HUMAN_ONLY`).
+  You claim and decide from a terminal: `bifrost claim <review> --agent owner`, then
+  `bifrost submit <review> --agent owner --verdict approved`.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
@@ -783,7 +787,8 @@ code changed after the server started ("restart the client session").
 | `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` | `propose_phase`/`request_scope` without text · no such request · already answered |
 | `PLAN_NOT_APPROVED` · `PLAN_EMPTY` · `PLAN_ALREADY_APPROVED` | `request_review` before the plan is approved · `submit_plan` without text · on a plan already approved |
 | `PLAN_NOT_FOUND` · `PLAN_DECIDED` · `PLAN_OWNER_ONLY` · `NOTES_REQUIRED` | `review_plan`: no such plan · already decided · `plan_reviewer = "owner"` · `changes_requested` without `notes` |
-| `PHASE_FIELD_INVALID` · `STACK_PARENT_MISSING` | `stack_on` across base branches · the parent's branch does not exist here |
+| `REVIEW_HUMAN_ONLY` · `REVIEW_NEEDS_OWNER` | an agent claiming a `review = "human"` phase · `--agent owner` without an interactive terminal |
+| `PHASE_FIELD_INVALID` · `STACK_PARENT_MISSING` | unknown `review` value, or `stack_on` across base branches · the parent's branch does not exist here |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |
@@ -1041,6 +1046,8 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
 - **Stacking is one level of trust deep.** `stack_on` lets a phase start from an `APPROVED` parent, not from
   one still in progress or in review, and nothing rebases for you: when the parent moves, the stacked
   phase's agent merges it in.
+- **`--agent owner` is a convention.** A `review = "human"` phase and an owner-only plan are refused to agents
+  over MCP, and the CLI asks for a terminal, under the same caveat as the merge confirmation above.
 - **One writer at a time** for the synced database.
 - `touches` uses segment globs: `*` and `?` never cross `/`, `**` does; a lone `*` matches only root files.
 

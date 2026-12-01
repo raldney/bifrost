@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from bifrost import cli, core, plans, requests
+from bifrost import cli, core, plan, plans, requests
 from bifrost.config import Config
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
@@ -255,6 +255,59 @@ def test_stacking_needs_the_same_base_and_adds_the_dependency(con):
     assert e.value.code == "PHASE_FIELD_INVALID"
     stacked(con, "b", "a")
     assert core.blockers(con, "b", T0) == ["a"]
+
+
+def test_a_unit_declares_stack_on_plan_review_and_review(tmp_path):
+    units = tmp_path / "u"
+    units.mkdir()
+    (units / "ut-1.md").write_text('+++\nid = "p-1"\ntitle = "A"\n+++\n')
+    (units / "ut-2.md").write_text(
+        '+++\nid = "p-2"\ntitle = "B"\nstack_on = "p-1"\nplan_review = true\n'
+        'review = "human"\n+++\n'
+    )
+    _, b = plan.read_units(units)
+    assert (b.stack_on, b.depends_on, b.plan_review, b.review) == ("p-1", ("p-1",), True, "human")
+    (units / "ut-2.md").write_text('+++\nid = "p-2"\ntitle = "B"\nreview = "none"\n+++\n')
+    with pytest.raises(BifrostError, match="review = 'none'"):
+        plan.read_units(units)
+
+
+# ── a person as the reviewer ─────────────────────────────────────────────────────────────────
+
+
+def test_a_human_review_phase_is_claimed_by_the_owner_only(con, repo):
+    core.upsert_phase(
+        con, "a", plan="t", phase="a", slug="a", title="A", instructions="x", base_branch="integ",
+        touches=("**",), review="human",
+    )  # fmt: skip
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert core.list_pending(con, T0)[0]["reviewer"] == "human"
+    with pytest.raises(BifrostError) as e:
+        core.claim_review(con, "c1", r["review"], T0)
+    assert e.value.code == "REVIEW_HUMAN_ONLY"
+    core.claim_review(con, core.OWNER, r["review"], T0)
+    core.submit_review(con, repo, core.OWNER, r["review"], "approved", now=T0)
+    assert core.phase_status(con, "a", T0) == "APPROVED"
+    assert core.status(con, T0)["phases"][0]["review"] == "human"
+
+
+def test_claiming_as_the_owner_needs_a_terminal(con, repo, tmp_path, capsys, monkeypatch):
+    phase(con, "a")
+    db = tmp_path / "estado" / "state.db"
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    assert cli.main(["--repo", str(repo), "--db", str(db), "claim", "1", "--agent", "owner"]) == 1
+    assert "interactive terminal" in capsys.readouterr().err
+
+
+def test_an_unknown_review_mode_is_refused(con):
+    with pytest.raises(BifrostError) as e:
+        core.upsert_phase(
+            con, "a", plan="t", phase="a", slug="a", title="A", instructions="x",
+            base_branch="integ", review="none",
+        )  # fmt: skip
+    assert e.value.code == "PHASE_FIELD_INVALID"
 
 
 # ── a question to the owner ──────────────────────────────────────────────────────────────────

@@ -526,6 +526,9 @@ def _data_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
 
 def _review_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """claim and submit: the reviewer's two steps, from the terminal."""
+    if args.agent == core.OWNER and not _interactive_terminal():
+        code = "REVIEW_NEEDS_OWNER"  # `--agent owner` is a person at a terminal, not a shell call
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
     if args.command == "claim":
         core.claim_review(con, args.agent, args.review, config=config_module.load(repo))
         return {"review": args.review, "claimed_by": args.agent}

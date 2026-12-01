@@ -43,6 +43,7 @@ SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session i
 ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
 SYSTEM_REVIEWER = "bifrost"  # the reviewer of a verdict bifrost itself recorded
 OWNER = "owner"  # who decides a `review = "human"` phase, from the terminal
+REVIEW_MODES = ("agent", "human")
 # index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
 _LEGACY_INDEXES = (
     "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
@@ -207,6 +208,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN stack_on TEXT")
     if "plan_review" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN plan_review INTEGER NOT NULL DEFAULT 0")
+    if "review_mode" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN review_mode TEXT NOT NULL DEFAULT 'agent'")
     review_columns = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
     if "evidence" not in review_columns:
         con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
@@ -368,14 +371,20 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     checks: Iterable[str] = (),
     stack_on: str | None = None,
     plan_review: bool = False,
+    review: str = "agent",
 ) -> None:
     """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
     merged, claim) is never touched by an upsert. Cycles are refused. `checks` are the phase's
     own commands, run by `request_review` like `[review_gate].verify`. `stack_on` names the one
     dependency this phase may start from once it is APPROVED, before its merge; `plan_review`
-    asks for an approved plan before any code review."""
+    asks for an approved plan before any code review; `review` says who reviews the code."""
     blocked_by = list(dict.fromkeys([*blocked_by, *([stack_on] if stack_on else [])]))
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
+    if review not in REVIEW_MODES:
+        raise BifrostError(
+            f"phase '{id}': review = {review!r}; use one of {', '.join(REVIEW_MODES)}",
+            code="PHASE_FIELD_INVALID",
+        )
     with transaction(con):
         for b in blocked_by:
             _phase(con, b)
@@ -389,18 +398,18 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
                                    critical, lane, touches, branch, base_branch, checks, stack_on,
-                                   plan_review)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                   plan_review, review_mode)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
                  branch=excluded.branch, base_branch=excluded.base_branch,
                  checks=excluded.checks, stack_on=excluded.stack_on,
-                 plan_review=excluded.plan_review""",
+                 plan_review=excluded.plan_review, review_mode=excluded.review_mode""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
              json.dumps(sorted(touches)), branch, base_branch, json.dumps(list(checks)),
-             stack_on, int(plan_review)),
+             stack_on, int(plan_review), review),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
         con.executemany(
@@ -1148,7 +1157,7 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
     """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only."""
     now = _now(now)
     lines = con.execute(
-        """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
+        """SELECT r.*, p.title, p.branch, p.base_branch, p.review_mode FROM reviews r
            JOIN phases p ON p.id = r.phase_id
            WHERE r.verdict IS NULL AND (r.status='PENDING' OR r.claim_until < ?)
            ORDER BY r.id""",
@@ -1160,7 +1169,8 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
          "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
          "criticality": _criticality(r["criticality"]),
-         "evidence": json.loads(r["evidence"]) if r["evidence"] else {}}
+         "evidence": json.loads(r["evidence"]) if r["evidence"] else {},
+         "reviewer": r["review_mode"]}
         for r in lines
     ]  # fmt: skip
 
@@ -1175,7 +1185,8 @@ def claim_review(
 ) -> None:
     """Claims the review atomically; refuses when the reviewer is the author and, with
     `review_other_family`, when both are of the same agent family (the same model reviewing
-    itself keeps the author's blind spots)."""
+    itself keeps the author's blind spots). A phase with `review = "human"` is claimed by the
+    owner only (`bifrost claim --agent owner`, at a terminal)."""
     now = _now(now)
     with transaction(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
@@ -1184,6 +1195,12 @@ def claim_review(
         if r["implemented_by"] == agent:
             raise BifrostError(
                 "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
+            )
+        if _phase(con, r["phase_id"])["review_mode"] == "human" and agent != OWNER:
+            raise BifrostError(
+                f"phase '{r['phase_id']}' is reviewed by a person (review = \"human\"): the owner "
+                f"claims it with `bifrost claim {review_id} --agent {OWNER}`",
+                code="REVIEW_HUMAN_ONLY",
             )
         family = agent_family(agent)
         if (
@@ -1547,12 +1564,14 @@ def status(
 def _status_extras(
     con: sqlite3.Connection, repo: Path | None, f: sqlite3.Row, st: str, cfg: Config
 ) -> dict[str, Any]:
-    """What only some phases have to say in `status`: the plan's state when one is required and
-    the phase it stacks on (with `parent_moved` when the parent's branch has commits this one does
-    not: merge it in)."""
+    """What only some phases have to say in `status`: the plan's state when one is required, who
+    reviews when it is a person, and the phase it stacks on (with `parent_moved` when the parent's
+    branch has commits this one does not: merge it in)."""
     extras: dict[str, Any] = {}
     if (f["plan_review"] or cfg.plan_review) and st in ACTIVE_STATUSES:
         extras["plan"] = plan_state(con, f["id"]) or "missing"
+    if f["review_mode"] != "agent":
+        extras["review"] = f["review_mode"]
     if f["stack_on"]:
         extras["stacked_on"] = f["stack_on"]
         parent = _stack_branch(con, f)
@@ -1759,7 +1778,7 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
 _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
      "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks",
-     "stack_on", "plan_review",
+     "stack_on", "plan_review", "review",
     }
 )  # fmt: skip
 

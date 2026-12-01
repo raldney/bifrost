@@ -43,7 +43,7 @@ _LEGACY_MARKERS = (
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
-    "stack_on", "plan_review",
+    "stack_on", "plan_review", "review",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -80,6 +80,7 @@ class Unit:
     checks: tuple[str, ...] = ()  # the unit's own commands, run by request_review
     stack_on: str | None = None  # the dependency this unit starts from once it is APPROVED
     plan_review: bool = False  # an approved plan before any code review
+    review: str = "agent"  # who reviews the code: "agent" or "human"
 
     @property
     def phase(self) -> str:
@@ -110,6 +111,10 @@ def read_unit(file: Path) -> Unit | None:
     missing = REQUIRED - set(meta)
     if missing:
         raise core.BifrostError(f"{file.name}: missing {', '.join(sorted(missing))}")
+    if meta.get("review", "agent") not in core.REVIEW_MODES:
+        raise core.BifrostError(
+            f"{file.name}: review = {meta['review']!r}; use one of {', '.join(core.REVIEW_MODES)}"
+        )
     return Unit(
         file=file, id=str(meta["id"]), title=str(meta["title"]), lane=meta.get("lane"),
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
@@ -117,6 +122,7 @@ def read_unit(file: Path) -> Unit | None:
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
         absorbs=tuple(meta.get("absorbs", ())), checks=tuple(meta.get("checks", ())),
         stack_on=meta.get("stack_on"), plan_review=bool(meta.get("plan_review", False)),
+        review=str(meta.get("review", "agent")),
     )  # fmt: skip
 
 
@@ -215,6 +221,7 @@ def synchronize(
              "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
              "checks": list(f.checks), "stack_on": f.stack_on, "plan_review": f.plan_review,
+             "review": f.review,
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {
