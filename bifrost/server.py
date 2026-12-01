@@ -36,7 +36,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import brain, config, core, env, memory, requests, sync
+from bifrost import brain, config, core, env, memory, plans, requests, sync
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
@@ -392,6 +392,7 @@ def create_server() -> MCPServer:
     _register_reviewer(server)
     _register_memory(server)
     _register_requests(server)
+    _register_plans(server)
     _register_diagnostics(server)
     _register_read(server)
     if os.environ.get("BIFROST_ADMIN") == "1":
@@ -586,6 +587,32 @@ def _register_requests(server: MCPServer) -> None:
         answer."""
         with _state() as (con, _repo, agent):
             return {"requests": requests.listing(con, agent=agent)}
+
+
+def _register_plans(server: MCPServer) -> None:
+    @server.tool(annotations=_WRITES)
+    def submit_plan(phase_id: str, plan: str) -> dict[str, Any]:
+        """When `ready_work` says `submit_plan` (or `fix_plan`): send how you mean to do the phase
+        BEFORE writing the code: files to change, approach, what you will test. `request_review`
+        is refused until the plan is approved; follow it with `plans_status`."""
+        with _state() as (con, _repo, agent):
+            return plans.submit(con, agent, phase_id, plan)
+
+    @server.tool(annotations=_READ_ONLY)
+    def plans_status() -> dict[str, Any]:
+        """`mine`: the plan of each phase you hold, with its verdict and notes. `to_review`: plans
+        of other agents waiting for a verdict you may give with `review_plan`."""
+        with _state() as (con, repo, agent):
+            return plans.listing(con, agent, config=config.load_or_default(repo))
+
+    @server.tool(annotations=_WRITES)
+    def review_plan(plan_id: int, verdict: str, notes: str = "") -> dict[str, Any]:
+        """Verdict on another agent's plan: `approved`, or `changes_requested` with `notes` saying
+        what must change. Judge the approach and the scope, not the wording."""
+        with _state() as (con, repo, agent):
+            return plans.decide(
+                con, agent, plan_id, verdict, notes=notes, config=config.load_or_default(repo)
+            )
 
 
 def _register_memory(server: MCPServer) -> None:

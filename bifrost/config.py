@@ -146,6 +146,8 @@ class Config:
     # a returned or blocked phase whose author's claim ran out this long ago can be taken by
     # another agent; 0 = never
     returned_expiry_minutes: int = 0
+    plan_review: bool = False  # every phase needs an approved plan before its code review
+    plan_reviewer: str = "agent"  # who approves a plan: "agent" (another agent) or "owner"
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -249,6 +251,12 @@ def _empty_touches(key: str, value: Any) -> str:
     value = _EMPTY_TOUCHES_VALUES.get(value, value) if isinstance(value, str) else value
     if value not in ("refuse", "allow"):
         raise ValueError(f'\'{key}\' must be "refuse" or "allow", got {value!r}')
+    return str(value)
+
+
+def _plan_reviewer(key: str, value: Any) -> str:
+    if value not in ("agent", "owner"):
+        raise ValueError(f'\'{key}\' must be "agent" or "owner", got {value!r}')
     return str(value)
 
 
@@ -408,6 +416,8 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "shared_paths": _items_tuple,
     "stalled_after_minutes": _integer,
     "returned_expiry_minutes": _count,
+    "plan_review": _flag,
+    "plan_reviewer": _plan_reviewer,
 }
 
 

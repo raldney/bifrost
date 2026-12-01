@@ -287,7 +287,7 @@ bifrost plan show docs/plans/units        # only prints the state table
 
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
 (file patterns the phase may change), `checks` (commands `request_review` runs for this unit, kept as
-evidence), `stack_on` (see below),
+evidence), `stack_on` (see below), `plan_review` (`true`: an approved plan before any code review),
 `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
 `updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
@@ -477,6 +477,8 @@ bifrost never ignores one silently.
 | `shared_paths` | `[]` | Globs of files every phase may touch at once (lock files, a routes index): they never make two phases wait for each other. |
 | `stalled_after_minutes` | `120` | A phase in progress with no commit for this long shows `stalled` in `bifrost status`. |
 | `returned_expiry_minutes` | `0` | A returned or blocked phase whose author's claim ran out this long ago becomes `ABANDONED`, so another agent can take it over. `0` = never. |
+| `plan_review` | `false` | `true`: every phase needs an approved plan (`submit_plan`) before `request_review` accepts its code. One unit can ask for it alone with `plan_review = true`. |
+| `plan_reviewer` | `"agent"` | Who approves a plan: `"agent"` (any agent but the author, with `review_plan`) or `"owner"` (only `bifrost plan-review approve`). |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -707,6 +709,11 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
   unit skeleton for a proposed phase; `decline <id> --answer "..."` says no.
 - **An agent needs a decision only you can make:** it calls `ask_owner`. The phase shows `needs_answer` in
   `bifrost status` and stops counting as stalled; reply with `bifrost requests answer <id> --answer "..."`.
+- **A plan before the code:** with `plan_review`, the agent's queue starts with `submit_plan`. Another agent
+  approves or returns it with `review_plan` (or you do, with `bifrost plan-review approve <id>` /
+  `return <id> --notes "..."`; `plan_reviewer = "owner"` makes that the only way). `request_review` answers
+  `PLAN_NOT_APPROVED` until then. An approved plan is final and stays with the phase if another agent takes
+  it over.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
@@ -738,6 +745,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
 | `propose_phase(title, reason, touches?, found_in?)` · `request_scope(phase_id, files, reason)` · `my_requests` | implementer | Work found outside the phase, or files the phase needs outside `touches`: asked of the owner (`bifrost requests`) instead of worked around. |
 | `ask_owner(phase_id, question)` | implementer | A decision only the owner can make; the answer comes back in `my_requests`. |
+| `submit_plan(phase_id, plan)` · `plans_status` · `review_plan(plan_id, verdict, notes?)` | implementer · everyone · reviewer | The plan before the code, when `plan_review` asks for one: send it, follow it (and see the plans waiting for you), decide another agent's (`approved` or `changes_requested` with `notes`). |
 
 Also: the prompt `prime`, and the read-only resources `bifrost://status`, `bifrost://queue` (the queue
 without renewing or claiming) and `bifrost://phase/{phase_id}`. Every answer carries an `warning` when bifrost's
@@ -773,6 +781,8 @@ code changed after the server started ("restart the client session").
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
 | `REVIEW_TOO_LARGE` · `REVIEWER_SAME_FAMILY` | over `max_changed_files`/`max_changed_lines` · reviewer of the author's family with `review_other_family` |
 | `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` | `propose_phase`/`request_scope` without text · no such request · already answered |
+| `PLAN_NOT_APPROVED` · `PLAN_EMPTY` · `PLAN_ALREADY_APPROVED` | `request_review` before the plan is approved · `submit_plan` without text · on a plan already approved |
+| `PLAN_NOT_FOUND` · `PLAN_DECIDED` · `PLAN_OWNER_ONLY` · `NOTES_REQUIRED` | `review_plan`: no such plan · already decided · `plan_reviewer = "owner"` · `changes_requested` without `notes` |
 | `PHASE_FIELD_INVALID` · `STACK_PARENT_MISSING` | `stack_on` across base branches · the parent's branch does not exist here |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
@@ -801,7 +811,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` · `plan-review [approve\|return ID] [--notes T]` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 

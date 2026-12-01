@@ -62,6 +62,7 @@ def test_tools_exposed_and_user_ok_is_not_a_parameter(repo, tmp_path):
         "submit_review", "inbox", "ack", "status", "agents", "remember", "prime",
         "whoami", "wait_for", "journal", "recall",
         "propose_phase", "request_scope", "my_requests", "ask_owner",
+        "submit_plan", "plans_status", "review_plan",
     }  # fmt: skip
     assert "user_ok" not in tools["submit_review"].input_schema["properties"]
     assert "upsert_phase" not in tools  # admin: only with BIFROST_ADMIN=1

@@ -75,6 +75,14 @@ _DESCRIPTIONS: dict[str, str] = {
         "A returned or blocked phase whose author's claim ran out this many minutes ago can be "
         "taken by another agent (0 = never)."
     ),
+    "plan_review": (
+        "true: every phase needs a plan approved (submit_plan) before its code can be sent to "
+        "review. A unit can ask for it alone with `plan_review = true`."
+    ),
+    "plan_reviewer": (
+        'Who approves a plan: "agent" (another agent, with review_plan) or "owner" (only '
+        "`bifrost plan-review approve`)."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "

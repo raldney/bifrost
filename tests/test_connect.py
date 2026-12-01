@@ -173,7 +173,7 @@ def test_probe_starts_the_real_server(repo, tmp_path):
     db = tmp_path / "s.db"
     core.open_db(db).close()
     v = connect.probe_server(repo, db=db)
-    assert v.ok and "20 tools" in v.detail
+    assert v.ok and "23 tools" in v.detail
 
 
 def test_probe_reports_server_failure(repo, tmp_path):

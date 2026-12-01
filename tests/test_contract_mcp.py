@@ -37,6 +37,9 @@ ESPERADO = {
     "request_scope": (False, False, False, False),
     "my_requests": (True, None, None, False),
     "ask_owner": (False, False, False, False),
+    "submit_plan": (False, False, False, False),
+    "plans_status": (True, None, None, False),
+    "review_plan": (False, False, False, False),
 }
 
 

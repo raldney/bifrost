@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from bifrost import cli, core, requests
+from bifrost import cli, core, plans, requests
 from bifrost.config import Config
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
@@ -48,6 +48,135 @@ def integration(repo):
     """The repository itself as the integration checkout: on `integ`, worktrees ignored."""
     (repo / ".git" / "info" / "exclude").write_text(".claude/\n")
     git(repo, "checkout", "-q", "integ")
+
+
+# ── the plan before the code ─────────────────────────────────────────────────────────────────
+
+PLAN = Config(plan_review=True)
+
+
+def test_a_code_review_is_refused_until_the_plan_is_approved(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    with pytest.raises(BifrostError) as e:
+        core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=PLAN)
+    assert e.value.code == "PLAN_NOT_APPROVED"
+    sent = plans.submit(con, "g1", "a", "change a.txt, test with pytest", T0)
+    with pytest.raises(BifrostError) as e:
+        core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=PLAN)
+    assert e.value.code == "PLAN_NOT_APPROVED"  # sent is not approved
+    plans.decide(con, "c1", sent["plan"], "approved", config=PLAN, now=T0)
+    assert core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=PLAN)["phase"] == "a"
+
+
+def test_the_queue_tells_the_agent_to_send_and_then_to_fix_the_plan(con, repo):
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+
+    def actions():
+        queue = core.ready_work(con, "g1", T0, config=PLAN)["queue"]
+        return [(x["action"], x["phase"]) for x in queue]
+
+    assert actions() == [("submit_plan", "a")]
+    sent = plans.submit(con, "g1", "a", "plano", T0)
+    assert actions() == []  # waiting for the verdict
+    plans.decide(con, "c1", sent["plan"], "changes_requested", notes="falta o teste", config=PLAN)
+    (item,) = core.ready_work(con, "g1", T0, config=PLAN)["queue"]
+    assert (item["action"], item["notes"]) == ("fix_plan", "falta o teste")
+    assert core.ready_work(con, "g1", T0)["queue"] == []  # nothing is asked without plan_review
+
+
+def test_one_unit_can_ask_for_a_plan_alone(con, repo):
+    core.upsert_phase(
+        con, "a", plan="t", phase="a", slug="a", title="A", instructions="x", base_branch="integ",
+        touches=("**",), plan_review=True,
+    )  # fmt: skip
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    with pytest.raises(BifrostError) as e:
+        core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert e.value.code == "PLAN_NOT_APPROVED"
+    (row,) = core.status(con, T0)["phases"]
+    assert row["plan"] == "missing"
+
+
+def test_a_pending_plan_is_replaced_and_an_approved_one_is_final(con, repo):
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+    first = plans.submit(con, "g1", "a", "v1", T0)
+    second = plans.submit(con, "g1", "a", "v2", T0)
+    assert first["plan"] == second["plan"]
+    assert plans.listing(con, "g1")["mine"][0]["text"] == "v2"
+    plans.decide(con, "c1", first["plan"], "approved")
+    with pytest.raises(BifrostError) as e:
+        plans.submit(con, "g1", "a", "v3", T0)
+    assert e.value.code == "PLAN_ALREADY_APPROVED"
+    with pytest.raises(BifrostError) as e:
+        plans.decide(con, "c2", first["plan"], "approved")
+    assert e.value.code == "PLAN_DECIDED"
+
+
+def test_who_may_send_and_who_may_decide_a_plan(con, repo):
+    phase(con, "a")
+    started(con, repo, "claude-1", "a")
+    with pytest.raises(BifrostError) as e:
+        plans.submit(con, "g2", "a", "plano", T0)
+    assert e.value.code == "PHASE_RESERVED_BY_OTHER_AGENT"
+    with pytest.raises(BifrostError) as e:
+        plans.submit(con, "claude-1", "a", "  ", T0)
+    assert e.value.code == "PLAN_EMPTY"
+    sent = plans.submit(con, "claude-1", "a", "plano", T0)["plan"]
+    refusals = {}
+    for reviewer, cfg, kw in (
+        ("claude-1", Config(), {}),
+        ("claude-2", Config(review_other_family=True), {}),
+        ("gemini-1", Config(plan_reviewer="owner"), {}),
+        ("gemini-1", Config(), {"verdict": "changes_requested"}),
+        ("gemini-1", Config(), {"verdict": "merged"}),
+    ):
+        with pytest.raises(BifrostError) as e:
+            plans.decide(con, reviewer, sent, kw.get("verdict", "approved"), config=cfg)
+        refusals[(reviewer, cfg.plan_reviewer, kw.get("verdict"))] = e.value.code
+    assert list(refusals.values()) == [
+        "REVIEWER_IS_AUTHOR", "REVIEWER_SAME_FAMILY", "PLAN_OWNER_ONLY", "NOTES_REQUIRED",
+        "VERDICT_INVALID",
+    ]  # fmt: skip
+    owner_only = Config(plan_reviewer="owner")
+    assert plans.listing(con, "gemini-1", config=owner_only)["to_review"] == []
+    assert [p["plan"] for p in plans.listing(con, "gemini-1")["to_review"]] == [sent]
+    assert plans.listing(con, "claude-1")["to_review"] == []  # not its own
+    done = plans.decide(con, core.OWNER, sent, "approved", owner=True, config=owner_only)
+    assert done["verdict"] == "approved"
+
+
+def test_the_owner_lists_and_decides_plans_from_the_cli(con, repo, tmp_path, capsys):
+    db = tmp_path / "estado" / "state.db"
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+    sent = plans.submit(con, "g1", "a", "plano", T0)["plan"]
+    code, out = run(repo, db, capsys, "plan-review")
+    assert code == 0 and [p["plan"] for p in out] == [sent]
+    code, out = run(repo, db, capsys, "plan-review", "return", str(sent), "--notes", "refaça")
+    assert code == 0 and out["verdict"] == "changes_requested"
+    assert core.plan_state(con, "a") == "changes_requested"
+    again = plans.submit(con, "g1", "a", "plano 2", T0)["plan"]
+    assert again != sent  # a returned plan stays as history
+    code, out = run(repo, db, capsys, "plan-review", "approve", str(again))
+    assert code == 0 and core.plan_state(con, "a") == "approved"
+
+
+def test_config_reads_plan_review_and_refuses_an_unknown_reviewer(repo):
+    file = repo / ".bifrost" / "config.toml"
+    file.parent.mkdir()
+    file.write_text('plan_review = true\nplan_reviewer = "owner"\n')
+    from bifrost import config
+
+    cfg = config.load(repo)
+    assert (cfg.plan_review, cfg.plan_reviewer) == (True, "owner")
+    file.write_text('plan_reviewer = "ninguem"\n')
+    with pytest.raises(BifrostError, match="plan_reviewer"):
+        config.load(repo)
 
 
 # ── a phase stacked on an approved one ───────────────────────────────────────────────────────

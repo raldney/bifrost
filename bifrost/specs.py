@@ -33,7 +33,8 @@ from bifrost.errors import BifrostError
 
 CONFIG = Path(".bifrost") / "config.toml"
 _LISTS = ("depends_on", "absorbs", "touches", "checks")
-_DESCRIPTION = {"priority": "integer", "critical": "true or false"}
+_FLAGS = ("critical", "plan_review")
+_DESCRIPTION = {"priority": "integer", **dict.fromkeys(_FLAGS, "true or false")}
 _DESCRIPTION.update({field_name: "list of strings" for field_name in _LISTS})
 
 
@@ -126,7 +127,7 @@ def is_string_list(value: object) -> TypeGuard[list[str]]:
 def _type_ok(field_name: str, value: object) -> bool:
     if field_name == "priority":
         return isinstance(value, int) and not isinstance(value, bool)
-    if field_name == "critical":
+    if field_name in _FLAGS:
         return isinstance(value, bool)
     if field_name in _LISTS:
         return is_string_list(value)

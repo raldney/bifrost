@@ -43,7 +43,7 @@ _LEGACY_MARKERS = (
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
-    "stack_on",
+    "stack_on", "plan_review",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -79,6 +79,7 @@ class Unit:
     absorbs: tuple[str, ...] = ()
     checks: tuple[str, ...] = ()  # the unit's own commands, run by request_review
     stack_on: str | None = None  # the dependency this unit starts from once it is APPROVED
+    plan_review: bool = False  # an approved plan before any code review
 
     @property
     def phase(self) -> str:
@@ -115,7 +116,7 @@ def read_unit(file: Path) -> Unit | None:
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
         absorbs=tuple(meta.get("absorbs", ())), checks=tuple(meta.get("checks", ())),
-        stack_on=meta.get("stack_on"),
+        stack_on=meta.get("stack_on"), plan_review=bool(meta.get("plan_review", False)),
     )  # fmt: skip
 
 
@@ -213,7 +214,7 @@ def synchronize(
              "base_branch": base_branch,
              "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
-             "checks": list(f.checks), "stack_on": f.stack_on,
+             "checks": list(f.checks), "stack_on": f.stack_on, "plan_review": f.plan_review,
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {

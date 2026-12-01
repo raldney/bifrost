@@ -42,6 +42,7 @@ ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "A
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
 ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
 SYSTEM_REVIEWER = "bifrost"  # the reviewer of a verdict bifrost itself recorded
+OWNER = "owner"  # who decides a `review = "human"` phase, from the terminal
 # index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
 _LEGACY_INDEXES = (
     "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
@@ -109,6 +110,17 @@ CREATE TABLE IF NOT EXISTS requests (
     answer TEXT,
     created_at REAL NOT NULL, decided_at REAL
 );
+CREATE TABLE IF NOT EXISTS plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    phase_id TEXT NOT NULL REFERENCES phases(id),
+    agent TEXT NOT NULL,
+    text TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    reviewer TEXT, notes TEXT,
+    acked INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL, decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_plans_phase ON plans(phase_id, id);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -193,6 +205,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
     if "stack_on" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN stack_on TEXT")
+    if "plan_review" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN plan_review INTEGER NOT NULL DEFAULT 0")
     review_columns = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
     if "evidence" not in review_columns:
         con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
@@ -353,11 +367,13 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     blocked_by: Iterable[str] = (),
     checks: Iterable[str] = (),
     stack_on: str | None = None,
+    plan_review: bool = False,
 ) -> None:
     """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
     merged, claim) is never touched by an upsert. Cycles are refused. `checks` are the phase's
     own commands, run by `request_review` like `[review_gate].verify`. `stack_on` names the one
-    dependency this phase may start from once it is APPROVED, before its merge."""
+    dependency this phase may start from once it is APPROVED, before its merge; `plan_review`
+    asks for an approved plan before any code review."""
     blocked_by = list(dict.fromkeys([*blocked_by, *([stack_on] if stack_on else [])]))
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
     with transaction(con):
@@ -372,17 +388,19 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
             )
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
-                                   critical, lane, touches, branch, base_branch, checks, stack_on)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                   critical, lane, touches, branch, base_branch, checks, stack_on,
+                                   plan_review)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
                  branch=excluded.branch, base_branch=excluded.base_branch,
-                 checks=excluded.checks, stack_on=excluded.stack_on""",
+                 checks=excluded.checks, stack_on=excluded.stack_on,
+                 plan_review=excluded.plan_review""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
              json.dumps(sorted(touches)), branch, base_branch, json.dumps(list(checks)),
-             stack_on),
+             stack_on, int(plan_review)),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
         con.executemany(
@@ -610,6 +628,8 @@ def ready_work(
             r = _last_review(con, f["id"])
             n = len(json.loads(r["findings"] or "[]")) if r else 0
             p1.append({"priority": 1, "action": "fix", "phase": f["id"], "findings": n})
+        elif st == "IN_PROGRESS" and f["claimed_by"] == agent:
+            p1 += _plan_work(con, f, cfg)
         elif st in ("OPEN", "ABANDONED"):
             reason = _ineligible_reason(board, f, limit, cfg.shared_paths)
             if reason is not None:
@@ -630,6 +650,20 @@ def ready_work(
         "active": [f["id"] for f in board.active],
         "merged": f"{merged}/{len(board.phases)}",
     }
+
+
+def _plan_work(con: sqlite3.Connection, f: sqlite3.Row, cfg: Config) -> list[dict[str, Any]]:
+    """The queue item of a phase in progress that still owes a plan (none sent, or sent back)."""
+    if not (f["plan_review"] or cfg.plan_review):
+        return []
+    r = con.execute(
+        "SELECT status, notes FROM plans WHERE phase_id=? ORDER BY id DESC LIMIT 1", (f["id"],)
+    ).fetchone()
+    if r is None:
+        return [{"priority": 1, "action": "submit_plan", "phase": f["id"]}]
+    if r["status"] == "changes_requested":
+        return [{"priority": 1, "action": "fix_plan", "phase": f["id"], "notes": r["notes"] or ""}]
+    return []
 
 
 def _worktree_name(branch: str) -> str:
@@ -1000,7 +1034,7 @@ def _write_request(
 
 def _check_may_request(con: sqlite3.Connection, f: sqlite3.Row, agent: str, cfg: Config) -> None:
     """What the database alone says about a review request: the phase is alive, it is the
-    agent's and it has returns left."""
+    agent's, its plan (when one is required) is approved and it has returns left."""
     if f["dropped_at"] is not None and not f["merged_sha"]:
         raise BifrostError(
             f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
@@ -1010,6 +1044,12 @@ def _check_may_request(con: sqlite3.Connection, f: sqlite3.Row, agent: str, cfg:
         raise BifrostError(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
             code="PHASE_RESERVED_BY_OTHER_AGENT",
+        )
+    if (f["plan_review"] or cfg.plan_review) and plan_state(con, f["id"]) != "approved":
+        raise BifrostError(
+            f"phase '{f['id']}' needs an approved plan before a code review: send it with "
+            "submit_plan and wait for the verdict",
+            code="PLAN_NOT_APPROVED",
         )
     returned = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
@@ -1093,6 +1133,15 @@ def request_review(
     if evidence:
         result["evidence"] = evidence
     return result
+
+
+def plan_state(con: sqlite3.Connection, phase_id: str) -> str | None:
+    """`pending`, `approved` or `changes_requested`: the newest plan sent for the phase. None when
+    there is none."""
+    r = con.execute(
+        "SELECT status FROM plans WHERE phase_id=? ORDER BY id DESC LIMIT 1", (phase_id,)
+    ).fetchone()
+    return None if r is None else str(r["status"])
 
 
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
@@ -1498,9 +1547,12 @@ def status(
 def _status_extras(
     con: sqlite3.Connection, repo: Path | None, f: sqlite3.Row, st: str, cfg: Config
 ) -> dict[str, Any]:
-    """What only some phases have to say in `status`: the phase it stacks on (with `parent_moved`
-    when the parent's branch has commits this one does not: merge it in)."""
+    """What only some phases have to say in `status`: the plan's state when one is required and
+    the phase it stacks on (with `parent_moved` when the parent's branch has commits this one does
+    not: merge it in)."""
     extras: dict[str, Any] = {}
+    if (f["plan_review"] or cfg.plan_review) and st in ACTIVE_STATUSES:
+        extras["plan"] = plan_state(con, f["id"]) or "missing"
     if f["stack_on"]:
         extras["stacked_on"] = f["stack_on"]
         parent = _stack_branch(con, f)
@@ -1707,7 +1759,7 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
 _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
      "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks",
-     "stack_on",
+     "stack_on", "plan_review",
     }
 )  # fmt: skip
 

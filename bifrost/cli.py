@@ -27,6 +27,7 @@ from bifrost import (
     overview,
     owner,
     plan,
+    plans,
     requests,
     specs,
     state_mirror,
@@ -273,8 +274,9 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return _merge_command(con, repo, args)
         case "gc":
             return gc.collect(con, repo, dry_run=args.dry_run)
-        case "requests":
-            return _requests_command(con, args)
+        case "requests" | "plan-review":
+            answer = _requests_command if args.command == "requests" else _plan_review_command
+            return answer(con, args)
         case _:
             return _state(con, repo, args)
 
@@ -286,6 +288,17 @@ def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     if args.id is None:
         raise core.BifrostError(f"requests {args.action} needs the request id")
     return requests.decide(con, args.id, grant=args.action != "decline", answer=args.answer or "")
+
+
+def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+    """`bifrost plan-review [list|approve ID|return ID --notes ...]`: the owner's verdict on the
+    plans agents sent before writing code."""
+    if args.action == "list":
+        return plans.listing(con)["to_review"]
+    if args.id is None:
+        raise core.BifrostError(f"plan-review {args.action} needs the plan id")
+    verdict = "approved" if args.action == "approve" else "changes_requested"
+    return plans.decide(con, core.OWNER, args.id, verdict, notes=args.notes or "", owner=True)
 
 
 def _stats(con: sqlite3.Connection) -> Any:
@@ -543,7 +556,7 @@ def _execute(args: argparse.Namespace) -> Any:
                 )
             case (
                 "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state" | "gc"
-                | "requests"
+                | "requests" | "plan-review"
             ):  # fmt: skip
                 return _extras(con, repo, args)
             case "seed" | "export":
@@ -853,6 +866,14 @@ def build_parser() -> argparse.ArgumentParser:
     requests_cmd.add_argument("id", nargs="?", type=int)
     requests_cmd.add_argument("--answer", help="a note the agent reads with the answer")
     requests_cmd.add_argument("--all", action="store_true", help="list the answered ones too")
+    plan_review_cmd = sub.add_parser(
+        "plan-review", help="the plans agents sent before writing code: list, approve, return"
+    )
+    plan_review_cmd.add_argument(
+        "action", nargs="?", default="list", choices=("list", "approve", "return")
+    )
+    plan_review_cmd.add_argument("id", nargs="?", type=int)
+    plan_review_cmd.add_argument("--notes", help="what the plan must change (required to return)")
     state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/state.jsonl (to resume on another PC)"
     )
