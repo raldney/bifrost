@@ -23,6 +23,12 @@ def run(repo, db, capsys, *args):
     return code, json.loads(out) if code == 0 and out.strip() else None
 
 
+@pytest.fixture
+def terminal(monkeypatch):
+    """The owner at a terminal: what `plan-review` and `requests` ask for before deciding."""
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+
+
 def started(con, repo, agent, phase_id, **kw):
     data = core.start_phase(con, repo, agent, phase_id, now=kw.pop("now", T0), **kw)
     return repo / data["worktree"].split("/projeto/")[-1], data
@@ -151,7 +157,7 @@ def test_who_may_send_and_who_may_decide_a_plan(con, repo):
     assert done["verdict"] == "approved"
 
 
-def test_the_owner_lists_and_decides_plans_from_the_cli(con, repo, tmp_path, capsys):
+def test_the_owner_lists_and_decides_plans_from_the_cli(con, repo, tmp_path, capsys, terminal):
     db = tmp_path / "estado" / "state.db"
     phase(con, "a")
     started(con, repo, "g1", "a")
@@ -314,7 +320,7 @@ def test_an_unknown_review_mode_is_refused(con):
 # ── a question to the owner ──────────────────────────────────────────────────────────────────
 
 
-def test_a_phase_waiting_for_the_owner_is_not_stalled(con, repo, tmp_path, capsys):
+def test_a_phase_waiting_for_the_owner_is_not_stalled(con, repo, tmp_path, capsys, terminal):
     import time
 
     phase(con, "a")
@@ -544,7 +550,7 @@ def test_claiming_from_the_tui_follows_the_repository_rules(con, repo, tmp_path)
     actions.claim(db, "gemini-1", review, repo=repo)
 
 
-def test_answering_a_scope_request_grants_nothing(con, repo, tmp_path, capsys):
+def test_answering_a_scope_request_grants_nothing(con, repo, tmp_path, capsys, terminal):
     phase(con, "a", touches=("a.txt",))
     started(con, repo, "g1", "a")
     scope = requests.request_scope(con, "g1", "a", ["src/auth/**"], "preciso")["request"]
@@ -560,3 +566,18 @@ def test_answering_a_scope_request_grants_nothing(con, repo, tmp_path, capsys):
     with pytest.raises(BifrostError) as e:
         requests.decide(con, scope, grant=True, answering=True)
     assert e.value.code == "REQUEST_KIND_MISMATCH"
+
+
+def test_the_owner_answers_need_a_terminal(con, repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+    sent = plans.submit(con, "g1", "a", "plano", T0)["plan"]
+    scope = requests.request_scope(con, "g1", "a", ["b.txt"], "preciso")["request"]
+    db = tmp_path / "estado" / "state.db"
+    assert run(repo, db, capsys, "plan-review", "approve", str(sent))[0] == 1
+    assert run(repo, db, capsys, "requests", "grant", str(scope))[0] == 1
+    assert core.plan_state(con, "a") == "pending"
+    assert requests.listing(con, agent="g1")[0]["status"] == "open"
+    assert run(repo, db, capsys, "plan-review")[0] == 0  # reading needs no terminal
+    assert run(repo, db, capsys, "requests")[0] == 0

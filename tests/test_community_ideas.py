@@ -464,7 +464,8 @@ def test_declined_request_changes_nothing(con, repo):
     assert con.execute("SELECT touches FROM phases").fetchone()[0] == '["a.txt"]'
 
 
-def test_cli_lists_and_grants_requests(repo, tmp_path, capsys):
+def test_cli_lists_and_grants_requests(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     db = tmp_path / "r.db"
     con = core.open_db(db)
     phase(con, "a", touches=("a.txt",))

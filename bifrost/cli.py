@@ -287,10 +287,18 @@ def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
         return requests.listing(con, only_open=not args.all)
     if args.id is None:
         raise core.BifrostError(f"requests {args.action} needs the request id")
+    _owner_at_terminal("REQUEST_NEEDS_OWNER")
     return requests.decide(
         con, args.id, grant=args.action == "grant", answer=args.answer or "",
         answering=args.action == "answer",
     )  # fmt: skip
+
+
+def _owner_at_terminal(code: str) -> None:
+    """An answer only the owner gives (a request, a plan) needs a person at a terminal, like the
+    merge: an agent's shell call is refused."""
+    if not _interactive_terminal():
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
 
 
 def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
@@ -300,6 +308,7 @@ def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> A
         return plans.listing(con)["to_review"]
     if args.id is None:
         raise core.BifrostError(f"plan-review {args.action} needs the plan id")
+    _owner_at_terminal("PLAN_NEEDS_OWNER")
     verdict = "approved" if args.action == "approve" else "changes_requested"
     return plans.decide(con, core.OWNER, args.id, verdict, notes=args.notes or "", owner=True)
 

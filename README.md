@@ -804,6 +804,7 @@ code changed after the server started ("restart the client session").
 | `PLAN_NOT_APPROVED` · `PLAN_EMPTY` · `PLAN_ALREADY_APPROVED` | `request_review` before the plan is approved · `submit_plan` without text · on a plan already approved |
 | `PLAN_NOT_FOUND` · `PLAN_DECIDED` · `PLAN_OWNER_ONLY` · `NOTES_REQUIRED` | `review_plan`: no such plan · already decided · `plan_reviewer = "owner"` · `changes_requested` without `notes` |
 | `REVIEW_HUMAN_ONLY` · `REVIEW_NEEDS_OWNER` | an agent claiming a `review = "human"` phase · `--agent owner` without an interactive terminal |
+| `PLAN_NEEDS_OWNER` · `REQUEST_NEEDS_OWNER` | `plan-review approve`/`return` · `requests grant`/`decline`/`answer` without an interactive terminal (listing needs none) |
 | `PHASE_FIELD_INVALID` · `STACK_PARENT_MISSING` | unknown `review` value, or `stack_on` across base branches · the parent's branch does not exist here |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
