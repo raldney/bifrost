@@ -482,6 +482,28 @@ def test_cli_lists_and_grants_requests(repo, tmp_path, capsys, monkeypatch):
     assert run(repo, db, "requests", "grant") == 1
 
 
+def test_the_author_gets_the_whole_limit_after_a_late_verdict(con, repo):
+    """The claim had run out long before the verdict: the limit counts from the verdict."""
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "g1", "r", "ok", now=T0)["review"]
+    late = T0 + 3 * 86400
+    core.claim_review(con, "c1", review, late)
+    finding = {"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+    core.submit_review(con, repo, "c1", review, "changes_requested", findings=[finding], now=late)
+    cfg = Config(returned_expiry_minutes=30)
+    assert core.phase_status(con, "a", late + 29 * MINUTE, config=cfg) == "CHANGES_REQUESTED"
+    assert core.phase_status(con, "a", late + 31 * MINUTE, config=cfg) == "ABANDONED"
+    approved = core.request_review(con, wt, "g1", "r", "ok", now=late)["review"]
+    core.claim_review(con, "c1", approved, late)
+    core.submit_review(con, repo, "c1", approved, "approved", now=late)
+    much_later = late + 3 * 86400  # the merge that failed came days after the approval
+    core.return_to_author(con, "a", approved, [finding], "conflito", reason="x", now=much_later)
+    assert core.phase_status(con, "a", much_later + 29 * MINUTE, config=cfg) == "CHANGES_REQUESTED"
+    assert core.phase_status(con, "a", much_later + 31 * MINUTE, config=cfg) == "ABANDONED"
+
+
 def test_every_view_agrees_on_a_returned_phase_that_expired(con, repo):
     """`returned_expiry_minutes` reaches the card, the TUI queue, the plan table and the export:
     they said CHANGES_REQUESTED while `status` and the queue already said ABANDONED."""

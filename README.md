@@ -477,7 +477,7 @@ bifrost never ignores one silently.
 | `review_other_family` | `false` | `true`: the reviewer must be of another agent family than the author (`claude-2` cannot review `claude-1`; `gemini-1` can). |
 | `shared_paths` | `[]` | Globs of files every phase may touch at once (lock files, a routes index): they never make two phases wait for each other. |
 | `stalled_after_minutes` | `120` | A phase in progress with no commit for this long shows `stalled` in `bifrost status`. |
-| `returned_expiry_minutes` | `0` | A returned or blocked phase whose author's claim ran out this long ago becomes `ABANDONED`, so another agent can take it over. `0` = never. |
+| `returned_expiry_minutes` | `0` | A returned or blocked phase whose author's claim ran out this long ago becomes `ABANDONED`, so another agent can take it over. The time never counts from before the verdict, so the author always gets this long to come back. `0` = never. |
 | `plan_review` | `false` | `true`: every phase needs an approved plan (`submit_plan`) before `request_review` accepts its code. One unit can ask for it alone with `plan_review = true`. |
 | `plan_reviewer` | `"agent"` | Who approves a plan: `"agent"` (any agent but the author, with `review_plan`) or `"owner"` (only `bifrost plan-review approve`). |
 

@@ -444,7 +444,8 @@ def _status_from(
 ) -> str:
     """The status of the phase `f`, given its last review `r` (None: never asked for one). With
     `returned_expiry_s`, a returned or blocked phase whose author's claim ran out that long ago is
-    ABANDONED: nobody is coming back for it, so another agent may take it over."""
+    ABANDONED: nobody is coming back for it, so another agent may take it over. The claim never
+    ends before the verdict that returned the phase (`_returned_now`)."""
     if f["merged_sha"]:
         return "MERGED"
     if f["dropped_at"] is not None:
@@ -1486,6 +1487,8 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
             )
         if verdict == "merged":
             con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
+        if verdict in ("changes_requested", "blocked"):
+            _returned_now(con, f["id"], now)
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
     return {"review": review_id, "phase": f["id"], "verdict": verdict}
 
@@ -1537,9 +1540,20 @@ def return_to_author(
              r["changed_files"], r["commits"], r["stat"], r["criticality"], SYSTEM_REVIEWER,
              notes, json.dumps(findings), now),
         ).lastrowid  # fmt: skip
+        _returned_now(con, phase_id, now)
         _event(con, "review_decided", SYSTEM_REVIEWER, phase_id, now, review=review_id,
                verdict="changes_requested", reason=reason)  # fmt: skip
     return int(review_id or 0)
+
+
+def _returned_now(con: sqlite3.Connection, phase_id: str, now: float) -> None:
+    """A phase that goes back to its author: the author's claim counts from this verdict when it
+    had run out before it (the review took long, or the merge came the next day). Without this
+    `returned_expiry_minutes` would hand the phase to anybody the moment it was returned."""
+    con.execute(
+        "UPDATE phases SET lease_until=MAX(COALESCE(lease_until, 0), ?) WHERE id=?",
+        (now, phase_id),
+    )
 
 
 def inbox(
