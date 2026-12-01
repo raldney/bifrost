@@ -81,6 +81,21 @@ def test_a_deleted_test_file_is_reported_to_the_reviewer(con, repo):
     assert r["evidence"] == {"removed_tests": ["tests/test_old.py"]}
 
 
+def test_a_moved_test_is_not_reported_but_one_moved_out_of_the_tests_is(con, repo):
+    body = "".join(f"def test_{i}(): assert {i} == {i}\n" for i in range(8))
+    commit_file(repo, "tests/test_old.py", body)
+    commit_file(repo, "tests/test_gone.py", body.replace("test_", "test_gone_"))
+    git(repo, "push", "-q", "origin", "HEAD:integ")
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    git(wt, "mv", "tests/test_old.py", "tests/test_new.py")
+    (wt / "notes").mkdir()
+    git(wt, "mv", "tests/test_gone.py", "notes/gone.txt")
+    git(wt, "commit", "-q", "-m", "move")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    assert r["evidence"] == {"removed_tests": ["tests/test_gone.py"]}
+
+
 def test_a_request_with_nothing_to_report_has_no_evidence(con, repo):
     phase(con, "a")
     wt, _ = started(con, repo, "g1", "a")

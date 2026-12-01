@@ -1052,14 +1052,33 @@ def _evidence(cwd: Path, ref: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any
     if commands:
         base = (cwd / gate.cwd).resolve() if gate else cwd
         evidence["checks"] = _run_checks(base, commands, gate.timeout_s if gate else 300)
-    deleted = _git(
-        cwd, "diff", "--no-renames", "--diff-filter=D", "--name-only", "-z", f"{ref}...HEAD"
-    ).stdout
-    globs = gate.tests_glob if gate else DEFAULT_TESTS_GLOB
-    removed = [a for a in deleted.split("\0") if a and any(matches(a, g) for g in globs)]
+    removed = _removed_tests(cwd, ref, gate.tests_glob if gate else DEFAULT_TESTS_GLOB)
     if removed:
         evidence["removed_tests"] = removed
     return evidence
+
+
+def _removed_tests(cwd: Path, ref: str, globs: Iterable[str]) -> list[str]:
+    """The test files the branch took away: deleted, or renamed to a path that is no test. One
+    moved or renamed to another test path is still there, so it is not listed."""
+    globs = tuple(globs)
+
+    def is_test(path: str) -> bool:
+        return any(matches(path, g) for g in globs)
+
+    fields = _git(
+        cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...HEAD"
+    ).stdout.split("\0")
+    removed: list[str] = []
+    i = 0
+    while i < len(fields) and fields[i]:
+        renamed = fields[i].startswith("R")  # `R<score>`, then the old and the new path
+        old = fields[i + 1]
+        new = fields[i + 2] if renamed else None
+        if is_test(old) and not (new and is_test(new)):
+            removed.append(old)
+        i += 3 if renamed else 2
+    return removed
 
 
 def _write_request(
