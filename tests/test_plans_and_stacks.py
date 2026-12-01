@@ -683,3 +683,29 @@ def test_the_state_mirror_carries_plans_and_requests(con, repo, tmp_path):
     (asked,) = requests.listing(other, only_open=True)
     assert asked["question"] == "qual lib?"
     assert state_mirror.import_jsonl(other, file)["plan"] == 0  # nothing twice
+
+
+def test_who_takes_a_phase_over_reads_its_plan_and_cannot_approve_it(con, repo):
+    phase(con, "a")
+    started(con, repo, "claude-1", "a")
+    sent = plans.submit(con, "claude-1", "a", "plano", T0)["plan"]
+    later = T0 + 30 * 86400
+    started(con, repo, "gemini-2", "a", now=later)  # claude-1's claim lapsed long ago
+
+    def to_decide(agent, cfg=PLAN):
+        queue = core.ready_work(con, agent, later, config=cfg)["queue"]
+        return [q["plan"] for q in queue if q["action"] == "review_plan"]
+
+    assert to_decide("gemini-2") == []
+    assert [r["plan"] for r in plans.listing(con, "gemini-2", config=PLAN)["mine"]] == [sent]
+    assert plans.listing(con, "claude-1", config=PLAN)["mine"] == []
+    with pytest.raises(BifrostError) as e:
+        plans.decide(con, "gemini-2", sent, "approved", config=PLAN)
+    assert e.value.code == "REVIEWER_IS_AUTHOR"
+    family = Config(plan_review=True, review_other_family=True)
+    assert to_decide("gemini-3", family) == []  # the holder's family
+    with pytest.raises(BifrostError) as e:
+        plans.decide(con, "gemini-3", sent, "approved", config=family)
+    assert e.value.code == "REVIEWER_SAME_FAMILY"
+    assert to_decide("codex-1", family) == [sent]
+    plans.decide(con, "codex-1", sent, "approved", config=family)

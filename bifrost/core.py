@@ -673,22 +673,35 @@ def ready_work(
     }
 
 
+def plan_holders(con: sqlite3.Connection) -> dict[str, str | None]:
+    """Who holds each phase that has a plan."""
+    rows = con.execute(
+        "SELECT id, claimed_by FROM phases WHERE id IN (SELECT phase_id FROM plans)"
+    ).fetchall()
+    return {r["id"]: r["claimed_by"] for r in rows}
+
+
 def reviewable_plans(con: sqlite3.Connection, agent: str, cfg: Config) -> list[sqlite3.Row]:
     """The pending plans `agent` may decide: none when the owner decides them
-    (`plan_reviewer = "owner"`), never its own and, under `review_other_family`, not those of
-    its family. Only the newest plan of each phase counts."""
+    (`plan_reviewer = "owner"`), never its own nor that of a phase it holds (taken over) and,
+    under `review_other_family`, not those of its family. Only the newest plan of each phase
+    counts."""
     if cfg.plan_reviewer != "agent":
         return []
     pending = con.execute(
         "SELECT * FROM plans WHERE id IN (SELECT MAX(id) FROM plans GROUP BY phase_id)"
         " AND status='pending' ORDER BY id"
     ).fetchall()
+    holders = plan_holders(con)
     family = agent_family(agent) if cfg.review_other_family else None
-    return [
-        r
-        for r in pending
-        if r["agent"] != agent and (family is None or family != agent_family(r["agent"]))
-    ]
+
+    def allowed(r: sqlite3.Row) -> bool:
+        involved = [a for a in (r["agent"], holders.get(r["phase_id"])) if a]
+        return agent not in involved and (
+            family is None or all(family != agent_family(a) for a in involved)
+        )
+
+    return [r for r in pending if allowed(r)]
 
 
 def _plan_work(con: sqlite3.Connection, f: sqlite3.Row, cfg: Config) -> list[dict[str, Any]]:

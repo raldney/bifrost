@@ -6,10 +6,10 @@ minute. With `plan_review = true` (in the config, for every phase, or in one uni
 started a phase sends how it means to do it (`submit_plan`) and `request_review` is refused until
 that plan is approved.
 
-Who approves is `plan_reviewer`: `"agent"` (any agent but the author, under the same family rule
-as code reviews) or `"owner"` (only `bifrost plan-review`). There is no claim: the first verdict
-on a pending plan is the one that counts. The plan belongs to the phase, so an agent that takes
-the phase over inherits an approved plan.
+Who approves is `plan_reviewer`: `"agent"` (any agent but the author and whoever holds the phase
+now, under the same family rule as code reviews) or `"owner"` (only `bifrost plan-review`). There
+is no claim: the first verdict on a pending plan is the one that counts. The plan belongs to the
+phase, so an agent that takes the phase over inherits it.
 """
 
 import sqlite3
@@ -88,22 +88,28 @@ def listing(
     if agent is None:
         return {"to_review": [_row(r) for r in pending]}
     cfg = core._cfg(config)
-    mine = [_row(r) for r in newest if r["agent"] == agent]
+    holders = core.plan_holders(con)
+    # the plan belongs to the phase: whoever holds it now reads it, the one who lost it does not
+    mine = [_row(r) for r in newest if (holders.get(r["phase_id"]) or r["agent"]) == agent]
     others = core.reviewable_plans(con, agent, cfg)
     return {"mine": mine, "to_review": [_row(r) for r in others]}
 
 
-def _refusal(reviewer: str, r: sqlite3.Row, cfg: Config) -> tuple[str, str] | None:
-    """(code, message) when `reviewer` may not decide the plan `r`."""
-    if reviewer == r["agent"]:
-        return "REVIEWER_IS_AUTHOR", "the reviewer cannot be the plan's author"
+def _refusal(
+    reviewer: str, r: sqlite3.Row, holder: str | None, cfg: Config
+) -> tuple[str, str] | None:
+    """(code, message) when `reviewer` may not decide the plan `r` of a phase `holder` has now."""
+    if reviewer in (r["agent"], holder):
+        return "REVIEWER_IS_AUTHOR", "the reviewer cannot be the plan's author or hold its phase"
     family = core.agent_family(reviewer)
-    if cfg.review_other_family and family is not None and family == core.agent_family(r["agent"]):
-        return (
-            "REVIEWER_SAME_FAMILY",
-            f"{reviewer} and the author {r['agent']} are both '{family}': this repository asks "
-            "for a reviewer of another agent family (review_other_family)",
-        )
+    for other in dict.fromkeys(a for a in (r["agent"], holder) if a):
+        if cfg.review_other_family and family is not None and family == core.agent_family(other):
+            return (
+                "REVIEWER_SAME_FAMILY",
+                f"{reviewer} and {other} (the plan's author or the phase's holder) are both "
+                f"'{family}': this repository asks for a reviewer of another agent family "
+                "(review_other_family)",
+            )
     return None
 
 
@@ -143,7 +149,8 @@ def decide(
                     '"owner"): `bifrost plan-review approve`',
                     code="PLAN_OWNER_ONLY",
                 )
-            if (refusal := _refusal(reviewer, r, cfg)) is not None:
+            holder = core._phase(con, r["phase_id"])["claimed_by"]
+            if (refusal := _refusal(reviewer, r, holder, cfg)) is not None:
                 raise BifrostError(refusal[1], code=refusal[0])
         con.execute(
             "UPDATE plans SET status=?, reviewer=?, notes=?, decided_at=? WHERE id=?",
