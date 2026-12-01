@@ -291,6 +291,29 @@ def test_gc_leaves_a_dirty_worktree_and_a_phase_still_running(built, repo):
     assert "uncommitted" in result["skipped"][0]["reason"]
 
 
+def test_gc_deletes_the_branch_of_a_worktree_folder_removed_by_hand(built, repo):
+    import shutil
+
+    con, _, wt, integration_checkout, _ = built
+    merge_phase(con, repo, merge_cfg(integration_checkout), "cancel-1.1")
+    shutil.rmtree(wt)  # git still thinks the branch is checked out there
+    assert gc.collect(con, repo)["branches"] == [BRANCH]
+    assert BRANCH not in git(repo, "branch", "--list", BRANCH)
+
+
+def test_gc_says_when_git_refused_a_branch_and_tries_it_again(built, repo):
+    con, _, wt, integration_checkout, _ = built
+    merge_phase(con, repo, merge_cfg(integration_checkout), "cancel-1.1")
+    con.execute("UPDATE phases SET worktree=NULL")  # bifrost lost track; git did not
+    refused = gc.collect(con, repo)
+    assert refused["branches"] == [] and BRANCH in git(repo, "branch", "--list", BRANCH)
+    assert refused["skipped"][0]["phase"] == "cancel-1.1"
+    assert refused["skipped"][0]["reason"].startswith(f"branch {BRANCH}: ")
+    git(repo, "worktree", "remove", str(wt))
+    assert gc.collect(con, repo)["branches"] == [BRANCH]
+    assert BRANCH not in git(repo, "branch", "--list", BRANCH)
+
+
 # ── merge --queue ────────────────────────────────────────────────────────────────────────────
 
 
