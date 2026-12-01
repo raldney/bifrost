@@ -634,7 +634,8 @@ rest again. A phase that conflicts goes back the same way, and a phase stacked o
 `APPROVED` and is listed in `skipped`. After the push every phase is settled on its own: one whose
 `[merge].after` hook fails is listed in `failed` and the others still become `MERGED`. If the base alone already fails the checks, nothing is merged and no
 phase is blamed. An error that stops the batch after a phase was already merged or returned does not hide
-that: the result is printed, with the phases that did not go through in `failed` (they stay `APPROVED`). Between attempts the checkout is reset to where it started; it was checked to be clean
+that: the result is printed, with the phases that did not go through in `failed` (they stay `APPROVED`;
+when the base had no phase left, one entry with the `base` and an empty `phase` carries the error). Between attempts the checkout is reset to where it started; it was checked to be clean
 first, so only this run's merge commits are undone. A tracked file that changes there while the batch runs
 (your own edit, when the merge has no `[merge].worktree`, or something a check wrote) stops it with
 `MERGE_DIRTY` instead of being reset away.
