@@ -625,3 +625,22 @@ def test_a_failing_after_hook_does_not_leave_the_rest_of_the_batch_approved(con,
     (failure,) = r["failed"]
     assert (failure["phase"], failure["code"]) == ("a", "MERGE_HOOK_FAILED")
     assert [core.phase_status(con, x) for x in "abc"] == ["MERGED"] * 3
+
+
+def test_a_wait_for_reviews_skips_what_the_agent_cannot_claim(con, repo):
+    core.upsert_phase(
+        con, "h", plan="t", phase="h", slug="h", title="Fase h", instructions="faça",
+        base_branch="integ", touches=("h.txt",), review="human",
+    )  # fmt: skip
+    phase(con, "a", touches=("a.txt",))
+    for agent, phase_id in (("claude-1", "h"), ("claude-2", "a")):
+        wt, _ = started(con, repo, agent, phase_id)
+        commit_file(wt, f"{phase_id}.txt")
+        core.request_review(con, wt, agent, "resumo", "ok", now=T0)
+    assert [r["phase"] for r in core.list_pending(con, T0)] == ["h", "a"]  # the list shows all
+    family = Config(review_other_family=True)
+    assert [r["phase"] for r in core.claimable_reviews(con, None, T0)] == ["a"]
+    assert [r["phase"] for r in core.claimable_reviews(con, "gemini-1", T0, config=family)] == ["a"]
+    assert core.claimable_reviews(con, "claude-2", T0) == []  # its own phase
+    assert core.claimable_reviews(con, "claude-3", T0, config=family) == []  # the same family
+    assert [r["phase"] for r in core.claimable_reviews(con, core.OWNER, T0)] == ["h", "a"]

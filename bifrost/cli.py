@@ -135,7 +135,7 @@ def _wait(
     last_warning = start
     while True:
         finding: dict[str, Any] = {}
-        if args.reviews and (pending := core.list_pending(con)):
+        if args.reviews and (pending := core.claimable_reviews(con)):
             finding["pending_reviews"] = pending
         if args.inbox and (msgs := core.inbox(con, args.inbox, renew=False)):
             finding["inbox"] = {args.inbox: msgs}

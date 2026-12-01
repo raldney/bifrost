@@ -1182,6 +1182,30 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
     ]  # fmt: skip
 
 
+def claimable_reviews(
+    con: sqlite3.Connection,
+    agent: str | None = None,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> list[dict[str, Any]]:
+    """`list_pending` minus what `claim_review` would refuse: what a wait for reviews wakes up
+    for. A `review = "human"` phase is the owner's; with `agent`, its own phases and (under
+    `review_other_family`) those of its family are left out too. Waking an agent for a review it
+    cannot take only makes it try, be refused and wait again."""
+    family = agent_family(agent) if agent and _cfg(config).review_other_family else None
+
+    def may(r: dict[str, Any]) -> bool:
+        if r["reviewer"] == "human":
+            return agent == OWNER
+        if agent is None:
+            return True
+        author = r["implemented_by"]
+        return author != agent and (family is None or family != agent_family(author))
+
+    return [r for r in list_pending(con, now) if may(r)]
+
+
 def claim_review(
     con: sqlite3.Connection,
     agent: str,

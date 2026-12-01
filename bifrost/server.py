@@ -468,7 +468,7 @@ def _register_diagnostics(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def wait_for(what: WaitTarget, timeout_s: int = 20) -> Result:
         """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `queue` (new work
-        for me; the old name `fila` also works) or `reviews` (a pending review to review). Returns
+        for me; the old name `fila` also works) or `reviews` (a pending review I may claim). Returns
         {found, data}. If `found` is false, call again: the limit is short because the MCP client
         cuts long calls (30 s). Read-only; never renews a claim nor takes anything."""
         if what == "fila":  # the old name of `queue`
@@ -480,13 +480,15 @@ def _register_diagnostics(server: MCPServer) -> None:
         limit = time.time() + max(1, min(timeout_s, 25))
         with _state() as (con, repo, agent):
             cfg = config.load(repo) if what == "queue" else None
+            if what == "reviews":  # a broken config must not stop the wait: defaults apply
+                cfg = config.load_or_default(repo)
             while True:
                 if what == "inbox":
                     data: Any = core.inbox(con, agent, renew=False)
                 elif what == "queue":
                     data = core.ready_work(con, agent, renew=False, config=cfg)["queue"]
                 else:
-                    data = core.list_pending(con)
+                    data = core.claimable_reviews(con, agent, config=cfg)
                 if data or time.time() >= limit:
                     return {"found": bool(data), "data": data}
                 time.sleep(2)
