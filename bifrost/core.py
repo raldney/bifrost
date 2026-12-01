@@ -1906,6 +1906,11 @@ def seed_phases(document: dict[str, Any]) -> list[dict[str, Any]]:
     return phases
 
 
+def _seed_needs(f: dict[str, Any]) -> list[str]:
+    """The phases that must exist before `f`: `blocked_by` and the one it stacks on."""
+    return [*f.get("blocked_by", []), *([f["stack_on"]] if f.get("stack_on") else [])]
+
+
 def seed(
     con: sqlite3.Connection, repo: Path, phases: list[dict[str, Any]], *, fetch: bool = True
 ) -> dict[str, Any]:
@@ -1917,13 +1922,13 @@ def seed(
         extras = set(f) - _SEED_FIELDS
         if extras:
             raise BifrostError(f"phase '{f['id']}' has unknown field: {', '.join(sorted(extras))}")
-        for b in f.get("blocked_by", []):
+        for b in _seed_needs(f):
             if b not in by_id:
                 raise BifrostError(f"phase '{f['id']}' depends on '{b}', which is not in the seed")
     done: list[str] = []
     pending = list(phases)
     while pending:
-        ready = [f for f in pending if all(b in done for b in f.get("blocked_by", []))]
+        ready = [f for f in pending if all(b in done for b in _seed_needs(f))]
         if not ready:
             raise BifrostError(
                 "cycle among the seed phases: " + ", ".join(f["id"] for f in pending)

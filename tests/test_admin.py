@@ -58,3 +58,10 @@ def test_export_list_phases_edges_and_reviews(con, repo):
     assert [x["id"] for x in lines] == ["a", "b"]
     assert lines[1]["blocked_by"] == ["a"] and lines[0]["touches"] == ["x/**"]
     assert lines[0]["status"] == "OPEN" and lines[0]["reviews"] == []
+
+
+def test_seed_orders_by_stack_on_like_by_dependency(con, repo):
+    core.seed(con, repo, [phase_seed("b", stack_on="a"), phase_seed("a")])
+    assert core.blockers(con, "b") == ["a"]
+    with pytest.raises(BifrostError, match="depends on 'z'"):
+        core.seed(con, repo, [phase_seed("c", stack_on="z")])
