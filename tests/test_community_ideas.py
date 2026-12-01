@@ -48,6 +48,22 @@ def test_verify_commands_run_and_their_result_is_kept_with_the_review(con, repo)
     assert pending["evidence"]["checks"][0]["command"] == check["command"]
 
 
+def test_the_checks_bifrost_runs_get_the_environment_of_the_phase(con, repo):
+    """The suite bifrost runs must use the phase's own ports and names, like the agent's runs."""
+    phase(con, "a")
+    wt, data = started(
+        con, repo, "g1", "a", config=Config(phase_env={"APP_DB": "app_{slot}_{agent}_{phase}"})
+    )
+    commit_file(wt, "a.txt")
+    show = py("import os; print(os.environ['APP_DB'], os.environ['BIFROST_AGENT'])")
+    cfg = Config(
+        review_gate=ReviewGate(verify=(show,)), phase_env={"APP_DB": "app_{slot}_{agent}_{phase}"}
+    )
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0, config=cfg)
+    assert r["evidence"]["checks"][0]["tail"] == f"{data['env']['APP_DB']} g1"
+    assert data["env"]["APP_DB"] == "app_1_g1_a"
+
+
 def test_a_failing_verify_command_refuses_the_request(con, repo):
     phase(con, "a")
     wt, _ = started(con, repo, "g1", "a")

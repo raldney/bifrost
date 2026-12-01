@@ -1043,9 +1043,14 @@ def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
         )
 
 
-def _run_checks(base: Path, commands: list[str], timeout_s: int) -> list[dict[str, Any]]:
+def _run_checks(
+    base: Path, commands: list[str], timeout_s: int, extra_env: dict[str, str] | None = None
+) -> list[dict[str, Any]]:
     """Runs each command as it is and returns what was seen: command, exit code, seconds and the
-    tail of the output. Refuses if any fails."""
+    tail of the output. Refuses if any fails. `extra_env` goes on top of this process's
+    environment: the phase's own variables, so the suite uses the same ports and database names
+    the agent was given, not the server's."""
+    env = {**os.environ, **(extra_env or {})}
     seen: list[dict[str, Any]] = []
     failures: list[str] = []
     for command in commands:
@@ -1053,7 +1058,7 @@ def _run_checks(base: Path, commands: list[str], timeout_s: int) -> list[dict[st
         try:
             r = subprocess.run(
                 shlex.split(command), cwd=base, capture_output=True, text=True,
-                timeout=timeout_s, check=False,
+                timeout=timeout_s, check=False, env=env,
             )  # fmt: skip
             code, text = r.returncode, r.stdout + r.stderr
         except (OSError, subprocess.TimeoutExpired, ValueError) as e:
@@ -1084,7 +1089,12 @@ def _evidence(cwd: Path, ref: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any
     evidence: dict[str, Any] = {}
     if commands:
         base = (cwd / gate.cwd).resolve() if gate else cwd
-        evidence["checks"] = _run_checks(base, commands, gate.timeout_s if gate else 300)
+        agent = f["claimed_by"] or ""
+        phase_env = cfg.phase_environment(agent, f["id"], f["slot"] or 0)
+        evidence["checks"] = _run_checks(
+            base, commands, gate.timeout_s if gate else 300,
+            {"BIFROST_AGENT": agent, **phase_env},
+        )  # fmt: skip
     removed = _removed_tests(cwd, ref, gate.tests_glob if gate else DEFAULT_TESTS_GLOB)
     if removed:
         evidence["removed_tests"] = removed
