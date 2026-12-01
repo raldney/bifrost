@@ -265,6 +265,10 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
         case "stats":
             return _stats(con)
         case "merge":
+            if args.queue:
+                return _merge_queue(con, repo, args)
+            if not args.phase:
+                raise core.BifrostError("merge needs a phase, or --queue for every approved one")
             return _merge_command(con, repo, args)
         case "gc":
             return gc.collect(con, repo, dry_run=args.dry_run)
@@ -287,6 +291,60 @@ def _stats(con: sqlite3.Connection) -> Any:
             f"{x['BLOCKER']:>7} {x['MAJOR']:>5} {x['MINOR']:>5}"
         )
     return None
+
+
+def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost merge --queue`: every APPROVED phase, in queue order, after ONE answer from the
+    owner. Each phase still goes through the whole native merge (head check, `[merge].checks`,
+    push, proof in git); the first failure stops the queue and what was merged stays merged. A
+    phase that cannot be offered (critical without `--user-ok`, head moved) is skipped and
+    listed."""
+    cfg = config_module.load(repo)
+    if args.script or cfg.integration_script is not None:
+        raise core.BifrostError("--queue works with the native merge only (no integration script)")
+    ready, skipped = _mergeable(con, repo, user_ok=args.user_ok)
+    if not ready:
+        return {"merged": [], "skipped": skipped}
+    if not _interactive_terminal():
+        code = "MERGE_NEEDS_OWNER"
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
+    order = ", ".join(phase for phase, _ in ready)
+    question = f"Authorize the merge of {len(ready)} approved phase(s), in this order: {order}? "
+    if not owner.ask_terminal(question + "[y/N]: "):
+        raise core.BifrostError("not confirmed; nothing was stored")
+    merged: list[str] = []
+    for phase, review in ready:
+        owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
+        try:
+            merge.merge_phase(con, repo, cfg, phase)
+        except core.BifrostError as e:
+            left = [p for p, _ in ready if p not in merged and p != phase]
+            raise core.BifrostError(
+                f"the queue stopped at {phase}: {e}\nmerged before it: {merged or 'none'}; "
+                f"not tried: {left or 'none'}",
+                code=e.code,
+            ) from e
+        log(f"merge --queue: {phase} merged")
+        merged.append(phase)
+    return {"merged": merged, "skipped": skipped}
+
+
+def _mergeable(
+    con: sqlite3.Connection, repo: Path, *, user_ok: bool
+) -> tuple[list[tuple[str, int]], list[dict[str, str]]]:
+    """The approved phases that pass the pre-flight, as (phase, approved review), and the ones
+    that do not, with the reason."""
+    ready: list[tuple[str, int]] = []
+    skipped: list[dict[str, str]] = []
+    for phase in [f["id"] for f in core.status(con)["phases"] if f["status"] == "APPROVED"]:
+        try:
+            _, r = owner.merge_gate(con, phase, user_ok=user_ok)
+            merge.prepare(con, repo, phase)
+        except core.BifrostError as e:
+            skipped.append({"phase": phase, "reason": str(e)})
+            continue
+        ready.append((phase, r["id"]))
+    return ready, skipped
 
 
 def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -732,7 +790,11 @@ def build_parser() -> argparse.ArgumentParser:
         "merge",
         help="merges the APPROVED phase (native; `integration_script`/--script = legacy script)",
     )
-    merge_cmd.add_argument("phase")
+    merge_cmd.add_argument("phase", nargs="?")
+    merge_cmd.add_argument(
+        "--queue", action="store_true",
+        help="every APPROVED phase, in queue order, after one confirmation; stops at a failure",
+    )  # fmt: skip
     merge_cmd.add_argument(
         "--script",
         help="LEGACY integration script (replaces the native merge; also `integration_script`)",

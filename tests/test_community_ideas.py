@@ -7,12 +7,13 @@ import time
 
 import pytest
 
-from bifrost import config, core, gc, plan
+from bifrost import cli, config, core, gc, plan
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
 from tests import test_native_merge
 from tests.conftest import commit_file, git, phase
+from tests.test_cli import run
 from tests.test_native_merge import BRANCH
 from tests.test_native_merge import cfg as merge_cfg
 
@@ -271,6 +272,73 @@ def test_gc_leaves_a_dirty_worktree_and_a_phase_still_running(built, repo):
     assert result["removed"] == [] and wt.is_dir()
     assert result["skipped"][0]["phase"] == "cancel-1.1"
     assert "uncommitted" in result["skipped"][0]["reason"]
+
+
+# ── merge --queue ────────────────────────────────────────────────────────────────────────────
+
+
+def approve(con, repo, phase_id, file):
+    data = core.start_phase(con, repo, "g1", phase_id, now=T0)
+    wt = repo / data["worktree"].split("/projeto/")[-1]
+    commit_file(wt, file, "feito\n")
+    r = core.request_review(con, wt, "g1", "r", "ok", now=T0)
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
+
+
+@pytest.fixture
+def two_approved(repo, tmp_path, monkeypatch):
+    db = tmp_path / "q.db"
+    con = core.open_db(db)
+    phase(con, "a", touches=("a.txt",), priority=2)
+    phase(con, "b", touches=("b.txt",), priority=1)
+    approve(con, repo, "a", "a.txt")
+    approve(con, repo, "b", "b.txt")
+    con.close()
+    # the repository is its own integration checkout here: the worktrees folder is not a change
+    (repo / ".git" / "info" / "exclude").write_text(".claude/\n")
+    git(repo, "checkout", "-q", "integ")
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    return db
+
+
+def test_merge_queue_merges_every_approved_phase_after_one_answer(two_approved, repo, monkeypatch):
+    asked: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda prompt: asked.append(prompt) or "y")
+    assert run(repo, two_approved, "merge", "--queue") == 0
+    assert len(asked) == 1 and "in this order: b, a" in asked[0]  # priority first
+    con = core.open_db(two_approved)
+    assert [core.phase_status(con, p) for p in ("a", "b")] == ["MERGED", "MERGED"]
+    kinds = [r[0] for r in con.execute("SELECT kind FROM events WHERE kind='merge_confirmed'")]
+    assert len(kinds) == 2  # one confirmation recorded per phase
+    con.close()
+
+
+def test_merge_queue_stops_at_the_first_failure_and_keeps_what_merged(
+    two_approved, repo, monkeypatch, capsys
+):
+    commit_file(repo, "a.txt", "outra coisa\n", "conflita")  # phase a will conflict
+    git(repo, "push", "-q", "origin", "integ")
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert run(repo, two_approved, "merge", "--queue") == 1
+    assert "the queue stopped at a" in capsys.readouterr().err
+    con = core.open_db(two_approved)
+    assert core.phase_status(con, "b") == "MERGED"
+    assert core.phase_status(con, "a") == "CHANGES_REQUESTED"
+    con.close()
+
+
+def test_merge_queue_asks_nothing_and_merges_nothing_on_a_no(two_approved, repo, monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+    assert run(repo, two_approved, "merge", "--queue") == 1
+    con = core.open_db(two_approved)
+    assert [core.phase_status(con, p) for p in ("a", "b")] == ["APPROVED", "APPROVED"]
+    con.close()
+
+
+def test_merge_without_a_phase_or_queue_is_refused(two_approved, repo, capsys):
+    assert run(repo, two_approved, "merge") == 1
+    assert "--queue" in capsys.readouterr().err
 
 
 # ── config and units ─────────────────────────────────────────────────────────────────────────
