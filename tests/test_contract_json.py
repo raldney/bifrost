@@ -309,3 +309,54 @@ def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
             "recall_note": (envelope, hit),
         }
     )
+
+
+def test_queue_item_keys_are_stable_for_every_action(con, repo):
+    """What `ready_work` puts in `queue`, per `action`: agents branch on the action and read the
+    rest of the item, so each action's keys are part of the contract."""
+    from bifrost import plans, requests
+    from bifrost.config import Config
+    from tests.conftest import phase
+
+    t0 = 1_000_000.0
+    cfg = Config(plan_review=True)
+    seen: dict[str, list[str]] = {}
+
+    def look(agent: str, now: float = t0, **kw: Any) -> None:
+        for item in core.ready_work(con, agent, now, config=cfg, **kw)["queue"]:
+            seen.setdefault(item["action"], _ks(item))
+            assert _ks(item) == seen[item["action"]]  # one shape per action
+
+    for name in "abc":
+        phase(con, name, touches=(f"{name}.txt",))
+    look("g1")  # start
+    wt = Path(core.start_phase(con, repo, "g1", "a", now=t0)["worktree"])
+    look("g1", renew=False)  # submit_plan
+    sent = plans.submit(con, "g1", "a", "v1", t0)["plan"]
+    look("c1", renew=False)  # review_plan
+    plans.decide(con, "c1", sent, "changes_requested", notes="mude", config=cfg, now=t0)
+    look("g1", renew=False)  # fix_plan
+    again = plans.submit(con, "g1", "a", "v2", t0)["plan"]
+    plans.decide(con, "c1", again, "approved", config=cfg, now=t0)
+    asked = requests.ask_owner(con, "g1", "a", "q?", t0)["request"]
+    requests.decide(con, asked, grant=False, answer="sim", answering=True, now=t0)
+    look("g1", renew=False)  # plan_approved, read_answer
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "g1", "r", "ok", now=t0, config=cfg)["review"]
+    core.claim_review(con, "c1", review, t0)
+    finding = {"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+    core.submit_review(con, repo, "c1", review, "changes_requested", findings=[finding], now=t0)
+    look("g1", renew=False)  # fix
+    core.start_phase(con, repo, "g2", "b", now=t0)
+    look("g3", t0 + 30 * 86400, renew=False)  # take_over (b: its claim ran out)
+
+    assert seen == {
+        "start": ["action", "phase", "priority", "title"],
+        "take_over": ["action", "phase", "priority", "title"],
+        "fix": ["action", "findings", "phase", "priority"],
+        "submit_plan": ["action", "phase", "priority"],
+        "fix_plan": ["action", "notes", "phase", "priority"],
+        "review_plan": ["action", "author", "phase", "plan", "priority"],
+        "plan_approved": ["action", "phase", "plan", "priority"],
+        "read_answer": ["action", "answer", "kind", "phase", "priority", "request", "status"],
+    }
