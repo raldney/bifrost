@@ -472,14 +472,14 @@ bifrost never ignores one silently.
 | `sync` | absent | Backup and hand-off of the state database (see [9.1](#91-sync-the-database-across-machines)). |
 | `docs` | `{}` | Globs of `bifrost docs check` (see [10](#10-docs-check)). |
 | `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
-| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase, and `{slot}` (or `{slot+3000}`) a small number no other running phase has, for a port or a database name per worktree. `BIFROST_AGENT` is always there and cannot be set here. |
+| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase, and `{slot}` (or `{slot+3000}`) a small number no other running phase has, for a port or a database name per worktree. The commands bifrost runs on `request_review` (`verify` and the unit's `checks`) get the same variables. `BIFROST_AGENT` is always there and cannot be set here. |
 | `max_changed_files` · `max_changed_lines` | `0` | A review above either is refused with `REVIEW_TOO_LARGE`: split the phase. `0` = no limit. |
 | `review_other_family` | `false` | `true`: the reviewer must be of another agent family than the author (`claude-2` cannot review `claude-1`; `gemini-1` can). |
 | `shared_paths` | `[]` | Globs of files every phase may touch at once (lock files, a routes index): they never make two phases wait for each other. |
 | `stalled_after_minutes` | `120` | A phase in progress with no commit for this long shows `stalled` in `bifrost status`. |
 | `returned_expiry_minutes` | `0` | A returned or blocked phase whose author's claim ran out this long ago becomes `ABANDONED`, so another agent can take it over. The time never counts from before the verdict, so the author always gets this long to come back. `0` = never. |
 | `plan_review` | `false` | `true`: every phase needs an approved plan (`submit_plan`) before `request_review` accepts its code. One unit can ask for it alone with `plan_review = true`. |
-| `plan_reviewer` | `"agent"` | Who approves a plan: `"agent"` (any agent but the author, with `review_plan`) or `"owner"` (only `bifrost plan-review approve`). |
+| `plan_reviewer` | `"agent"` | Who approves a plan: `"agent"` (with `review_plan`: any agent but the author and whoever holds the phase now, and under `review_other_family` nobody of their families) or `"owner"` (only `bifrost plan-review approve`). |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -725,7 +725,8 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
   while a live phase depends on it. `plan sync` never brings it back.
 - **Old worktrees pile up:** `bifrost gc` removes the worktree of every `MERGED` or `DROPPED` phase, and the
   local branch of a merged one once git confirms it is in the remote base. A worktree with uncommitted files
-  is left alone; `--dry-run` only lists.
+  is left alone, and a branch git refuses to delete (checked out somewhere) is listed in `skipped` and tried
+  again on the next run; `--dry-run` only lists.
 - **An agent found work outside its phase, or needs a file outside `touches`:** it calls `propose_phase` or
   `request_scope`. `bifrost requests` lists what is waiting; `bifrost requests grant <id>` widens the phase's
   `touches` at once (write the same paths in the unit, or the next `plan sync` takes them back) or prints a
@@ -739,8 +740,9 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **A plan before the code:** with `plan_review`, the agent's queue starts with `submit_plan`. Another agent
   finds it in its own queue as `review_plan` and approves or returns it with `review_plan` (or you do, with `bifrost plan-review approve <id>` /
   `return <id> --notes "..."`; `plan_reviewer = "owner"` makes that the only way). `request_review` answers
-  `PLAN_NOT_APPROVED` until then. An approved plan is final and stays with the phase if another agent takes
-  it over.
+  `PLAN_NOT_APPROVED` until then. A pending plan sent again gets a new number and the old one takes no
+  verdict, so nobody approves a text it did not read. An approved plan is final and stays with the phase if
+  another agent takes it over (that agent reads it in `plans_status`, and may not approve a pending one).
 - **A person reviews the code:** a unit with `review = "human"` is refused to agents (`REVIEW_HUMAN_ONLY`).
   You claim and decide from a terminal: `bifrost claim <review> --agent owner`, then
   `bifrost submit <review> --agent owner --verdict approved`.
@@ -775,7 +777,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `wait_for(what, timeout_s)` | everyone | Waits up to 25 s for `inbox`, `queue` or `reviews`; repeat while `found` is false. |
 | `remember(fact, tag)` / `prime()` | everyone | Durable memory (see [9.3](#93-durable-memory-remember-and-prime)). |
 | `journal(...)` / `recall(...)` | everyone | Private Second Brain vault (see [9.4](#94-second-brain-bifrost-brain)). |
-| `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
+| `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. Every field is written: one left out goes back to its default. |
 | `propose_phase(title, reason, touches?, found_in?)` · `request_scope(phase_id, files, reason)` · `my_requests` | implementer | Work found outside the phase, or files the phase needs outside `touches`: asked of the owner (`bifrost requests`) instead of worked around. |
 | `ask_owner(phase_id, question)` | implementer | A decision only the owner can make; the answer comes back in `my_requests`. |
 | `submit_plan(phase_id, plan)` · `plans_status` · `review_plan(plan_id, verdict, notes?)` | implementer · everyone · reviewer | The plan before the code, when `plan_review` asks for one: send it, follow it (and see the plans waiting for you), decide another agent's (`approved` or `changes_requested` with `notes`). |
@@ -847,7 +849,7 @@ repository of the current directory (also from inside a worktree).
 |---|---|
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
-| Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
+| Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews [A]] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
 | Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--batch] [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` · `plan-review [approve\|return ID] [--notes T]` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
@@ -930,7 +932,8 @@ It is a backup and hand-off, not a shared database: two machines writing at the 
 
 ### 9.2 Versioned mirror: `bifrost state export|import`
 
-`bifrost state export` writes phases, dependencies and reviews to `.bifrost/state.jsonl` (version it in git).
+`bifrost state export` writes phases, dependencies, reviews, plans and requests to the owner to
+`.bifrost/state.jsonl` (version it in git).
 `bifrost state import` only adds what is missing and brings back missing `merged_sha` values.
 
 ### 9.3 Durable memory: `remember` and `prime`
