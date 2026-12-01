@@ -176,6 +176,8 @@ def read_units(
     units = [f for f in all_units.values() if f.id not in owner_of]
     for i, f in enumerate(units):
         parent = owner_of.get(f.stack_on, f.stack_on) if f.stack_on else None
+        if parent == f.id:
+            parent = None  # it absorbed the unit it stacked on: that work is its own now
         wanted = [*f.depends_on, *([parent] if parent else [])]
         deps = dict.fromkeys(owner_of.get(d, d) for d in wanted if owner_of.get(d, d) != f.id)
         units[i] = replace(f, depends_on=tuple(deps), stack_on=parent)

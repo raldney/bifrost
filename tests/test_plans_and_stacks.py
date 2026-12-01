@@ -292,6 +292,17 @@ def test_a_unit_declares_stack_on_plan_review_and_review(tmp_path):
         plan.read_units(units)
 
 
+def test_a_unit_that_absorbs_the_one_it_stacks_on_stacks_on_nothing(tmp_path):
+    units = tmp_path / "u"
+    units.mkdir()
+    (units / "ut-1.md").write_text('+++\nid = "p-1"\ntitle = "A"\n+++\n')
+    (units / "ut-2.md").write_text(
+        '+++\nid = "p-2"\ntitle = "B"\nstack_on = "p-1"\nabsorbs = ["p-1"]\n+++\n'
+    )
+    (only,) = plan.read_units(units)
+    assert (only.id, only.stack_on, only.depends_on) == ("p-2", None, ())
+
+
 # ── a person as the reviewer ─────────────────────────────────────────────────────────────────
 
 
