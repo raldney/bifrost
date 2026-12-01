@@ -113,8 +113,12 @@ def test_a_pending_plan_is_replaced_and_an_approved_one_is_final(con, repo):
     started(con, repo, "g1", "a")
     first = plans.submit(con, "g1", "a", "v1", T0)
     second = plans.submit(con, "g1", "a", "v2", T0)
-    assert first["plan"] == second["plan"]
     assert plans.listing(con, "g1")["mine"][0]["text"] == "v2"
+    with pytest.raises(BifrostError) as e:  # the verdict was for the text that was read
+        plans.decide(con, "c1", first["plan"], "approved")
+    assert e.value.code == "PLAN_DECIDED"
+    assert [r["plan"] for r in plans.listing(con, "c1")["to_review"]] == [second["plan"]]
+    first = second
     plans.decide(con, "c1", first["plan"], "approved")
     with pytest.raises(BifrostError) as e:
         plans.submit(con, "g1", "a", "v3", T0)

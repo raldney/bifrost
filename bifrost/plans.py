@@ -20,6 +20,7 @@ from bifrost.config import Config
 from bifrost.errors import BifrostError
 
 VERDICTS = ("approved", "changes_requested")
+SUPERSEDED = "superseded"  # a pending plan its author replaced before any verdict
 
 
 def _row(r: sqlite3.Row) -> dict[str, Any]:
@@ -36,7 +37,8 @@ def required(con: sqlite3.Connection, phase_id: str, config: Config | None = Non
 def submit(
     con: sqlite3.Connection, agent: str, phase_id: str, text: str, now: float | None = None
 ) -> dict[str, Any]:
-    """Sends (or replaces, while nobody decided) the plan of a phase the agent holds. A plan
+    """Sends the plan of a phase the agent holds. Sent again while nobody decided, it replaces
+    the pending one under a new number (the old one is `superseded` and takes no verdict). A plan
     already approved is final: the code review is where the rest is discussed."""
     now = core._now(now)
     if not text.strip():
@@ -57,19 +59,17 @@ def submit(
                 code="PLAN_ALREADY_APPROVED",
             )
         if last is not None and last["status"] == "pending":
+            # a new text is a new plan: a verdict aimed at the one that was read cannot land on it
             con.execute(
-                "UPDATE plans SET text=?, agent=?, created_at=? WHERE id=?",
-                (text.strip(), agent, now, last["id"]),
+                "UPDATE plans SET status=?, decided_at=? WHERE id=?", (SUPERSEDED, now, last["id"])
             )
-            plan_id = int(last["id"])
-        else:
-            plan_id = int(
-                con.execute(
-                    "INSERT INTO plans (phase_id, agent, text, created_at) VALUES (?,?,?,?)",
-                    (phase_id, agent, text.strip(), now),
-                ).lastrowid
-                or 0
-            )
+        plan_id = int(
+            con.execute(
+                "INSERT INTO plans (phase_id, agent, text, created_at) VALUES (?,?,?,?)",
+                (phase_id, agent, text.strip(), now),
+            ).lastrowid
+            or 0
+        )
         core._renew(con, agent, now)
         core._event(con, "plan_submitted", agent, phase_id, now, plan=plan_id)
     return {"plan": plan_id, "phase": phase_id, "status": "pending"}
