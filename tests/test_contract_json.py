@@ -144,6 +144,63 @@ def test_mcp_tools_json_keys_are_stable(repo, tmp_path):
     )
 
 
+def test_mcp_plan_and_request_tools_json_keys_are_stable(repo, tmp_path):
+    """The tools an agent asks the owner or another agent through: plans and requests."""
+    db = tmp_path / "s.db"
+    con = core.open_db(db)
+    core.seed(con, repo, [phase_dict("a", touches=["a.txt"])])
+    con.close()
+    obtained: dict[str, Any] = {}
+
+    async def implementer(s):
+        await s.call_tool("start_phase", {"phase_id": "a"})
+        sent = data(await s.call_tool("submit_plan", {"phase_id": "a", "plan": "como"}))
+        obtained["submit_plan"] = _ks(sent)
+        mine = data(await s.call_tool("plans_status", {}))
+        obtained["plans_status"] = (_ks(mine), _ks(mine["mine"][0]))
+        scope = {"phase_id": "a", "files": ["b.txt"], "reason": "r"}
+        obtained["request_scope"] = _ks(data(await s.call_tool("request_scope", scope)))
+        proposal = {"title": "T", "reason": "r"}
+        obtained["propose_phase"] = _ks(data(await s.call_tool("propose_phase", proposal)))
+        question = {"phase_id": "a", "question": "q?"}
+        obtained["ask_owner"] = _ks(data(await s.call_tool("ask_owner", question)))
+        asked = data(await s.call_tool("my_requests", {}))
+        obtained["my_requests"] = (_ks(asked), {r["kind"]: _ks(r) for r in asked["requests"]})
+        return sent["plan"]
+
+    plan_id = run_session(repo, db, "g1", implementer)
+
+    async def reviewer(s):
+        waiting = data(await s.call_tool("plans_status", {}))
+        obtained["plans_status_to_review"] = _ks(waiting["to_review"][0])
+        verdict = {"plan_id": plan_id, "verdict": "approved"}
+        obtained["review_plan"] = _ks(data(await s.call_tool("review_plan", verdict)))
+
+    run_session(repo, db, "c1", reviewer)
+
+    a_plan = ["agent", "notes", "phase", "plan", "reviewer", "status", "text"]
+    a_request = ["agent", "answer", "kind", "phase", "request", "status"]
+    assert _sorted(obtained) == _sorted(
+        {
+            "submit_plan": ["phase", "plan", "status"],
+            "plans_status": (["mine", "to_review"], a_plan),
+            "plans_status_to_review": a_plan,
+            "review_plan": ["phase", "plan", "verdict"],
+            "request_scope": ["request", "status"],
+            "propose_phase": ["request", "status"],
+            "ask_owner": ["request", "status"],
+            "my_requests": (
+                ["requests"],
+                {
+                    "scope": [*a_request, "files", "reason"],
+                    "phase": [*a_request, "reason", "title", "touches"],
+                    "question": [*a_request, "question"],
+                },
+            ),
+        }
+    )
+
+
 def test_cli_json_output_keys_are_stable(repo, tmp_path, capsys):
     db = tmp_path / "s.db"
     units = tmp_path / "docs" / "plans" / "unidades"
