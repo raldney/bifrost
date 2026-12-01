@@ -13,13 +13,14 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical, VerticalScroll
 from textual.screen import ModalScreen, Screen
-from textual.widgets import DataTable, Footer, Header, Static
+from textual.widgets import Footer, Header, Static
 from textual.worker import WorkerCancelled
 
 from bifrost import overview
 from bifrost.errors import BifrostError
 from bifrost.tui import format as fmt
 from bifrost.tui import themes
+from bifrost.tui.widgets import Table
 
 
 class PhaseScreen(Screen[str | None]):
@@ -113,7 +114,7 @@ class HelpScreen(ModalScreen[None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="help-dialog"):
             yield Static(self._title, classes="heading")
-            table: DataTable[Text] = DataTable(id="help-table", cursor_type="row")
+            table = Table(id="help-table", cursor_type="row")
             table.add_columns("KEY", "ACTION", "TABS")
             for key, action, tabs in self._rows:
                 table.add_row(Text(key), Text(action), Text(tabs))

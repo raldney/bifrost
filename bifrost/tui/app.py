@@ -44,6 +44,7 @@ from bifrost.tui.bridge import Bridge
 from bifrost.tui.screens import HelpScreen, PhaseScreen
 from bifrost.tui.tables import is_header
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
+from bifrost.tui.widgets import Table
 from bifrost.tui.writes import WritesMixin
 
 MIN_WIDTH = 60
@@ -109,7 +110,7 @@ class BifrostApp(WritesMixin):
                             yield Static(row, classes=f"arc-{index}")
                     yield Static("", id="queue-state", classes="state")
                     yield Input(placeholder="filter: id, title or lane", id="queue-filter")
-                    yield DataTable(id="queue-table", cursor_type="row")
+                    yield Table(id="queue-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "reviews"), id="reviews"),
                     VerticalScroll(classes="pane", id="reviews-pane"),
@@ -120,32 +121,32 @@ class BifrostApp(WritesMixin):
                         classes="heading",
                     )
                     yield Static("", id="pending-state", classes="state")
-                    yield DataTable(id="pending-table", cursor_type="row")
+                    yield Table(id="pending-table", cursor_type="row")
                     yield Static(
                         themes.label(self.theme, "verdicts"),
                         id="verdicts-heading",
                         classes="heading",
                     )
                     yield Static("", id="verdicts-state", classes="state")
-                    yield DataTable(id="verdicts-table", cursor_type="row")
+                    yield Table(id="verdicts-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "agents"), id="agents"),
                     Vertical(classes="pane", id="agents-pane"),
                 ):
                     yield Static("", id="agents-state", classes="state")
-                    yield DataTable(id="agents-table", cursor_type="row")
+                    yield Table(id="agents-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "memory"), id="memory"),
                     Vertical(classes="pane", id="memory-pane"),
                 ):
                     yield Static("", id="memory-state", classes="state")
-                    yield DataTable(id="memory-table", cursor_type="row")
+                    yield Table(id="memory-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "events"), id="events"),
                     Vertical(classes="pane", id="events-pane"),
                 ):
                     yield Static("", id="events-state", classes="state")
-                    yield DataTable(id="events-table", cursor_type="row")
+                    yield Table(id="events-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "docs"), id="docs"),
                     Vertical(classes="pane", id="docs-pane"),
@@ -164,7 +165,7 @@ class BifrostApp(WritesMixin):
                     yield Static("", id="brain-state", classes="state")
                     yield Input(placeholder="search vault (FTS5)", id="brain-filter")
                     with Horizontal(id="brain-body"):
-                        yield DataTable(id="brain-table", cursor_type="row")
+                        yield Table(id="brain-table", cursor_type="row")
                         with Vertical(id="brain-reader"):
                             yield Static("", id="brain-meta", classes="state")
                             yield MarkdownViewer(show_table_of_contents=False, id="brain-view")
@@ -179,13 +180,13 @@ class BifrostApp(WritesMixin):
                             yield Static(
                                 "NEEDS ATTENTION", id="dash-attn-heading", classes="heading"
                             )
-                            yield DataTable(id="dash-attn-table", cursor_type="row")
+                            yield Table(id="dash-attn-table", cursor_type="row")
                         with Vertical(id="dash-right"):
                             yield Static(
                                 "AGENTS & STATS", id="dash-stats-heading", classes="heading"
                             )
-                            yield DataTable(id="dash-stats-table", cursor_type="row")
-                    yield DataTable(id="dash-projects-table", cursor_type="row")
+                            yield Table(id="dash-stats-table", cursor_type="row")
+                    yield Table(id="dash-projects-table", cursor_type="row")
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
         yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
