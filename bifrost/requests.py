@@ -18,6 +18,7 @@ import sqlite3
 from typing import Any
 
 from bifrost import core
+from bifrost.config import Config
 from bifrost.errors import BifrostError
 
 KINDS = ("phase", "scope", "question")
@@ -112,15 +113,28 @@ def ask_owner(
 
 
 def listing(
-    con: sqlite3.Connection, *, agent: str | None = None, only_open: bool = False
+    con: sqlite3.Connection,
+    *,
+    agent: str | None = None,
+    only_open: bool = False,
+    config: Config | None = None,
+    now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Requests, oldest first: all of them, one agent's, or only those still waiting."""
+    """Requests, oldest first: all of them, one agent's, or only those still waiting. An open
+    `scope` request whose files an active phase already holds says so in `contested_with`: what
+    the owner should know before granting it."""
     rows = con.execute("SELECT * FROM requests ORDER BY id").fetchall()
-    return [
-        _row(r)
-        for r in rows
-        if (agent is None or r["agent"] == agent) and (not only_open or r["status"] == "open")
-    ]
+    output: list[dict[str, Any]] = []
+    for r in rows:
+        if (agent is not None and r["agent"] != agent) or (only_open and r["status"] != "open"):
+            continue
+        row = _row(r)
+        if r["kind"] == "scope" and r["status"] == "open":
+            held = core.contested_with(con, r["phase_id"], row["files"], now, config=config)
+            if held:
+                row["contested_with"] = held
+        output.append(row)
+    return output
 
 
 def _unit_skeleton(payload: dict[str, Any], request_id: int) -> str:
@@ -139,10 +153,13 @@ def decide(
     grant: bool,
     answer: str = "",
     answering: bool = False,
+    config: Config | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """The owner's answer. A granted `scope` request widens the phase's `touches` now (write the
-    same paths in the unit, or the next `plan sync` takes them back); a granted `phase` proposal
+    same paths in the unit, or the next `plan sync` takes them back); when an active phase
+    already holds some of those files the grant still stands, since it is the owner's call, and
+    the result names them in `contested_with` with a `warning`. A granted `phase` proposal
     returns a unit skeleton to save and sync. A `question` is neither granted nor declined: it
     is `answered` (`answering`), and the answer is required. Answering a `scope` or `phase`
     request is refused, so a reply never grants anything by accident."""
@@ -178,8 +195,15 @@ def decide(
         if grant and r["kind"] == "scope":
             f = core._phase(con, r["phase_id"])
             touches = sorted({*json.loads(f["touches"]), *payload["files"]})
+            held = core.contested_with(con, f["id"], payload["files"], now, config=config)
             con.execute("UPDATE phases SET touches=? WHERE id=?", (json.dumps(touches), f["id"]))
             result["touches"] = touches
+            if held:
+                result["contested_with"] = held
+                result["warning"] = (
+                    f"{f['id']} now shares files with {', '.join(held)}, which is running: the "
+                    "two can edit the same file until one of them merges"
+                )
         if grant and r["kind"] == "phase":
             result["unit"] = _unit_skeleton(payload, request_id)
         core._event(con, f"request_{status}", "owner", r["phase_id"], now, request=request_id)

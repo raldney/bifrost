@@ -278,21 +278,22 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return gc.collect(con, repo, dry_run=args.dry_run)
         case "requests" | "plan-review":
             answer = _requests_command if args.command == "requests" else _plan_review_command
-            return answer(con, args)
+            return answer(con, repo, args)
         case _:
             return _state(con, repo, args)
 
 
-def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+def _requests_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """`bifrost requests [list|grant ID|decline ID|answer ID]`: what agents asked of the owner."""
+    cfg = config_module.load_or_default(repo)
     if args.action == "list":
-        return requests.listing(con, only_open=not args.all)
+        return requests.listing(con, only_open=not args.all, config=cfg)
     if args.id is None:
         raise core.BifrostError(f"requests {args.action} needs the request id")
     _owner_at_terminal("REQUEST_NEEDS_OWNER")
     return requests.decide(
         con, args.id, grant=args.action == "grant", answer=args.answer or "",
-        answering=args.action == "answer",
+        answering=args.action == "answer", config=cfg,
     )  # fmt: skip
 
 
@@ -303,7 +304,7 @@ def _owner_at_terminal(code: str) -> None:
         raise core.BifrostError(owner.terminal_refusal(code), code=code)
 
 
-def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
+def _plan_review_command(con: sqlite3.Connection, _repo: Path, args: argparse.Namespace) -> Any:
     """`bifrost plan-review [list|approve ID|return ID --notes ...]`: the owner's verdict on the
     plans agents sent before writing code."""
     if args.action == "list":

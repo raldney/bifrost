@@ -722,7 +722,9 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **An agent found work outside its phase, or needs a file outside `touches`:** it calls `propose_phase` or
   `request_scope`. `bifrost requests` lists what is waiting; `bifrost requests grant <id>` widens the phase's
   `touches` at once (write the same paths in the unit, or the next `plan sync` takes them back) or prints a
-  unit skeleton for a proposed phase; `decline <id> --answer "..."` says no.
+  unit skeleton for a proposed phase; `decline <id> --answer "..."` says no. A scope request for files a
+  running phase already holds shows `contested_with` in the list; granting it is still your call, and the
+  answer repeats it with a `warning`, because the two phases can then edit the same file.
 - **An agent needs a decision only you can make:** it calls `ask_owner`. The phase shows `needs_answer` in
   `bifrost status` and stops counting as stalled; reply with `bifrost requests answer <id> --answer "..."`.
 - **A plan before the code:** with `plan_review`, the agent's queue starts with `submit_plan`. Another agent

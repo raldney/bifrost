@@ -709,3 +709,24 @@ def test_who_takes_a_phase_over_reads_its_plan_and_cannot_approve_it(con, repo):
     assert e.value.code == "REVIEWER_SAME_FAMILY"
     assert to_decide("codex-1", family) == [sent]
     plans.decide(con, "codex-1", sent, "approved", config=family)
+
+
+def test_the_owner_is_told_when_a_scope_request_reaches_a_running_phase(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    phase(con, "b", touches=("b.txt",))
+    phase(con, "c", touches=("c.txt",))
+    started(con, repo, "g1", "a")
+    started(con, repo, "g2", "b")
+    free = requests.request_scope(con, "g1", "a", ["c.txt"], "preciso")["request"]
+    held = requests.request_scope(con, "g1", "a", ["b.txt"], "preciso")["request"]
+    listed = {
+        r["request"]: r.get("contested_with") for r in requests.listing(con, only_open=True, now=T0)
+    }
+    assert listed == {free: None, held: ["b"]}  # c is not running: nothing to contest
+    assert "warning" not in requests.decide(con, free, grant=True, now=T0)
+    granted = requests.decide(con, held, grant=True, now=T0)
+    assert granted["contested_with"] == ["b"] and "b" in granted["warning"]
+    assert "b.txt" in granted["touches"]  # the owner's call stands
+    shared = Config(shared_paths=("b.txt",))
+    again = requests.request_scope(con, "g2", "b", ["b.txt"], "preciso")["request"]
+    assert "contested_with" not in requests.decide(con, again, grant=True, config=shared, now=T0)

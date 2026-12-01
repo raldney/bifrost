@@ -558,6 +558,29 @@ def _conflict(board: _Board, phase: sqlite3.Row, shared: tuple[str, ...] = ()) -
     return None
 
 
+def contested_with(
+    con: sqlite3.Connection,
+    phase_id: str,
+    paths: Iterable[str],
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> list[str]:
+    """The active phases, other than `phase_id` and the one it stacks with, whose files overlap
+    `paths`: what `start_phase` refuses to run together. `shared_paths` are nobody's."""
+    cfg = _cfg(config)
+    board = _board(con, _now(now), cfg)
+    phase = _phase(con, phase_id)
+    wanted = _contended(json.dumps(list(paths)), cfg.shared_paths)
+    return [
+        other["id"]
+        for other in board.active
+        if other["id"] != phase_id
+        and not _stacked_pair(phase, other)
+        and _overlaps(wanted, _contended(other["touches"], cfg.shared_paths))
+    ]
+
+
 def _stacked_pair(a: sqlite3.Row, b: sqlite3.Row) -> bool:
     """One stacks on the other: they share a history on purpose, so neither lane nor files are a
     conflict between the two."""
