@@ -475,8 +475,14 @@ def _pending_blockers(con: sqlite3.Connection, phase_id: str, now: float) -> lis
             "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
         ).fetchall()
     ]
-    parent = _phase(con, phase_id)["stack_on"]
+    parent = _get(_phase(con, phase_id), "stack_on")
     return [i for i in ids if phase_status(con, i, now) not in _satisfied(i == parent)]
+
+
+def _get(row: sqlite3.Row, column: str, default: Any = None) -> Any:
+    """`row[column]`, or `default` in a database written before the column existed. For the pure
+    reads the TUI makes on a read-only connection, which nothing migrates."""
+    return row[column] if column in row.keys() else default  # noqa: SIM118 - a Row has no `in`
 
 
 _DONE = ("MERGED", "DROPPED")
@@ -1157,20 +1163,21 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
     """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only."""
     now = _now(now)
     lines = con.execute(
-        """SELECT r.*, p.title, p.branch, p.base_branch, p.review_mode FROM reviews r
+        """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
            JOIN phases p ON p.id = r.phase_id
            WHERE r.verdict IS NULL AND (r.status='PENDING' OR r.claim_until < ?)
            ORDER BY r.id""",
         (now,),
     ).fetchall()
+    modes = {f["id"]: _get(f, "review_mode", "agent") for f in _phases(con)}
     return [
         {"review": r["id"], "phase": r["phase_id"], "title": r["title"],
          "implemented_by": r["implemented_by"], "branch": r["branch"],
          "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
          "criticality": _criticality(r["criticality"]),
-         "evidence": json.loads(r["evidence"]) if r["evidence"] else {},
-         "reviewer": r["review_mode"]}
+         "evidence": json.loads(_get(r, "evidence") or "{}"),
+         "reviewer": modes[r["phase_id"]]}
         for r in lines
     ]  # fmt: skip
 

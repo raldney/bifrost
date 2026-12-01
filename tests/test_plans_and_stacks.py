@@ -503,3 +503,26 @@ def test_the_phase_detail_shows_the_notes_and_the_evidence(con, repo, tmp_path):
     assert line.startswith("check ok (") and line.endswith(ok)
     text = fmt.detail_text(detail, ascii_only=True)
     assert "stacked on: a\n" in text and f"  {line}" in text
+
+
+def test_the_tui_reads_a_database_written_before_this_version(con, repo, tmp_path):
+    from bifrost import overview
+
+    phase(con, "a")
+    phase(con, "b", blocked_by=("a",))
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    for column in ("stack_on", "plan_review", "review_mode", "checks", "slot"):
+        con.execute(f"ALTER TABLE phases DROP COLUMN {column}")
+    con.execute("ALTER TABLE reviews DROP COLUMN evidence")
+    con.execute("DROP TABLE plans")
+    con.execute("DROP TABLE requests")
+    con.commit()
+    db = tmp_path / "estado" / "state.db"
+    project = overview.Project(id="p", name="p", db=db, has_db=True, repo=repo)
+    detail = overview.phase_detail(project, "b", T0)
+    assert detail.blocked_by == ("a",) and detail.notes == ()
+    (pending,) = overview.pending_reviews(project, T0)
+    assert pending.phase == "a"
+    assert [item.id for item in overview.queue(project, T0)] == ["a", "b"]
