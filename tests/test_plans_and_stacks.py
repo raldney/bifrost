@@ -595,3 +595,20 @@ def test_batch_does_not_call_a_refused_merge_a_conflict(con, repo, tmp_path):
     assert e.value.code == "MERGE_FAILED" and "recusado" in str(e.value)
     assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3
     assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""
+
+
+def test_an_interrupted_batch_leaves_no_merge_behind(con, repo, tmp_path, monkeypatch):
+    from bifrost import merge
+
+    three_approved(con, repo)
+    before = git(repo, "rev-parse", "HEAD")
+
+    def interrupted(checkout, cfg):
+        assert git(repo, "rev-parse", "HEAD") != before  # the three are piled by now
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(merge, "_combined_failure", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
+    assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""
+    assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3

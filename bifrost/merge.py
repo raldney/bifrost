@@ -291,6 +291,35 @@ def _batch_base(
     start = git(checkout, "rev-parse", "HEAD").stdout.strip()
     returned: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    try:
+        items = _settle(con, cfg, checkout, start, items, returned, skipped)
+    except BaseException:
+        # interrupted (Ctrl-C during the checks) or failed: the merges piled so far are local
+        # and unchecked, and the next merge would push them along with its own
+        git(checkout, "merge", "--abort", check=False)
+        git(checkout, "reset", "-q", "--hard", start, check=False)
+        raise
+    if not items:
+        git(checkout, "reset", "-q", "--hard", start)
+        return {"merged": [], "returned": returned, "skipped": skipped}
+    _push(checkout, base)
+    for f, r in items:
+        _finish(con, cfg, checkout, f, r)
+    return {"merged": [f["id"] for f, _ in items], "returned": returned, "skipped": skipped}
+
+
+def _settle(
+    con: sqlite3.Connection,
+    cfg: Config,
+    checkout: Path,
+    start: str,
+    items: list[Item],
+    returned: list[dict[str, Any]],
+    skipped: list[dict[str, str]],
+) -> list[Item]:
+    """Leaves in the checkout the largest set of `items` that merges and passes the checks
+    together, and returns it; what left is added to `returned` and `skipped`."""
+    base = items[0][0]["base_branch"]
     base_checked = False
     while items:
         conflicts = _pile(checkout, start, items)
@@ -325,13 +354,7 @@ def _batch_base(
         )  # fmt: skip
         returned.append({"phase": f["id"], "reason": f"`{cmd}` failed", "review": review})
         items = _without(items, f["id"], skipped)
-    if not items:
-        git(checkout, "reset", "-q", "--hard", start)
-        return {"merged": [], "returned": returned, "skipped": skipped}
-    _push(checkout, base)
-    for f, r in items:
-        _finish(con, cfg, checkout, f, r)
-    return {"merged": [f["id"] for f, _ in items], "returned": returned, "skipped": skipped}
+    return items
 
 
 def merge_batch(
