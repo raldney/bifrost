@@ -115,11 +115,16 @@ def _follow(con: sqlite3.Connection, args: argparse.Namespace) -> None:
 
 
 def _wait(
-    con: sqlite3.Connection, args: argparse.Namespace, cfg: config_module.Config | None
+    con: sqlite3.Connection,
+    args: argparse.Namespace,
+    cfg: config_module.Config | None,
+    review_cfg: config_module.Config | None = None,
 ) -> Any:
     """Blocks until there is what the caller waits for and prints the finding (exit 0), or until
     time runs out (exit 2). Meant to run in the background: when it ends, whoever launched it is
-    woken up. Read-only; never renews a claim nor takes anything."""
+    woken up. Read-only; never renews a claim nor takes anything. `--reviews` wakes for a review
+    the waiting agent may claim: the agent is the one given to it, else `--inbox`'s or
+    `--ready`'s; with none, any review an agent may take."""
     if not args.reviews and not args.inbox and not args.ready:
         raise core.BifrostError(
             "say what to wait for: --reviews, --inbox AGENT and/or --ready AGENT"
@@ -133,9 +138,10 @@ def _wait(
         f"{'no limit' if limit is None else f'limit {args.timeout}s'})"
     )
     last_warning = start
+    reviewer = args.reviews if isinstance(args.reviews, str) else (args.inbox or args.ready)
     while True:
         finding: dict[str, Any] = {}
-        if args.reviews and (pending := core.claimable_reviews(con)):
+        if args.reviews and (pending := core.claimable_reviews(con, reviewer, config=review_cfg)):
             finding["pending_reviews"] = pending
         if args.inbox and (msgs := core.inbox(con, args.inbox, renew=False)):
             finding["inbox"] = {args.inbox: msgs}
@@ -597,7 +603,8 @@ def _execute(args: argparse.Namespace) -> Any:
                 guard.verify(con, Path.cwd(), config_module.load(repo))
                 return None
             case "wait":
-                return _wait(con, args, config_module.load(repo) if args.ready else None)
+                cfg = config_module.load(repo) if args.ready else None
+                return _wait(con, args, cfg, config_module.load_or_default(repo))
             case "plan" | "remember" | "forget" | "prime":
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
@@ -988,8 +995,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="waits for a pending review and/or a verdict in the inbox; exit 0 found, 2 timed out",
     )
     wait_cmd.add_argument(
-        "--reviews", action="store_true", help="waits for a pending review needing a reviewer"
-    )
+        "--reviews", nargs="?", const=True, default=False, metavar="AGENT",
+        help="waits for a pending review needing a reviewer; with AGENT (or --inbox/--ready), "
+        "only one that agent may claim (`owner`: the ones a person reviews)",
+    )  # fmt: skip
     wait_cmd.add_argument(
         "--inbox", metavar="AGENT", help="waits for a verdict in that agent's inbox"
     )

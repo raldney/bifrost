@@ -690,6 +690,7 @@ unregisters on exit. A session is **lost** when its pid dies or 90 s pass withou
 bifrost watch                        # follows events in real time (Ctrl+C exits)
 bifrost watch --notify               # also a desktop notification (notify-send)
 bifrost wait --reviews               # blocks until a pending review exists
+bifrost wait --reviews gemini-1      # ...one gemini-1 may claim (not its own; `owner`: the human-only ones)
 bifrost wait --inbox gemini-1        # blocks until a verdict reaches gemini-1
 bifrost wait --ready gemini-1        # blocks until new work enters gemini-1's queue
 bifrost wait --reviews --timeout 1800   # exit 2 if nothing arrives in time

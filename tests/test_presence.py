@@ -361,3 +361,21 @@ def test_watch_prints_one_line_per_event_as_time_agent_verb(repo, tmp_path, caps
         "c1 decided a: approved",
         "dono owner confirmed merge of a",
     ]
+
+
+def test_wait_reviews_for_an_agent_skips_what_it_cannot_claim(repo, tmp_path, capsys):
+    """The author waiting on its inbox and on reviews is not woken by its own review."""
+    db, con, r = _db_with_review(repo, tmp_path)
+    con.close()
+    base = ["--repo", str(repo), "--db", str(db)]
+    quick = ["--timeout", "0.3", "--interval", "0.1"]
+    assert cli.main([*base, "wait", "--reviews", "g1", *quick]) == 2
+    assert cli.main([*base, "wait", "--reviews", "--inbox", "g1", *quick]) == 2
+    capsys.readouterr()
+    assert cli.main([*base, "wait", "--reviews", "c1", *quick]) == 0
+    assert f'"review": {r["review"]}' in capsys.readouterr().out
+    con = core.open_db(db)
+    con.execute("UPDATE phases SET review_mode='human'")
+    con.close()
+    assert cli.main([*base, "wait", "--reviews", "c1", *quick]) == 2
+    assert cli.main([*base, "wait", "--reviews", "owner", *quick]) == 0
