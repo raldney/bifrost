@@ -581,3 +581,17 @@ def test_the_owner_answers_need_a_terminal(con, repo, tmp_path, capsys, monkeypa
     assert requests.listing(con, agent="g1")[0]["status"] == "open"
     assert run(repo, db, capsys, "plan-review")[0] == 0  # reading needs no terminal
     assert run(repo, db, capsys, "requests")[0] == 0
+
+
+def test_batch_does_not_call_a_refused_merge_a_conflict(con, repo, tmp_path):
+    three_approved(con, repo)
+    before = git(repo, "rev-parse", "HEAD")
+    hook = repo / ".git" / "hooks" / "pre-merge-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho recusado >&2\nexit 1\n")
+    hook.chmod(0o755)
+    with pytest.raises(BifrostError) as e:
+        merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
+    assert e.value.code == "MERGE_FAILED" and "recusado" in str(e.value)
+    assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3
+    assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""

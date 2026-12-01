@@ -221,7 +221,9 @@ def _message(f: sqlite3.Row) -> str:
 
 def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, list[str]]]:
     """Puts the checkout back at `start` and merges each item in order. Returns the items that
-    did not merge, each with its conflicting files; their merges are aborted, the others stay."""
+    did not merge, each with its conflicting files; their merges are aborted, the others stay.
+    A merge that fails with no conflicting file (no git identity, a hook that refuses) is not
+    the phase's fault: the checkout goes back to `start` and the error is raised."""
     git = core._git
     git(checkout, "reset", "-q", "--hard", start)
     failed: list[tuple[Item, list[str]]] = []
@@ -231,7 +233,15 @@ def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, lis
             continue
         unmerged = git(checkout, "diff", "--name-only", "--diff-filter=U", "-z", check=False).stdout
         git(checkout, "merge", "--abort", check=False)
-        failed.append(((f, r), [a for a in unmerged.split("\0") if a]))
+        files = [a for a in unmerged.split("\0") if a]
+        if not files:
+            git(checkout, "reset", "-q", "--hard", start)
+            raise BifrostError(
+                f"merge of {f['id']} ({r['head_sha'][:8]}) failed, and not because of a conflict; "
+                "nothing was merged and no phase was returned:\n" + (m.stdout + m.stderr).strip(),
+                code="MERGE_FAILED",
+            )
+        failed.append(((f, r), files))
     return failed
 
 

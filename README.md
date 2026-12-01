@@ -816,6 +816,7 @@ code changed after the server started ("restart the client session").
 | `MERGE_NOT_VERIFIED` | head not in the base, or the fetch failed |
 | `MERGE_HEAD_DIVERGED` · `MERGE_CHECK_FAILED` · `MERGE_WRONG_BASE` · `MERGE_DIRTY` | native merge: head moved · a check failed · wrong base checked out · dirty checkout |
 | `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `after` hook failed |
+| `MERGE_FAILED` | `merge --queue --batch`: `git merge` failed with no conflicting file (no git identity, a hook that refuses); nothing merged, no phase returned |
 | `MERGE_NO_BRANCH` · `MERGE_NO_WORKTREE` · `MERGE_PARENT_PENDING` | native merge: phase branch or worktree missing · the phase stacks on one not merged yet |
 | `NO_VERDICT_TO_ACK` · `PHASE_CYCLE` | `ack` without a verdict · circular dependency |
 | `DROP_REASON_REQUIRED` · `PHASE_ALREADY_MERGED` · `PHASE_ALREADY_DROPPED` · `PHASE_IN_USE` · `PHASE_HAS_DEPENDENTS` · `PHASE_DROPPED` | `abandon` refusals, and `request_review` on a dropped phase |
