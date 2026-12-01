@@ -75,6 +75,20 @@ def test_upsert_phase_only_exists_for_admin(repo, tmp_path):
     assert "upsert_phase" in run_session(repo, tmp_path / "s.db", "c1", runbook, admin=True)
 
 
+def test_the_admin_upsert_writes_every_field_of_the_phase(repo, tmp_path):
+    db = tmp_path / "s.db"
+
+    async def runbook(s):
+        await s.call_tool("upsert_phase", phase("a"))
+        fields = {"checks": ["true"], "stack_on": "a", "plan_review": True, "review": "human"}
+        return await s.call_tool("upsert_phase", phase("b", **fields))
+
+    assert not run_session(repo, db, "c1", runbook, admin=True).is_error
+    row = core.open_db(db).execute("SELECT * FROM phases WHERE id='b'").fetchone()
+    assert (row["checks"], row["stack_on"]) == ('["true"]', "a")
+    assert (row["plan_review"], row["review_mode"]) == (1, "human")
+
+
 def test_full_flow_over_protocol(repo, tmp_path):
     db = tmp_path / "s.db"
     con = core.open_db(db)

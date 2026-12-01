@@ -731,14 +731,21 @@ def _register_admin(server: MCPServer) -> None:
         lane: str | None = None,
         touches: list[str] | None = None,
         blocked_by: list[str] | None = None,
+        checks: list[str] | None = None,
+        stack_on: str | None = None,
+        plan_review: bool = False,
+        review: str = "agent",
     ) -> dict[str, Any]:
-        """Registers or updates a phase and its dependencies. Does not change the phase's state."""
+        """Registers or updates a phase and its dependencies. Does not change the phase's state.
+        Every field is written: one left out goes back to its default, so pass `checks`,
+        `stack_on`, `plan_review` and `review` again when the phase has them."""
         with _state() as (con, _repo, _agent):
             core.upsert_phase(
                 con, id, plan=plan, phase=phase, slug=slug, title=title,
                 instructions=instructions, base_branch=base_branch, branch=branch,
                 plan_path=plan_path, priority=priority, critical=critical, lane=lane,
-                touches=touches or [], blocked_by=blocked_by or [],
+                touches=touches or [], blocked_by=blocked_by or [], checks=checks or [],
+                stack_on=stack_on, plan_review=plan_review, review=review,
             )  # fmt: skip
             return {"phase": id}
 
