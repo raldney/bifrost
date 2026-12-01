@@ -6,7 +6,7 @@ import sys
 
 import pytest
 
-from bifrost import core, plan
+from bifrost import config, core, plan
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
 from tests.conftest import commit_file, git, phase
@@ -96,7 +96,38 @@ def test_too_many_files_or_lines_refuse_the_review(con, repo):
     assert core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)["commits"] == 2
 
 
+# ── a reviewer of another family ─────────────────────────────────────────────────────────────
+
+
+def test_same_family_cannot_review_when_the_repository_asks_for_another(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "claude-1", "a")
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "claude-1", "r", "ok", now=T0)["review"]
+    cfg = Config(review_other_family=True)
+    with pytest.raises(BifrostError, match="another agent family") as e:
+        core.claim_review(con, "claude-2", review, T0, config=cfg)
+    assert e.value.code == "REVIEWER_SAME_FAMILY"
+    core.claim_review(con, "claude-2", review, T0)  # the default keeps allowing it
+    con.execute("UPDATE reviews SET status='PENDING', claimed_by=NULL, claim_until=NULL")
+    core.claim_review(con, "gemini-1", review, T0, config=cfg)
+    # a name with no number is not a family: it only has to differ from the author
+    con.execute("UPDATE reviews SET status='PENDING', claimed_by=NULL, claim_until=NULL")
+    core.claim_review(con, "owner", review, T0, config=cfg)
+
+
 # ── config and units ─────────────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["max_changed_files = -1", 'review_other_family = "yes"', '[review_gate]\ncwd = "."'],
+)
+def test_bad_values_of_the_new_keys_are_refused(tmp_path, body):
+    (tmp_path / ".bifrost").mkdir()
+    (tmp_path / ".bifrost" / "config.toml").write_text(body + "\n")
+    with pytest.raises(BifrostError):
+        config.load(tmp_path)
 
 
 def test_a_unit_checks_reach_the_phase(con, repo, tmp_path):

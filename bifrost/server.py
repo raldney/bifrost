@@ -621,9 +621,10 @@ def _register_reviewer(server: MCPServer) -> None:
 
     @server.tool(annotations=_WRITES)
     def claim_review(review_id: int) -> Claim:
-        """Claims the review atomically. Refused if the reviewer is the phase's author."""
-        with _state() as (con, _repo, agent):
-            core.claim_review(con, agent, review_id)
+        """Claims the review atomically. Refused if the reviewer is the phase's author (or of
+        the author's agent family, when the repository asks for another one)."""
+        with _state() as (con, repo, agent):
+            core.claim_review(con, agent, review_id, config=config.load(repo))
             return {"review": review_id, "claimed_by": agent}
 
     @server.tool(annotations=_annotate(open_world=True))  # merged: fetch

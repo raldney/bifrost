@@ -972,9 +972,16 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
 
 
 def claim_review(
-    con: sqlite3.Connection, agent: str, review_id: int, now: float | None = None
+    con: sqlite3.Connection,
+    agent: str,
+    review_id: int,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
 ) -> None:
-    """Claims the review atomically; refuses when the reviewer is the author."""
+    """Claims the review atomically; refuses when the reviewer is the author and, with
+    `review_other_family`, when both are of the same agent family (the same model reviewing
+    itself keeps the author's blind spots)."""
     now = _now(now)
     with transaction(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
@@ -983,6 +990,17 @@ def claim_review(
         if r["implemented_by"] == agent:
             raise BifrostError(
                 "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
+            )
+        family = agent_family(agent)
+        if (
+            _cfg(config).review_other_family
+            and family is not None
+            and family == agent_family(r["implemented_by"])
+        ):
+            raise BifrostError(
+                f"{agent} and the author {r['implemented_by']} are both '{family}': this "
+                "repository asks for a reviewer of another agent family (review_other_family)",
+                code="REVIEWER_SAME_FAMILY",
             )
         available = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < now

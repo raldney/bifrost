@@ -418,7 +418,7 @@ def _data_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
 def _review_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
     """claim and submit: the reviewer's two steps, from the terminal."""
     if args.command == "claim":
-        core.claim_review(con, args.agent, args.review)
+        core.claim_review(con, args.agent, args.review, config=config_module.load(repo))
         return {"review": args.review, "claimed_by": args.agent}
     findings = json.loads(args.findings) if args.findings else None
     if args.user_ok:

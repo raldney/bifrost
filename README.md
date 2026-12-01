@@ -458,6 +458,7 @@ bifrost never ignores one silently.
 | `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
 | `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id. `BIFROST_AGENT` is always there and cannot be set here. |
 | `max_changed_files` · `max_changed_lines` | `0` | A review above either is refused with `REVIEW_TOO_LARGE`: split the phase. `0` = no limit. |
+| `review_other_family` | `false` | `true`: the reviewer must be of another agent family than the author (`claude-2` cannot review `claude-1`; `gemini-1` can). |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -734,7 +735,7 @@ code changed after the server started ("restart the client session").
 | `REVIEW_DATA_REQUIRED` | empty `summary` or `tests` |
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
-| `REVIEW_TOO_LARGE` | over `max_changed_files`/`max_changed_lines` |
+| `REVIEW_TOO_LARGE` · `REVIEWER_SAME_FAMILY` | over `max_changed_files`/`max_changed_lines` · reviewer of the author's family with `review_other_family` |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |

@@ -60,6 +60,10 @@ _DESCRIPTIONS: dict[str, str] = {
     ),
     "max_changed_files": "A review with more changed files than this is refused (0 = no limit).",
     "max_changed_lines": "The same for added + removed lines (0 = no limit).",
+    "review_other_family": (
+        "true: the reviewer must be of another agent family than the author (claude-1 cannot "
+        "review claude-2; gemini-1 can)."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "
