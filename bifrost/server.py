@@ -438,9 +438,10 @@ def _register_implementer(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def status() -> Overview:
         """Overview: phases, derived status, lanes and agents."""
-        with _state() as (con, _repo, _agent):
+        with _state() as (con, repo, _agent):
             # core.status returns the keys of `Overview`; the core does not import pydantic
-            return cast(Overview, core.status(con))
+            cfg = config.load_or_default(repo)
+            return cast(Overview, core.status(con, repo=repo, config=cfg))
 
     @server.tool(annotations=_READ_ONLY)
     def agents() -> Online:
@@ -501,8 +502,9 @@ def _register_read(server: MCPServer) -> None:
     @server.resource("bifrost://status", mime_type="application/json")
     def status_resource() -> str:
         """Overview: phases, derived status, lanes and agents."""
-        with _read_state() as (con, _repo, _agent):
-            return json.dumps(core.status(con), ensure_ascii=False)
+        with _read_state() as (con, repo, _agent):
+            overview = core.status(con, repo=repo, config=config.load_or_default(repo))
+            return json.dumps(overview, ensure_ascii=False)
 
     @server.resource("bifrost://queue", mime_type="application/json")
     def queue_resource() -> str:

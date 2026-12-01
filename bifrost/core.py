@@ -1265,14 +1265,42 @@ def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
         )
 
 
-def status(con: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
-    """Overview for the user (`bifrost status`)."""
+def _idle_minutes(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, now: float) -> int:
+    """Minutes since the phase last moved: its newest commit, or its start if that is later. The
+    heartbeat keeps a claim alive whatever the agent does, so the commits are what says whether
+    the work is going anywhere."""
+    started = con.execute(
+        "SELECT MAX(ts) FROM events WHERE kind='phase_started' AND ref=?", (f["id"],)
+    ).fetchone()[0]
+    r = _git(repo, "log", "-1", "--format=%ct", f"refs/heads/{f['branch']}", check=False)
+    commit = float(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else 0.0
+    last = max(started or 0.0, commit)
+    return int((now - last) // 60) if last else 0
+
+
+def status(
+    con: sqlite3.Connection,
+    now: float | None = None,
+    *,
+    repo: Path | None = None,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Overview for the user (`bifrost status`). With `repo`, a phase in progress also says how
+    long it has gone without a commit (`idle_minutes`) and whether that is past
+    `stalled_after_minutes` (`stalled`)."""
     now = _now(now)
-    phases = [
-        {"id": f["id"], "status": phase_status(con, f["id"], now), "lane": f["lane"],
-         "agent": f["claimed_by"], "branch": f["branch"]}
-        for f in _phases(con)
-    ]  # fmt: skip
+    cfg = _cfg(config)
+    phases: list[dict[str, Any]] = []
+    for f in _phases(con):
+        st = phase_status(con, f["id"], now)
+        row: dict[str, Any] = {
+            "id": f["id"], "status": st, "lane": f["lane"], "agent": f["claimed_by"],
+            "branch": f["branch"],
+        }  # fmt: skip
+        if st == "IN_PROGRESS" and repo is not None:
+            row["idle_minutes"] = _idle_minutes(con, repo, f, now)
+            row["stalled"] = row["idle_minutes"] >= cfg.stalled_after_minutes
+        phases.append(row)
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {
         "merged": f"{sum(1 for f in alive if f['status'] == 'MERGED')}/{len(alive)}",

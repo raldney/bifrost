@@ -225,7 +225,8 @@ def _memory_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespac
 def _read_commands(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
     match args.command:
         case "status":
-            return core.status(con)
+            repo = _repo(args)
+            return core.status(con, repo=repo, config=config_module.load_or_default(repo))
         case "pending":
             return core.list_pending(con)
         case "agents":

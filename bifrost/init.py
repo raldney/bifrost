@@ -64,6 +64,9 @@ _DESCRIPTIONS: dict[str, str] = {
         "true: the reviewer must be of another agent family than the author (claude-1 cannot "
         "review claude-2; gemini-1 can)."
     ),
+    "stalled_after_minutes": (
+        "A phase in progress with no commit for this long shows as stalled in `bifrost status`."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "

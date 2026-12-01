@@ -459,6 +459,7 @@ bifrost never ignores one silently.
 | `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase, and `{slot}` (or `{slot+3000}`) a small number no other running phase has, for a port or a database name per worktree. `BIFROST_AGENT` is always there and cannot be set here. |
 | `max_changed_files` · `max_changed_lines` | `0` | A review above either is refused with `REVIEW_TOO_LARGE`: split the phase. `0` = no limit. |
 | `review_other_family` | `false` | `true`: the reviewer must be of another agent family than the author (`claude-2` cannot review `claude-1`; `gemini-1` can). |
+| `stalled_after_minutes` | `120` | A phase in progress with no commit for this long shows `stalled` in `bifrost status`. |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]

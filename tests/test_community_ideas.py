@@ -3,6 +3,7 @@ size limits, a reviewer of another family, slots, handover, shared paths, expiry
 phases, stalled phases and the conflict that goes back to its author."""
 
 import sys
+import time
 
 import pytest
 
@@ -12,6 +13,7 @@ from bifrost.core import BifrostError
 from tests.conftest import commit_file, git, phase
 
 T0 = 1_000_000.0
+MINUTE = 60
 
 
 def started(con, repo, agent, phase_id, **kw):
@@ -134,6 +136,25 @@ def test_each_running_phase_gets_its_own_slot_for_ports_and_names(con, repo):
     assert c["env"]["PORT"] == "3001"
     _, b_again = started(con, repo, "g4", "b", config=cfg, now=T0 + 3600)
     assert b_again["env"]["PORT"] == "3002"
+
+
+# ── stalled phases ───────────────────────────────────────────────────────────────────────────
+
+
+def test_status_says_how_long_a_phase_has_gone_without_a_commit(con, repo):
+    phase(con, "a")
+    t0 = time.time()  # the branch's commits carry real time, so the clock here is real too
+    started(con, repo, "g1", "a", now=t0)
+    cfg = Config(stalled_after_minutes=60)
+
+    def row(now):
+        return core.status(con, now, repo=repo, config=cfg)["phases"][0]
+
+    assert row(t0 + 10 * MINUTE)["idle_minutes"] == 10 and not row(t0 + 10 * MINUTE)["stalled"]
+    con.execute("UPDATE phases SET lease_until=?", (t0 + 10_000 * MINUTE,))  # the heartbeat goes on
+    late = row(t0 + 90 * MINUTE)
+    assert late["status"] == "IN_PROGRESS" and late["idle_minutes"] == 90 and late["stalled"]
+    assert "stalled" not in core.status(con, t0)["phases"][0]  # without the repo: not measured
 
 
 # ── config and units ─────────────────────────────────────────────────────────────────────────

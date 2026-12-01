@@ -141,6 +141,7 @@ class Config:
     max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
     max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
     review_other_family: bool = False  # the reviewer must be of another agent family
+    stalled_after_minutes: int = 120  # a phase in progress with no commit for this long is stalled
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -400,6 +401,7 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "max_changed_files": _count,
     "max_changed_lines": _count,
     "review_other_family": _flag,
+    "stalled_after_minutes": _integer,
 }
 
 
@@ -495,6 +497,15 @@ def legacy_keys(repo: Path) -> list[tuple[str, str]]:
         return _normalize(_read_toml(file))[1]
     except BifrostError, ValueError, OSError:
         return []
+
+
+def load_or_default(repo: Path) -> Config:
+    """`load`, with the defaults in place of a config that cannot be read. For read-only views
+    that must keep working while the owner fixes the file (the error shows where it is used)."""
+    try:
+        return load(repo)
+    except BifrostError:
+        return Config()
 
 
 def load(repo: Path) -> Config:
