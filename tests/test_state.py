@@ -28,6 +28,8 @@ def test_export_and_import_brings_phases_dependencies_reviews_and_merged_sha(con
         "phase": 0,
         "edge": 0,
         "review": 0,
+        "plan": 0,
+        "request": 0,
         "merged_sha": 0,
     }
 

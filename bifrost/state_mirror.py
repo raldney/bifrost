@@ -1,10 +1,11 @@
 """Mirror of bifrost's state as versionable JSONL (`.bifrost/state.jsonl`).
 
 bifrost's database is local; without this, switching computers forces you to rebuild the queue and
-mark the merged phases by hand. `export_jsonl` writes phases, dependencies and reviews (stable
-order, so the git diff stays readable); `import_jsonl` only adds what the database does not
-have yet and brings the missing `merged_sha`. It is not a merge between two machines active at
-the same time: it is for resuming, not for syncing two bifrost instances in parallel.
+mark the merged phases by hand. `export_jsonl` writes phases, dependencies, reviews, plans and
+requests to the owner (stable order, so the git diff stays readable); `import_jsonl` only adds
+what the database does not have yet and brings the missing `merged_sha`. It is not a merge
+between two machines active at the same time: it is for resuming, not for syncing two bifrost
+instances in parallel.
 """
 
 import json
@@ -34,8 +35,17 @@ def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:
         {"t": "edge", **dict(r)}
         for r in con.execute("SELECT * FROM edges ORDER BY from_id, to_id, relation")
     ]
-    output += [{"t": "review", **dict(r)} for r in con.execute("SELECT * FROM reviews ORDER BY id")]
+    for kind, table in (("review", "reviews"), ("plan", "plans"), ("request", "requests")):
+        output += [
+            {"t": kind, **dict(r)} for r in con.execute(f"SELECT * FROM {table} ORDER BY id")
+        ]
     return output
+
+
+_TABLES = {
+    "phase": "phases", "edge": "edges", "review": "reviews", "plan": "plans",
+    "request": "requests",
+}  # fmt: skip
 
 
 def export_jsonl(con: sqlite3.Connection, file: Path) -> int:
@@ -60,18 +70,18 @@ def _insert(con: sqlite3.Connection, table: str, d: dict[str, Any]) -> bool:
 
 
 def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
-    """Adds to the database what is missing; never overwrites an existing phase, edge or review."""
+    """Adds to the database what is missing; never overwrites an existing phase, edge, review,
+    plan or request. Without the plans, a phase with an approved plan would be asked for it again
+    on the other machine."""
     if not file.exists():
         raise core.BifrostError(f"{file} does not exist")
-    added = {"phase": 0, "edge": 0, "review": 0, "merged_sha": 0}
+    added = {**dict.fromkeys(_TABLES, 0), "merged_sha": 0}
     lines = [json.loads(x) for x in file.read_text(encoding="utf-8").splitlines() if x.strip()]
     with core.transaction(con):
-        for order in ("phase", "edge", "review"):
+        for order in _TABLES:
             for d in (x for x in lines if x["t"] == order):
                 d = {k: v for k, v in d.items() if k != "t"}
-                if _insert(
-                    con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
-                ):
+                if _insert(con, _TABLES[order], d):
                     added[order] += 1
                 elif order == "phase" and d.get("merged_sha"):
                     n = con.execute(

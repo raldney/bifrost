@@ -661,3 +661,21 @@ def test_a_pending_plan_shows_up_in_the_queue_of_who_may_decide_it(con, repo):
     assert to_decide("gemini-1", Config(plan_review=True, plan_reviewer="owner")) == []
     plans.decide(con, "gemini-1", sent, "approved", config=PLAN)
     assert to_decide("gemini-1") == []
+
+
+def test_the_state_mirror_carries_plans_and_requests(con, repo, tmp_path):
+    from bifrost import state_mirror
+
+    phase(con, "a")
+    started(con, repo, "g1", "a")
+    plans.decide(con, "c1", plans.submit(con, "g1", "a", "plano", T0)["plan"], "approved")
+    requests.ask_owner(con, "g1", "a", "qual lib?", T0)
+    file = tmp_path / "state.jsonl"
+    state_mirror.export_jsonl(con, file)
+    other = core.open_db(tmp_path / "outra" / "state.db")
+    added = state_mirror.import_jsonl(other, file)
+    assert (added["plan"], added["request"]) == (1, 1)
+    assert core.plan_state(other, "a") == "approved"
+    (asked,) = requests.listing(other, only_open=True)
+    assert asked["question"] == "qual lib?"
+    assert state_mirror.import_jsonl(other, file)["plan"] == 0  # nothing twice
