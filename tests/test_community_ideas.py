@@ -7,12 +7,13 @@ import time
 
 import pytest
 
-from bifrost import config, core, plan
+from bifrost import config, core, gc, plan
 from bifrost.config import Config, ReviewGate
 from bifrost.core import BifrostError
 from bifrost.merge import merge_phase
 from tests import test_native_merge
 from tests.conftest import commit_file, git, phase
+from tests.test_native_merge import BRANCH
 from tests.test_native_merge import cfg as merge_cfg
 
 T0 = 1_000_000.0
@@ -243,6 +244,33 @@ def test_merge_conflict_hands_the_phase_back_to_its_author(built, repo):
     git(wt, "merge", "-q", "-X", "ours", "-m", "resolve", "origin/staging")
     again = core.request_review(con, wt, "g1", "r", "ok", now=T0, config=Config(max_rounds=1))
     assert again["review"] > verdict["review"]
+
+
+# ── gc ───────────────────────────────────────────────────────────────────────────────────────
+
+
+def test_gc_removes_the_worktree_and_branch_of_a_merged_phase(built, repo):
+    con, _, wt, integration_checkout, _ = built
+    merge_phase(con, repo, merge_cfg(integration_checkout), "cancel-1.1")
+    assert wt.is_dir()
+    dry = gc.collect(con, repo, dry_run=True)
+    assert dry["removed"] == [str(wt)] and wt.is_dir()
+    done = gc.collect(con, repo)
+    assert done["removed"] == [str(wt)] and done["branches"] == [BRANCH] and not wt.exists()
+    assert con.execute("SELECT worktree FROM phases").fetchone()[0] is None
+    assert BRANCH not in git(repo, "branch", "--list", BRANCH)
+    assert gc.collect(con, repo) == {"removed": [], "branches": [], "skipped": [], "dry_run": False}
+
+
+def test_gc_leaves_a_dirty_worktree_and_a_phase_still_running(built, repo):
+    con, _, wt, integration_checkout, _ = built
+    assert gc.collect(con, repo)["removed"] == []  # APPROVED: not over yet
+    merge_phase(con, repo, merge_cfg(integration_checkout), "cancel-1.1")
+    (wt / "rascunho.txt").write_text("não commitado\n")
+    result = gc.collect(con, repo)
+    assert result["removed"] == [] and wt.is_dir()
+    assert result["skipped"][0]["phase"] == "cancel-1.1"
+    assert "uncommitted" in result["skipped"][0]["reason"]
 
 
 # ── config and units ─────────────────────────────────────────────────────────────────────────

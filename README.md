@@ -680,6 +680,9 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **A phase leaves the plan for good:** `bifrost abandon <phase> --reason "<text>"` marks it `DROPPED`.
   Allowed from `OPEN`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused while someone works on it or
   while a live phase depends on it. `plan sync` never brings it back.
+- **Old worktrees pile up:** `bifrost gc` removes the worktree of every `MERGED` or `DROPPED` phase, and the
+  local branch of a merged one once git confirms it is in the remote base. A worktree with uncommitted files
+  is left alone; `--dry-run` only lists.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
@@ -771,7 +774,7 @@ repository of the current directory (also from inside a worktree).
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
 | Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
-| State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
+| State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
 ### 8.4 Heimdall's guards

@@ -19,6 +19,7 @@ from bifrost import (
     core,
     docscheck,
     env,
+    gc,
     guard,
     memory,
     merge,
@@ -265,6 +266,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return _stats(con)
         case "merge":
             return _merge_command(con, repo, args)
+        case "gc":
+            return gc.collect(con, repo, dry_run=args.dry_run)
         case _:
             return _state(con, repo, args)
 
@@ -446,7 +449,7 @@ def _execute(args: argparse.Namespace) -> Any:
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
                 )
-            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state":
+            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state" | "gc":
                 return _extras(con, repo, args)
             case "seed" | "export":
                 return _data_command(con, repo, args)
@@ -738,6 +741,10 @@ def build_parser() -> argparse.ArgumentParser:
     merge_cmd.add_argument(
         "--user-ok", action="store_true", help="owner's go-ahead for a critical phase"
     )
+    gc_cmd = sub.add_parser(
+        "gc", help="removes the worktrees (and merged branches) of MERGED and DROPPED phases"
+    )
+    gc_cmd.add_argument("--dry-run", action="store_true", help="only lists what would go")
     state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/state.jsonl (to resume on another PC)"
     )
