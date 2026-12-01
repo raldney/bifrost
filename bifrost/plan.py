@@ -286,11 +286,11 @@ def _relative(file: Path) -> Path:
     return Path(*parts[parts.index("docs") :]) if "docs" in parts else Path(file.name)
 
 
-def _state(con: sqlite3.Connection, unit: Unit, now: float) -> str:
+def _state(con: sqlite3.Connection, unit: Unit, now: float, config: Config | None = None) -> str:
     exists = con.execute("SELECT 1 FROM phases WHERE id=?", (unit.id,)).fetchone()
     if exists is None:
         return "? not synced"
-    st = core.phase_status(con, unit.id, now)
+    st = core.phase_status(con, unit.id, now, config=config)
     if st != "OPEN":
         return _SEAL[st]
     pending = core.blockers(con, unit.id, now)
@@ -299,8 +299,15 @@ def _state(con: sqlite3.Connection, unit: Unit, now: float) -> str:
     return "⏳ queued"
 
 
-def table(con: sqlite3.Connection, units: list[Unit], now: float | None = None) -> str:
-    """The state table, to sit between the plan's markers."""
+def table(
+    con: sqlite3.Connection,
+    units: list[Unit],
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> str:
+    """The state table, to sit between the plan's markers. `config` is the repository's: without
+    it the states ignore `returned_expiry_minutes`."""
     t = time.time() if now is None else now
     lines = ["| State | UT | Title | Lane | Depends on | Unit |", "|---|---|---|---|---|---|"]
     for f in units:
@@ -308,9 +315,10 @@ def table(con: sqlite3.Connection, units: list[Unit], now: float | None = None) 
         rel = _relative(f.file)
         phase = f.phase + "".join(f" (+{_short(a)})" for a in f.absorbs)
         lines.append(
-            f"| {_state(con, f, t)} | {phase} | {f.title} | {f.lane or '-'} | {deps} | `{rel}` |"
+            f"| {_state(con, f, t, config)} | {phase} | {f.title} | {f.lane or '-'} | {deps} "
+            f"| `{rel}` |"
         )
-    merged = sum(1 for f in units if _state(con, f, t) == _SEAL["MERGED"])
+    merged = sum(1 for f in units if _state(con, f, t, config) == _SEAL["MERGED"])
     lines.append("")
     lines.append(f"_{merged} of {len(units)} units merged._")
     return "\n".join(lines)
@@ -363,7 +371,7 @@ def index(
             lines.append(
                 f"| {folder.name} | [{file_path.stem}]({folder.name}/{file_path.name}) | "
                 f"{f.title} | "
-                f"{m.group(1) if m else '-'} | {_state(con, unit, t)} | "
+                f"{m.group(1) if m else '-'} | {_state(con, unit, t, config)} | "
                 f"{', '.join(_short(a) for a in f.absorbs) or '-'} |"
             )
             total += 1

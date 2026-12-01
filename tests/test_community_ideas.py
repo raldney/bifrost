@@ -4,6 +4,7 @@ phases, stalled phases and the conflict that goes back to its author."""
 
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -479,3 +480,39 @@ def test_cli_lists_and_grants_requests(repo, tmp_path, capsys, monkeypatch):
     assert run(repo, db, "requests") == 0
     assert capsys.readouterr().out.strip() == "[]"
     assert run(repo, db, "requests", "grant") == 1
+
+
+def test_every_view_agrees_on_a_returned_phase_that_expired(con, repo):
+    """`returned_expiry_minutes` reaches the card, the TUI queue, the plan table and the export:
+    they said CHANGES_REQUESTED while `status` and the queue already said ABANDONED."""
+    from bifrost import config as config_module
+    from bifrost import overview
+    from bifrost import plan as plan_module
+
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text("returned_expiry_minutes = 60\n")
+    cfg = config_module.load(repo)
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    r = core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
+    core.claim_review(con, "c1", r["review"], T0)
+    finding = {"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+    core.submit_review(
+        con, repo, "c1", r["review"], "changes_requested", findings=[finding], now=T0
+    )
+    later = T0 + 30 * 86400
+    assert core.phase_status(con, "a", later, config=cfg) == "ABANDONED"
+    assert core.phase_card(con, "a", later, config=cfg)["status"] == "ABANDONED"
+    (row,) = core.export_jsonl(con, later, config=cfg)
+    assert row["status"] == "ABANDONED"
+    db = con.execute("PRAGMA database_list").fetchone()["file"]
+    project = overview.Project(id="p", name="p", db=Path(db), has_db=True, repo=repo)
+    assert [q.status for q in overview.queue(project, later)] == ["ABANDONED"]
+    assert overview.phase_detail(project, "a", later).status == "ABANDONED"
+    unit = plan_module.Unit(
+        file=repo / "a.md", id="a", title="A", lane=None, priority=2, depends_on=(),
+        touches=("**",), branch=None, critical=False, plan="t",
+    )  # fmt: skip
+    table = plan_module.table(con, [unit], later, config=cfg)
+    assert plan_module._SEAL["ABANDONED"] in table

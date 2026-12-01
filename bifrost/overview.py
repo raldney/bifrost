@@ -327,6 +327,12 @@ def _has(con: sqlite3.Connection, table: str, columns: Iterable[str]) -> bool:
 # ── read model ─────────────────────────────────────────────────────────────────────────────────
 
 
+def _config(project: Project) -> config_module.Config | None:
+    """The repository's configuration, when the project's repository is known: the statuses
+    shown here then follow it (`returned_expiry_minutes`) like `bifrost status` does."""
+    return config_module.load_or_default(project.repo) if project.repo else None
+
+
 def queue(project: Project, now: float | None = None) -> list[QueueItem]:
     """Phases in the core's order (priority, then id); status from `core.phase_status`."""
     if not project.has_db:
@@ -338,10 +344,12 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
         ):
             return []
         rows = con.execute("SELECT * FROM phases ORDER BY priority, id").fetchall()
+        cfg = _config(project)
         return [
             QueueItem(
                 id=row["id"], title=row["title"], priority=row["priority"], lane=row["lane"],
-                status=core.phase_status(con, row["id"], now), agent=row["claimed_by"],
+                status=core.phase_status(con, row["id"], now, config=cfg),
+                agent=row["claimed_by"],
                 branch=row["branch"],
             )
             for row in rows
@@ -622,7 +630,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         raise BifrostError(f"{project.name} is not initialized", code="NOT_INITIALIZED")
     con = open_read_only(project.db)
     try:
-        card = core.phase_card(con, phase_id, now)
+        card = core.phase_card(con, phase_id, now, config=_config(project))
         last = _last_review(con, phase_id)
         plan_path = _plan_path(con, phase_id)
         notes = _status_notes(con, project, phase_id, now)
@@ -651,7 +659,7 @@ def _status_notes(
     those columns existed (it is opened read-only here, so nothing migrates it)."""
     if not all(_has(con, table, columns) for table, columns in _STATUS_TABLES.items()):
         return ()
-    cfg = config_module.load_or_default(project.repo) if project.repo else None
+    cfg = _config(project)
     rows = core.status(con, now, repo=project.repo, config=cfg)["phases"]
     row = next((r for r in rows if r["id"] == phase_id), None)
     if row is None:

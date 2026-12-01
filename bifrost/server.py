@@ -521,8 +521,9 @@ def _register_read(server: MCPServer) -> None:
     @server.resource("bifrost://phase/{phase_id}", mime_type="application/json")
     def phase_resource(phase_id: str) -> str:
         """The phase card: scope, instructions, derived status and open dependencies."""
-        with _read_state() as (con, _repo, _agent):
-            return json.dumps(core.phase_card(con, phase_id), ensure_ascii=False)
+        with _read_state() as (con, repo, _agent):
+            card = core.phase_card(con, phase_id, config=config.load_or_default(repo))
+            return json.dumps(card, ensure_ascii=False)
 
 
 _SECURITY_NOTICE = (
@@ -538,7 +539,10 @@ def _attribution(con: Connection, repo: Path, agent: str) -> tuple[str, str]:
     rows = con.execute(
         "SELECT id, branch FROM phases WHERE claimed_by=? ORDER BY id", (agent,)
     ).fetchall()
-    active = [r for r in rows if core.phase_status(con, r["id"]) in core.ACTIVE_STATUSES]
+    cfg = config.load_or_default(repo)
+    active = [
+        r for r in rows if core.phase_status(con, r["id"], config=cfg) in core.ACTIVE_STATUSES
+    ]
     if len(active) == 1:
         return active[0]["id"], active[0]["branch"]
     if active:

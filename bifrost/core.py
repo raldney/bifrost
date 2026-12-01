@@ -1695,9 +1695,16 @@ def blocking(
     return {"phases": phases, "paths": paths}
 
 
-def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> dict[str, Any]:
+def phase_card(
+    con: sqlite3.Connection,
+    phase_id: str,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> dict[str, Any]:
     """A phase's card (pure read): what was registered, the derived status and the dependencies
-    still open. A phase that does not exist is refused like in any other operation."""
+    still open. A phase that does not exist is refused like in any other operation. `config` is
+    the repository's: without it the status ignores `returned_expiry_minutes`."""
     now = _now(now)
     f = _phase(con, phase_id)
     return {
@@ -1705,7 +1712,7 @@ def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None)
         "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
         "lane": f["lane"], "touches": json.loads(f["touches"]), "priority": f["priority"],
         "critical": bool(f["critical"]), "agent": f["claimed_by"],
-        "status": phase_status(con, phase_id, now),
+        "status": phase_status(con, phase_id, now, config=config),
         "blocked_by": _pending_blockers(con, phase_id, now),
     }  # fmt: skip
 
@@ -1858,7 +1865,9 @@ def mark_merged(
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
 
 
-def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
+def export_jsonl(
+    con: sqlite3.Connection, now: float | None = None, *, config: Config | None = None
+) -> list[dict[str, Any]]:
     """One row per phase (JSON serializable) for human reading or a voluntary commit. Never read
     back: the database is the only source of truth."""
     now = _now(now)
@@ -1878,7 +1887,8 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
             ).fetchall()
         ]  # fmt: skip
         output.append(
-            {"id": f["id"], "title": f["title"], "status": phase_status(con, f["id"], now),
+            {"id": f["id"], "title": f["title"],
+             "status": phase_status(con, f["id"], now, config=config),
              "branch": f["branch"], "base_branch": f["base_branch"], "lane": f["lane"],
              "touches": json.loads(f["touches"]), "blocked_by": blocking_ids,
              "agent": f["claimed_by"], "merged_sha": f["merged_sha"], "reviews": reviews}

@@ -197,13 +197,15 @@ def _plan_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
         if pruned is not None:
             summary["pruned"] = pruned
         if args.plan:
-            summary["plan_updated"] = plan.write_table(Path(args.plan), plan.table(con, units))
+            summary["plan_updated"] = plan.write_table(
+                Path(args.plan), plan.table(con, units, config=config_module.load_or_default(repo))
+            )
             log(
                 f"plan sync: plan table {args.plan} "
                 f"{'UPDATED' if summary['plan_updated'] else 'unchanged'}"
             )
         return summary
-    text: str = plan.table(con, units)
+    text: str = plan.table(con, units, config=config_module.load_or_default(repo))
     print(text)
     return None
 
@@ -550,7 +552,7 @@ def _data_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace)
     if args.command == "seed":
         phases = core.seed_phases(json.loads(Path(args.file).read_text()))
         return core.seed(con, repo, phases, fetch=not args.no_fetch)
-    lines = core.export_jsonl(con)
+    lines = core.export_jsonl(con, config=config_module.load_or_default(repo))
     text = "\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n"
     if args.out:
         Path(args.out).write_text(text)
