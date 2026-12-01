@@ -616,7 +616,20 @@ staging = "."
 The merge does not rewrite the plan table: run `plan sync` again to refresh it.
 
 **Several at once.** `bifrost merge --queue` merges every `APPROVED` phase after one answer, one at a time,
-each with its own checks, and stops at the first failure.
+each with its own checks, and stops at the first failure. Add `--batch` to test them together:
+
+```bash
+bifrost merge --queue --batch
+```
+
+The approved phases are merged locally in the integration checkout, `[merge].checks` run **once** on the
+combined result (in that checkout, under `[merge].cwd`) and one push sends everything. When the combined
+result fails, bifrost finds the first phase whose arrival breaks it by bisection (about log2(n) more runs),
+leaves it out, hands it back to its author as `changes_requested` with the failing output, and tries the
+rest again. A phase that conflicts goes back the same way, and a phase stacked on one that left stays
+`APPROVED` and is listed in `skipped`. If the base alone already fails the checks, nothing is merged and no
+phase is blamed. Between attempts the checkout is reset to where it started; it was checked to be clean
+first, so only this run's merge commits are undone.
 
 **Legacy script.** With `integration_script` (or `--script`), the script does the whole merge. It runs from the repo
 root with `$1` the phase suffix (the `phase` group of `branch_pattern`), `$2` the review id and `$3` the
@@ -819,7 +832,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` · `plan-review [approve\|return ID] [--notes T]` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--batch] [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` · `plan-review [approve\|return ID] [--notes T]` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
@@ -1043,7 +1056,7 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   `BLOCKED` expire only with `returned_expiry_minutes`; otherwise the implementer resolves it with a new
   `request_review`, or the owner hands it to another agent with `bifrost reassign <phase> <agent>`.
 - **The owner sets the pace.** `APPROVED` phases keep their agent slot until merged; `bifrost merge --queue`
-  merges them all, one at a time, after one answer.
+  (with `--batch` to test the combined result once) merges them all after one answer.
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle
   agent from inside MCP.
 - **Stacking is one level of trust deep.** `stack_on` lets a phase start from an `APPROVED` parent, not from

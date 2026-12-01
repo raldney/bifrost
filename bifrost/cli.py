@@ -354,6 +354,12 @@ def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
     question = f"Authorize the merge of {len(ready)} approved phase(s), in this order: {order}? "
     if not owner.ask_terminal(question + "[y/N]: "):
         raise core.BifrostError("not confirmed; nothing was stored")
+    if args.batch:
+        for phase, review in ready:
+            owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
+        result = merge.merge_batch(con, repo, cfg, [phase for phase, _ in ready])
+        log(f"merge --queue --batch: merged {result['merged'] or 'nothing'}")
+        return {**result, "skipped": skipped + result["skipped"]}
     merged: list[str] = []
     for phase, review in ready:
         owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
@@ -864,6 +870,11 @@ def build_parser() -> argparse.ArgumentParser:
     merge_cmd.add_argument(
         "--queue", action="store_true",
         help="every APPROVED phase, in queue order, after one confirmation; stops at a failure",
+    )  # fmt: skip
+    merge_cmd.add_argument(
+        "--batch", action="store_true",
+        help="with --queue: merge them together, run [merge].checks once on the combined result "
+        "and push once; the phase that breaks it is found by bisection and returned to its author",
     )  # fmt: skip
     merge_cmd.add_argument(
         "--script",

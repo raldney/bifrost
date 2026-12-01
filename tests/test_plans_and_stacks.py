@@ -2,13 +2,14 @@
 a question to the owner, where the queue is held and the batch merge with bisection."""
 
 import json
+import sys
 
 import pytest
 
 from bifrost import cli, core, plan, plans, requests
-from bifrost.config import Config
+from bifrost.config import Config, MergeCfg
 from bifrost.core import BifrostError
-from bifrost.merge import merge_phase
+from bifrost.merge import merge_batch, merge_phase
 from tests.conftest import commit_file, git, phase
 
 T0 = 1_000_000.0
@@ -372,3 +373,102 @@ def test_blocking_lists_who_holds_the_queue_and_the_contended_paths(con, repo, t
     assert cli.main(["--repo", str(repo), "--db", str(db), "stats"]) == 0
     text = capsys.readouterr().out
     assert "holding the queue" in text and "-> b, c" in text and "src/api/**: a, b" in text
+
+
+# ── the batch merge ──────────────────────────────────────────────────────────────────────────
+
+
+def batch_cfg(tmp_path, body=None):
+    """`[merge].checks` = a script run in the integration checkout (the repo itself)."""
+    if body is None:
+        return Config()
+    script = tmp_path / "check.py"
+    script.write_text(body)
+    return Config(merge=MergeCfg(checks=(f"{sys.executable} {script}",)))
+
+
+def three_approved(con, repo, contents=("x\n", "x\n", "x\n")):
+    for name, content in zip("abc", contents, strict=True):
+        phase(con, name, touches=(f"{name}.txt",))
+        approved(con, repo, f"g-{name}", name, f"{name}.txt", content)
+    integration(repo)
+
+
+def test_batch_merges_everything_with_one_run_of_the_checks(con, repo, tmp_path):
+    three_approved(con, repo)
+    runs = tmp_path / "runs"
+    cfg = batch_cfg(tmp_path, f"open(r'{runs}', 'a').write('x')\n")
+    r = merge_batch(con, repo, cfg, ["a", "b", "c"])
+    assert r == {"merged": ["a", "b", "c"], "returned": [], "skipped": []}
+    assert runs.read_text() == "x"  # once, on the combined result
+    assert [core.phase_status(con, x) for x in "abc"] == ["MERGED"] * 3
+    git(repo, "fetch", "-q", "origin", "integ")
+    assert git(repo, "rev-parse", "HEAD") == git(repo, "rev-parse", "origin/integ")
+
+
+def test_batch_finds_the_phase_that_breaks_the_result_and_merges_the_rest(con, repo, tmp_path):
+    three_approved(con, repo, ("x\n", "QUEBRA\n", "x\n"))
+    body = (
+        "import pathlib, sys\n"
+        "bad = [p.name for p in pathlib.Path('.').glob('*.txt') if 'QUEBRA' in p.read_text()]\n"
+        "print('broken by', bad)\nsys.exit(1 if bad else 0)\n"
+    )
+    r = merge_batch(con, repo, batch_cfg(tmp_path, body), ["a", "b", "c"])
+    assert r["merged"] == ["a", "c"] and r["skipped"] == []
+    (back,) = r["returned"]
+    assert back["phase"] == "b"
+    assert [core.phase_status(con, x) for x in "abc"] == ["MERGED", "CHANGES_REQUESTED", "MERGED"]
+    message = core.inbox(con, "g-b", T0)[-1]  # after the approval it had not acknowledged
+    assert message["review"] == back["review"] and "broken by ['b.txt']" in message["notes"]
+    assert not (repo / "b.txt").exists() and (repo / "c.txt").exists()
+
+
+def test_batch_does_not_blame_a_phase_for_a_base_that_already_fails(con, repo, tmp_path):
+    three_approved(con, repo)
+    before = git(repo, "rev-parse", "HEAD")
+    with pytest.raises(BifrostError) as e:
+        merge_batch(con, repo, batch_cfg(tmp_path, "raise SystemExit(2)\n"), ["a", "b", "c"])
+    assert e.value.code == "MERGE_CHECK_FAILED"
+    assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3
+    assert git(repo, "rev-parse", "HEAD") == before and git(repo, "status", "--porcelain") == ""
+
+
+def test_batch_returns_a_conflict_and_leaves_out_what_was_stacked_on_it(con, repo, tmp_path):
+    phase(con, "a", touches=("a.txt",))
+    stacked(con, "b", "a", touches=("b.txt",))
+    phase(con, "c", touches=("c.txt",))
+    approved(con, repo, "g-a", "a", "a.txt", "da fase\n")
+    wt_b, _ = started(con, repo, "g-b", "b")
+    commit_file(wt_b, "b.txt")
+    r = core.request_review(con, wt_b, "g-b", "resumo", "ok", now=T0)
+    core.claim_review(con, "c1", r["review"], T0)
+    core.submit_review(con, repo, "c1", r["review"], "approved", now=T0)
+    approved(con, repo, "g-c", "c", "c.txt")
+    integration(repo)
+    commit_file(repo, "a.txt", "de outra pessoa\n")  # the base moved under `a`
+    git(repo, "push", "-q", "origin", "integ")
+    r = merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
+    assert r["merged"] == ["c"]
+    assert [x["phase"] for x in r["returned"]] == ["a"]
+    assert r["skipped"] == [{"phase": "b", "reason": "stacked on a, left out"}]
+    assert [core.phase_status(con, x) for x in "abc"] == [
+        "CHANGES_REQUESTED", "APPROVED", "MERGED",
+    ]  # fmt: skip
+
+
+def test_the_queue_puts_a_parent_before_the_phase_stacked_on_it(
+    con, repo, tmp_path, capsys, monkeypatch
+):
+    phase(con, "z", touches=("z.txt",))
+    core.upsert_phase(
+        con, "b", plan="t", phase="b", slug="b", title="B", instructions="x", base_branch="integ",
+        touches=("b.txt",), stack_on="z", priority=1,
+    )  # fmt: skip
+    approved(con, repo, "g-z", "z", "z.txt")
+    approved(con, repo, "g-b", "b", "b.txt")
+    integration(repo)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr(cli.owner, "ask_terminal", lambda _q: True)
+    db = tmp_path / "estado" / "state.db"
+    code, out = run(repo, db, capsys, "merge", "--queue", "--batch")
+    assert code == 0 and out == {"merged": ["z", "b"], "returned": [], "skipped": []}

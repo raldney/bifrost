@@ -6,6 +6,12 @@ the phase's worktree; `git merge --no-ff` of that exact sha into the PHASE's `ba
 in the database) in the integration checkout (`[merge].worktree`, or `repo`); push with 3 attempts;
 the phase is marked MERGED only after git proves the sha is an ancestor of the remote base; then
 `[merge].after` hooks run. The owner's confirmation (TTY + typing the id) is the caller's job.
+
+`merge_batch` (`bifrost merge --queue --batch`) merges several approved phases locally, runs
+`[merge].checks` ONCE on the combined result, in the integration checkout, and pushes once. Phases
+that pass alone can break each other; this is where that shows. When the combined result fails,
+the first phase whose arrival breaks it is found by bisection, left out and handed back to its
+author, and the rest is tried again.
 """
 
 import os
@@ -152,21 +158,34 @@ def merge_phase(
             + returned,
             code="MERGE_CONFLICT",
         )
+    _push(integration_checkout, base)
+    _finish(con, cfg, integration_checkout, f, r)
+    return {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
+
+
+def _push(integration_checkout: Path, base: str) -> None:
+    git = core._git
     error = ""
     for _ in range(PUSH_ATTEMPTS):
         p = git(integration_checkout, "push", "-q", "origin", base, check=False)
         if p.returncode == 0:
-            error = ""
-            break
+            return
         error = (p.stderr or p.stdout).strip()
         git(integration_checkout, "fetch", "-q", "origin", base, check=False)
         git(integration_checkout, "merge", "--no-edit", "-q", f"origin/{base}", check=False)
-    if error:
-        raise BifrostError(
-            f"push of {base} failed {PUSH_ATTEMPTS} times: {error}\nthe merge commit is local in "
-            f"{integration_checkout}; push it by hand and run `bifrost merge` again",
-            code="MERGE_PUSH_FAILED",
-        )
+    raise BifrostError(
+        f"push of {base} failed {PUSH_ATTEMPTS} times: {error}\nthe merge commit is local in "
+        f"{integration_checkout}; push it by hand and run `bifrost merge` again",
+        code="MERGE_PUSH_FAILED",
+    )
+
+
+def _finish(
+    con: sqlite3.Connection, cfg: Config, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row
+) -> None:
+    """After the push: git proves the sha is in the remote base, the phase becomes MERGED and
+    the `[merge].after` hooks run."""
+    phase_id, base, sha, branch = f["id"], f["base_branch"], r["head_sha"], f["branch"]
     core._verify_merge(integration_checkout, base, sha, fetch=True)
     with core.transaction(con):
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
@@ -189,4 +208,136 @@ def merge_phase(
             raise _failure(
                 "MERGE_HOOK_FAILED", cmd, res, integration_checkout
             )  # the phase is already MERGED
-    return {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
+
+
+# ── batch ────────────────────────────────────────────────────────────────────────────────────
+
+Item = tuple[sqlite3.Row, sqlite3.Row]  # (phase, approved review)
+
+
+def _message(f: sqlite3.Row) -> str:
+    return f"merge: {f['phase']} {f['title']} ({f['branch']} -> {f['base_branch']})"
+
+
+def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, list[str]]]:
+    """Puts the checkout back at `start` and merges each item in order. Returns the items that
+    did not merge, each with its conflicting files; their merges are aborted, the others stay."""
+    git = core._git
+    git(checkout, "reset", "-q", "--hard", start)
+    failed: list[tuple[Item, list[str]]] = []
+    for f, r in items:
+        m = git(checkout, "merge", "--no-ff", "-q", "-m", _message(f), r["head_sha"], check=False)
+        if m.returncode == 0:
+            continue
+        unmerged = git(checkout, "diff", "--name-only", "--diff-filter=U", "-z", check=False).stdout
+        git(checkout, "merge", "--abort", check=False)
+        failed.append(((f, r), [a for a in unmerged.split("\0") if a]))
+    return failed
+
+
+def _combined_failure(
+    checkout: Path, cfg: Config
+) -> tuple[str, subprocess.CompletedProcess[str]] | None:
+    """The first `[merge].checks` command that fails on what the checkout holds now, or None."""
+    for cmd in cfg.merge.checks:
+        res = _run_command(cmd, checkout / cfg.merge.cwd)
+        if res.returncode != 0:
+            return cmd, res
+    return None
+
+
+def _culprit(checkout: Path, cfg: Config, start: str, items: list[Item]) -> Item:
+    """All of `items` together fail the checks and the base alone passes: the first item whose
+    arrival breaks the result, found by halving (about log2(n) runs of the checks)."""
+    low, high = 1, len(items)  # the shortest failing prefix has `low`..`high` items
+    while low < high:
+        middle = (low + high) // 2
+        _pile(checkout, start, items[:middle])
+        if _combined_failure(checkout, cfg) is None:
+            low = middle + 1
+        else:
+            high = middle
+    return items[low - 1]
+
+
+def _without(items: list[Item], gone: str, skipped: list[dict[str, str]]) -> list[Item]:
+    """`items` minus the phase `gone` and every phase stacked on it (their branches carry its
+    commits); those are listed in `skipped` and stay APPROVED."""
+    out = {gone}
+    for f, _ in items:  # parents come first, so one pass reaches the whole stack
+        if f["stack_on"] in out and f["id"] not in out:
+            out.add(f["id"])
+            skipped.append({"phase": f["id"], "reason": f"stacked on {f['stack_on']}, left out"})
+    return [(f, r) for f, r in items if f["id"] not in out]
+
+
+def _batch_base(
+    con: sqlite3.Connection, repo: Path, cfg: Config, base: str, items: list[Item]
+) -> dict[str, Any]:
+    checkout = _integration(repo, cfg, base)
+    git = core._git
+    git(checkout, "fetch", "-q", "origin", base, check=False)
+    git(checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
+    start = git(checkout, "rev-parse", "HEAD").stdout.strip()
+    returned: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    base_checked = False
+    while items:
+        conflicts = _pile(checkout, start, items)
+        if conflicts:
+            for (f, r), files in conflicts:
+                if (f, r) not in items:
+                    continue  # stacked on one that just left: it conflicts only because of that
+                review = core.return_for_conflict(con, f["id"], r["id"], files)
+                returned.append({"phase": f["id"], "reason": "merge conflict", "review": review})
+                items = _without(items, f["id"], skipped)
+            continue  # pile again without them
+        failure = _combined_failure(checkout, cfg)
+        if failure is None:
+            break
+        if not base_checked:  # do not blame a phase for a base that was already broken
+            _pile(checkout, start, [])
+            if (broken := _combined_failure(checkout, cfg)) is not None:
+                raise _failure("MERGE_CHECK_FAILED", broken[0], broken[1], checkout / cfg.merge.cwd)
+            base_checked = True
+        f, r = _culprit(checkout, cfg, start, items)
+        cmd, res = failure
+        tail = "\n".join((res.stdout + res.stderr).strip().splitlines()[-15:])
+        finding = {
+            "file": "(merge)", "line": 0, "severity": "BLOCKER",
+            "problem": f"`{cmd}` fails once this phase is merged with the others approved",
+            "expected": f"merge origin/{base} into the branch after the others land, fix, commit "
+            "and request review again",
+        }  # fmt: skip
+        review = core.return_to_author(
+            con, f["id"], r["id"], [finding],
+            f"$ {cmd}  (exit {res.returncode})\n{tail}", reason="batch_check_failed",
+        )  # fmt: skip
+        returned.append({"phase": f["id"], "reason": f"`{cmd}` failed", "review": review})
+        items = _without(items, f["id"], skipped)
+    if not items:
+        git(checkout, "reset", "-q", "--hard", start)
+        return {"merged": [], "returned": returned, "skipped": skipped}
+    _push(checkout, base)
+    for f, r in items:
+        _finish(con, cfg, checkout, f, r)
+    return {"merged": [f["id"] for f, _ in items], "returned": returned, "skipped": skipped}
+
+
+def merge_batch(
+    con: sqlite3.Connection, repo: Path, cfg: Config, phase_ids: list[str]
+) -> dict[str, Any]:
+    """Merges the approved phases `phase_ids` (parents before the phases stacked on them) as one
+    batch per base branch. Returns `merged`, `returned` (handed back to the author: a conflict,
+    or the phase that breaks the combined result) and `skipped` (stacked on one that left).
+
+    The integration checkout is reset to where it started between attempts; `_integration`
+    already refused a checkout with uncommitted changes, so only this run's merges are undone."""
+    together = frozenset(phase_ids)
+    items = [prepare(con, repo, p, together=together) for p in phase_ids]
+    result: dict[str, Any] = {"merged": [], "returned": [], "skipped": []}
+    for base in dict.fromkeys(f["base_branch"] for f, _ in items):
+        part = _batch_base(con, repo, cfg, base, [x for x in items if x[0]["base_branch"] == base])
+        for key, value in part.items():
+            result[key] += value
+    return result
