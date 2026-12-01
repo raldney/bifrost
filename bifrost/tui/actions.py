@@ -62,9 +62,14 @@ class Preview:
     command: str
 
 
-def claim(db: Path, agent: str, review: int, *, opener: Opener = core.open_db) -> Done:
+def claim(
+    db: Path, agent: str, review: int, *, repo: Path | None = None, opener: Opener = core.open_db
+) -> Done:
+    """With `repo`, the repository's rules about who may review apply (`review_other_family`),
+    as they do in `bifrost claim` and in the MCP tool."""
+    cfg = config_module.load(repo) if repo is not None else None
     with closing(opener(db)) as con:
-        core.claim_review(con, agent, review)
+        core.claim_review(con, agent, review, config=cfg)
     return Done(f"review {review} claimed by {agent}", frozenset({"queue", "reviews"}))
 
 

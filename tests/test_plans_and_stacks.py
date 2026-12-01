@@ -526,3 +526,19 @@ def test_the_tui_reads_a_database_written_before_this_version(con, repo, tmp_pat
     (pending,) = overview.pending_reviews(project, T0)
     assert pending.phase == "a"
     assert [item.id for item in overview.queue(project, T0)] == ["a", "b"]
+
+
+def test_claiming_from_the_tui_follows_the_repository_rules(con, repo, tmp_path):
+    from bifrost.tui import actions
+
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text("review_other_family = true\n")
+    phase(con, "a")
+    wt, _ = started(con, repo, "claude-1", "a")
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "claude-1", "resumo", "ok", now=T0)["review"]
+    db = tmp_path / "estado" / "state.db"
+    with pytest.raises(BifrostError) as e:
+        actions.claim(db, "claude-2", review, repo=repo)
+    assert e.value.code == "REVIEWER_SAME_FAMILY"
+    actions.claim(db, "gemini-1", review, repo=repo)
