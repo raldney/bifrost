@@ -14,7 +14,6 @@ the first phase whose arrival breaks it is found by bisection, left out and hand
 author, and the rest is tried again.
 """
 
-import contextlib
 import os
 import shlex
 import sqlite3
@@ -25,6 +24,7 @@ from typing import Any
 from bifrost import core, env
 from bifrost.config import Config
 from bifrost.errors import BifrostError
+from bifrost.log import log
 
 PUSH_ATTEMPTS = 3
 TIMEOUT_CMD_S = 1800
@@ -346,9 +346,16 @@ def _batch_base(
         # interrupted (Ctrl-C during the checks) or failed: the merges piled so far are local
         # and unchecked, and the next merge would push them along with its own
         git(checkout, "merge", "--abort", check=False)
-        if not (isinstance(stopped, BifrostError) and stopped.code == "MERGE_DIRTY"):
-            with contextlib.suppress(BifrostError):  # `stopped` is the error worth raising
-                _back_to(checkout, start)
+        if isinstance(stopped, BifrostError) and stopped.code == "MERGE_DIRTY":
+            raise  # `_back_to` already did what it could, and its message says what is left
+        try:
+            _back_to(checkout, start)
+        except BifrostError as left:
+            # the checkout could not simply be reset (it has changes): what `left` says about
+            # merges still local must reach the owner along with what stopped the batch
+            log(f"merge --batch: {left}")
+            if isinstance(stopped, BifrostError):
+                raise BifrostError(f"{stopped}\n\n{left}", code=stopped.code) from stopped
         raise
     if not items:
         _back_to(checkout, start)

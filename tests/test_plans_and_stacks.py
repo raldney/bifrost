@@ -880,3 +880,31 @@ def test_the_pending_plan_of_a_phase_that_is_over_is_nobodys_work(con, repo):
     assert [r["plan"] for r in plans.listing(con)["to_review"]] == [kept]
     core.abandon(con, "b", "fora do plano", T0 + 30 * 86400)
     assert plans.listing(con)["to_review"] == []
+
+
+@pytest.mark.parametrize("stopped_by", [KeyboardInterrupt, BifrostError])
+def test_a_stopped_batch_says_when_it_could_not_undo_its_merges(
+    con, repo, tmp_path, monkeypatch, capsys, stopped_by
+):
+    """The batch stops with its merges piled and a file of theirs edited: git will not reset
+    around the edit, so the merges stay, and the owner must hear that they are still local."""
+    from bifrost import merge
+
+    three_approved(con, repo)
+    before = git(repo, "rev-parse", "HEAD")
+
+    def stop(checkout, cfg):
+        (repo / "a.txt").write_text("edited by hand\n")
+        raise stopped_by("o check parou")
+
+    monkeypatch.setattr(merge, "_combined_failure", stop)
+    monkeypatch.delenv("BIFROST_QUIET", raising=False)  # the log is the only voice of a Ctrl-C
+    monkeypatch.delenv("BIFROST_SILENCIO", raising=False)
+    capsys.readouterr()
+    with pytest.raises(stopped_by) as e:
+        merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
+    assert git(repo, "rev-parse", "HEAD") != before  # nothing was undone, nor thrown away
+    assert (repo / "a.txt").read_text() == "edited by hand\n"
+    assert "NOT pushed" in capsys.readouterr().err
+    if stopped_by is BifrostError:
+        assert "o check parou" in str(e.value) and "NOT pushed" in str(e.value)
