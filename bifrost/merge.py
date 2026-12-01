@@ -293,17 +293,22 @@ def _without(items: list[Item], gone: str, skipped: list[dict[str, str]]) -> lis
 
 
 def _batch_base(
-    con: sqlite3.Connection, repo: Path, cfg: Config, base: str, items: list[Item]
-) -> dict[str, Any]:
+    con: sqlite3.Connection,
+    repo: Path,
+    cfg: Config,
+    base: str,
+    items: list[Item],
+    result: dict[str, list[Any]],
+) -> None:
+    """The batch of one base branch. What happens is added to `result` as it happens, so an
+    error raised halfway leaves there what was already returned to an author."""
     checkout = _integration(repo, cfg, base)
     git = core._git
     git(checkout, "fetch", "-q", "origin", base, check=False)
     git(checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
     start = git(checkout, "rev-parse", "HEAD").stdout.strip()
-    returned: list[dict[str, Any]] = []
-    skipped: list[dict[str, str]] = []
     try:
-        items = _settle(con, cfg, checkout, start, items, returned, skipped)
+        items = _settle(con, cfg, checkout, start, items, result["returned"], result["skipped"])
     except BaseException:
         # interrupted (Ctrl-C during the checks) or failed: the merges piled so far are local
         # and unchecked, and the next merge would push them along with its own
@@ -312,20 +317,17 @@ def _batch_base(
         raise
     if not items:
         git(checkout, "reset", "-q", "--hard", start)
-        return {"merged": [], "returned": returned, "skipped": skipped, "failed": []}
+        return
     _push(checkout, base)
     # everything is in the remote base now: one phase's failure must not leave the others
     # APPROVED, so each is settled on its own and what went wrong is reported, not raised
-    merged: list[str] = []
-    failed: list[dict[str, str]] = []
     for f, r in items:
         try:
             _mark_merged(con, checkout, f, r)
-            merged.append(f["id"])
+            result["merged"].append(f["id"])
             _after_hooks(cfg, checkout, f, r)
         except BifrostError as e:
-            failed.append({"phase": f["id"], "code": e.code, "reason": str(e)})
-    return {"merged": merged, "returned": returned, "skipped": skipped, "failed": failed}
+            result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
 
 
 def _settle(
@@ -386,13 +388,27 @@ def merge_batch(
     `failed` (pushed, but its proof in git or one of its `[merge].after` hooks failed; a phase
     whose hook failed is in `merged` too).
 
+    An error that stops one base (a dirty checkout, a base that fails the checks alone, a push
+    refused) is raised only while nothing happened yet. Once a phase was merged or returned, the
+    result is what the owner needs: the phases of that base are listed in `failed` with the
+    error and stay APPROVED, and the other bases still run.
+
     The integration checkout is reset to where it started between attempts; `_integration`
     already refused a checkout with uncommitted changes, so only this run's merges are undone."""
     together = frozenset(phase_ids)
     items = [prepare(con, repo, p, together=together) for p in phase_ids]
-    result: dict[str, Any] = {"merged": [], "returned": [], "skipped": [], "failed": []}
+    result: dict[str, list[Any]] = {"merged": [], "returned": [], "skipped": [], "failed": []}
     for base in dict.fromkeys(f["base_branch"] for f, _ in items):
-        part = _batch_base(con, repo, cfg, base, [x for x in items if x[0]["base_branch"] == base])
-        for key, value in part.items():
-            result[key] += value
+        mine = [x for x in items if x[0]["base_branch"] == base]
+        try:
+            _batch_base(con, repo, cfg, base, mine, result)
+        except BifrostError as e:
+            if not (result["merged"] or result["returned"]):
+                raise
+            settled = {x["phase"] for key in ("returned", "skipped") for x in result[key]}
+            result["failed"] += [
+                {"phase": f["id"], "code": e.code, "reason": str(e)}
+                for f, _ in mine
+                if f["id"] not in settled
+            ]
     return result

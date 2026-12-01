@@ -730,3 +730,46 @@ def test_the_owner_is_told_when_a_scope_request_reaches_a_running_phase(con, rep
     shared = Config(shared_paths=("b.txt",))
     again = requests.request_scope(con, "g2", "b", ["b.txt"], "preciso")["request"]
     assert "contested_with" not in requests.decide(con, again, grant=True, config=shared, now=T0)
+
+
+def test_a_batch_that_stops_after_returning_a_phase_still_says_what_it_did(
+    con, repo, tmp_path, monkeypatch
+):
+    from bifrost import merge
+
+    three_approved(con, repo, ("x\n", "QUEBRA\n", "x\n"))
+    body = (
+        "import pathlib, sys\n"
+        "bad = [p.name for p in pathlib.Path('.').glob('*.txt') if 'QUEBRA' in p.read_text()]\n"
+        "sys.exit(1 if bad else 0)\n"
+    )
+
+    def refused(checkout, base):
+        raise BifrostError("push refused", code="MERGE_PUSH_FAILED")
+
+    monkeypatch.setattr(merge, "_push", refused)
+    r = merge_batch(con, repo, batch_cfg(tmp_path, body), ["a", "b", "c"])
+    assert [x["phase"] for x in r["returned"]] == ["b"] and r["merged"] == []
+    assert [(x["phase"], x["code"]) for x in r["failed"]] == [
+        ("a", "MERGE_PUSH_FAILED"),
+        ("c", "MERGE_PUSH_FAILED"),
+    ]
+    assert [core.phase_status(con, x) for x in "abc"] == [
+        "APPROVED",
+        "CHANGES_REQUESTED",
+        "APPROVED",
+    ]
+
+
+def test_a_batch_that_fails_before_anything_happened_raises(con, repo, tmp_path, monkeypatch):
+    from bifrost import merge
+
+    three_approved(con, repo)
+
+    def refused(checkout, base):
+        raise BifrostError("push refused", code="MERGE_PUSH_FAILED")
+
+    monkeypatch.setattr(merge, "_push", refused)
+    with pytest.raises(BifrostError) as e:
+        merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
+    assert e.value.code == "MERGE_PUSH_FAILED"
