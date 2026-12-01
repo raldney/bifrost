@@ -617,9 +617,9 @@ def _register_plans(server: MCPServer) -> None:
         """Verdict on another agent's plan: `approved`, or `changes_requested` with `notes` saying
         what must change. Judge the approach and the scope, not the wording."""
         with _state() as (con, repo, agent):
-            return plans.decide(
-                con, agent, plan_id, verdict, notes=notes, config=config.load_or_default(repo)
-            )
+            # a config that cannot be read refuses the verdict: its defaults would let an agent
+            # approve what `plan_reviewer = "owner"` keeps for the owner
+            return plans.decide(con, agent, plan_id, verdict, notes=notes, config=config.load(repo))
 
 
 def _register_memory(server: MCPServer) -> None:

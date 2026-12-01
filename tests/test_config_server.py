@@ -97,6 +97,27 @@ def test_mcp_invalid_config_is_clear_error_in_tools_that_use_it(repo, tmp_path):
     assert status.is_error is False
 
 
+def test_mcp_review_plan_is_refused_while_the_config_cannot_be_read(repo, tmp_path):
+    """The defaults of a broken config would hand the owner's verdict to any agent."""
+    from bifrost import plans
+
+    db = _seed(repo, tmp_path, phase_dict("a"))
+    con = core.open_db(db)
+    core.start_phase(con, repo, "g1", "a")
+    sent = plans.submit(con, "g1", "a", "plano")["plan"]
+    con.close()
+    _config(repo, 'plan_reviewer = "owner"\nmax_agents = 0\n')
+
+    async def runbook(s):
+        return await s.call_tool("review_plan", {"plan_id": sent, "verdict": "approved"})
+
+    answer = run_session(repo, db, "c1", runbook)
+    assert answer.is_error is True and "config.toml" in answer.content[0].text
+    con = core.open_db(db)
+    assert core.plan_state(con, "a") == "pending"
+    con.close()
+
+
 # ── CLI: invalid config only breaks whoever uses it ───────────────────────────────────────────────
 
 
