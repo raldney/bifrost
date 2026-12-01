@@ -560,8 +560,10 @@ verify = ["uv run pytest -q"]
 1. **`list_pending`** shows reviews waiting, with summary, files and stat (never the whole diff: use
    `git diff`).
 2. **`claim_review(review_id)`** claims atomically. Refused for the phase's author.
-3. Reviews the branch (`git diff <compare_with>...<head_sha>`, tests, scope). `compare_with` is the base,
-   or the parent's branch for a phase stacked on one not merged yet. The claim lasts 2 h.
+3. Reviews the branch (`git diff origin/<compare_with>...<head_sha>`, tests, scope). `compare_with` is a
+   branch name: the base, or the parent's branch for a phase stacked on one not merged yet (that one may
+   exist only locally: then without `origin/`). It is what `files` and `stat` were measured against. The
+   claim lasts 2 h.
 4. **`submit_review(review_id, verdict, notes, findings)`**:
    - `changes_requested` needs `findings`, each with `file`, `line`, `problem`, `expected` and an optional
      `severity` (`BLOCKER`, `MAJOR`, `MINOR`; without it, a `"BLOCKER: ..."` prefix in `problem`

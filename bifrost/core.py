@@ -1291,9 +1291,11 @@ def plan_state(con: sqlite3.Connection, phase_id: str) -> str | None:
 
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
     """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only.
-    `compare_with` is the branch `files` and `stat` were measured against, the one to diff the
+    `compare_with` names the branch `files` and `stat` were measured against, the one to diff the
     head with: the base, or the parent's branch for a phase stacked on one not merged yet (then
-    `stacked_on` names the parent). Against the base, such a diff would show the parent's work."""
+    `stacked_on` names the parent). Against the base, such a diff would show the parent's work.
+    It is a name, not a ref: `request_review` resolved the base as `origin/<name>` first and the
+    parent's branch as the local one first (`_base_ref`, `_stack_ref`)."""
     now = _now(now)
     lines = con.execute(
         """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
