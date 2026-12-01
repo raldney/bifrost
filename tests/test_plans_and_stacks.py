@@ -865,3 +865,18 @@ def test_a_database_written_before_the_answers_were_told_is_migrated(tmp_path):
     old.close()
     con = core.open_db(path)
     assert "acked" in {r["name"] for r in con.execute("PRAGMA table_info(requests)")}
+
+
+def test_the_pending_plan_of_a_phase_that_is_over_is_nobodys_work(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    phase(con, "b", touches=("b.txt",))
+    started(con, repo, "claude-1", "a")
+    started(con, repo, "claude-2", "b")
+    plans.submit(con, "claude-1", "a", "plano", T0)
+    kept = plans.submit(con, "claude-2", "b", "plano", T0)["plan"]
+    con.execute("UPDATE phases SET merged_sha='x' WHERE id='a'")
+    queue = core.ready_work(con, "gemini-1", T0, config=PLAN)["queue"]
+    assert [q["plan"] for q in queue if q["action"] == "review_plan"] == [kept]
+    assert [r["plan"] for r in plans.listing(con)["to_review"]] == [kept]
+    core.abandon(con, "b", "fora do plano", T0 + 30 * 86400)
+    assert plans.listing(con)["to_review"] == []

@@ -84,9 +84,8 @@ def listing(
     newest = con.execute(
         "SELECT * FROM plans WHERE id IN (SELECT MAX(id) FROM plans GROUP BY phase_id) ORDER BY id"
     ).fetchall()
-    pending = [r for r in newest if r["status"] == "pending"]
     if agent is None:
-        return {"to_review": [_row(r) for r in pending]}
+        return {"to_review": [_row(r) for r in core.pending_plans(con)]}
     cfg = core._cfg(config)
     holders = core.plan_holders(con)
     # the plan belongs to the phase: whoever holds it now reads it, the one who lost it does not

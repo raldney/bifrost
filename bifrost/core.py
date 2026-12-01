@@ -709,6 +709,16 @@ def plan_holders(con: sqlite3.Connection) -> dict[str, str | None]:
     return {r["id"]: r["claimed_by"] for r in rows}
 
 
+def pending_plans(con: sqlite3.Connection) -> list[sqlite3.Row]:
+    """The newest plan of each phase, while it waits for a verdict and the phase is still to be
+    done: the plan of a phase already merged or dropped has nothing left to decide."""
+    return con.execute(
+        "SELECT * FROM plans WHERE id IN (SELECT MAX(id) FROM plans GROUP BY phase_id)"
+        " AND status='pending' AND phase_id IN"
+        " (SELECT id FROM phases WHERE merged_sha IS NULL AND dropped_at IS NULL) ORDER BY id"
+    ).fetchall()
+
+
 def reviewable_plans(con: sqlite3.Connection, agent: str, cfg: Config) -> list[sqlite3.Row]:
     """The pending plans `agent` may decide: none when the owner decides them
     (`plan_reviewer = "owner"`), never its own nor that of a phase it holds (taken over) and,
@@ -716,10 +726,7 @@ def reviewable_plans(con: sqlite3.Connection, agent: str, cfg: Config) -> list[s
     counts."""
     if cfg.plan_reviewer != "agent":
         return []
-    pending = con.execute(
-        "SELECT * FROM plans WHERE id IN (SELECT MAX(id) FROM plans GROUP BY phase_id)"
-        " AND status='pending' ORDER BY id"
-    ).fetchall()
+    pending = pending_plans(con)
     holders = plan_holders(con)
     family = agent_family(agent) if cfg.review_other_family else None
 
