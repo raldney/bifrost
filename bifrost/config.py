@@ -136,6 +136,8 @@ class Config:
     docs: DocsCfg = DocsCfg()
     # `[phase_env]`: extra variables `start_phase` hands to the agent; `{agent}` is its id
     phase_env: dict[str, str] = field(default_factory=dict[str, str])
+    max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
+    max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -163,6 +165,12 @@ class Config:
 def _integer(key: str, value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"'{key}' must be an integer >= 1, got {value!r}")
+    return value
+
+
+def _count(key: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"'{key}' must be an integer >= 0 (0 = off), got {value!r}")
     return value
 
 
@@ -375,6 +383,8 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "sync": _sync,
     "docs": _docs,
     "phase_env": _phase_env,
+    "max_changed_files": _count,
+    "max_changed_lines": _count,
 }
 
 

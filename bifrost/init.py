@@ -58,6 +58,8 @@ _DESCRIPTIONS: dict[str, str] = {
         "Extra environment variables `start_phase` returns to the agent, besides BIFROST_AGENT: "
         "a table of NAME = value, where {agent} becomes the agent's id. Absent = none."
     ),
+    "max_changed_files": "A review with more changed files than this is refused (0 = no limit).",
+    "max_changed_lines": "The same for added + removed lines (0 = no limit).",
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "

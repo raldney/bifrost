@@ -742,6 +742,29 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
         )
 
 
+def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
+    """Refuses a review above `max_changed_files` or `max_changed_lines`: a diff nobody can read
+    gets approved without being read. The way out is to split the phase."""
+    if cfg.max_changed_files and len(files) > cfg.max_changed_files:
+        raise BifrostError(
+            f"{len(files)} changed files, the limit is {cfg.max_changed_files} "
+            "(max_changed_files): split the phase into smaller ones",
+            code="REVIEW_TOO_LARGE",
+        )
+    if not cfg.max_changed_lines:
+        return
+    lines = 0
+    for row in _git(cwd, "diff", "--numstat", f"{ref}...HEAD").stdout.splitlines():
+        added, removed, *_ = row.split("\t")
+        lines += sum(int(n) for n in (added, removed) if n.isdigit())  # "-" marks a binary file
+    if lines > cfg.max_changed_lines:
+        raise BifrostError(
+            f"{lines} changed lines, the limit is {cfg.max_changed_lines} "
+            "(max_changed_lines): split the phase into smaller ones",
+            code="REVIEW_TOO_LARGE",
+        )
+
+
 def _run_checks(base: Path, commands: list[str], timeout_s: int) -> list[dict[str, Any]]:
     """Runs each command as it is and returns what was seen: command, exit code, seconds and the
     tail of the output. Refuses if any fails."""
@@ -904,6 +927,7 @@ def request_review(
         a for a in output.split("\0") if a
     ]  # -z: no quoting and no splitting on spaces/accents
     _check_scope(f, files, cfg)
+    _check_size(cwd, ref, files, cfg)
     if cfg.review_gate is not None:
         _run_gate(cwd, files, cfg.review_gate)
     evidence = _evidence(cwd, ref, f, cfg)

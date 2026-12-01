@@ -79,6 +79,23 @@ def test_a_request_with_nothing_to_report_has_no_evidence(con, repo):
     assert "evidence" not in r and core.list_pending(con, T0)[0]["evidence"] == {}
 
 
+# ── size limits ──────────────────────────────────────────────────────────────────────────────
+
+
+def test_too_many_files_or_lines_refuse_the_review(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt", "1\n2\n3\n")
+    commit_file(wt, "b.txt", "1\n")
+    with pytest.raises(BifrostError, match="2 changed files") as e:
+        core.request_review(con, wt, "g1", "r", "ok", now=T0, config=Config(max_changed_files=1))
+    assert e.value.code == "REVIEW_TOO_LARGE"
+    with pytest.raises(BifrostError, match="4 changed lines"):
+        core.request_review(con, wt, "g1", "r", "ok", now=T0, config=Config(max_changed_lines=3))
+    cfg = Config(max_changed_files=2, max_changed_lines=4)
+    assert core.request_review(con, wt, "g1", "r", "ok", now=T0, config=cfg)["commits"] == 2
+
+
 # ── config and units ─────────────────────────────────────────────────────────────────────────
 
 
