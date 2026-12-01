@@ -644,3 +644,20 @@ def test_a_wait_for_reviews_skips_what_the_agent_cannot_claim(con, repo):
     assert core.claimable_reviews(con, "claude-2", T0) == []  # its own phase
     assert core.claimable_reviews(con, "claude-3", T0, config=family) == []  # the same family
     assert [r["phase"] for r in core.claimable_reviews(con, core.OWNER, T0)] == ["h", "a"]
+
+
+def test_a_pending_plan_shows_up_in_the_queue_of_who_may_decide_it(con, repo):
+    phase(con, "a")
+    started(con, repo, "claude-1", "a")
+    sent = plans.submit(con, "claude-1", "a", "plano", T0)["plan"]
+
+    def to_decide(agent, cfg=PLAN):
+        queue = core.ready_work(con, agent, T0, config=cfg)["queue"]
+        return [(q["plan"], q["phase"]) for q in queue if q["action"] == "review_plan"]
+
+    assert to_decide("gemini-1") == [(sent, "a")]
+    assert to_decide("claude-1") == []  # the author
+    assert to_decide("claude-2", Config(plan_review=True, review_other_family=True)) == []
+    assert to_decide("gemini-1", Config(plan_review=True, plan_reviewer="owner")) == []
+    plans.decide(con, "gemini-1", sent, "approved", config=PLAN)
+    assert to_decide("gemini-1") == []

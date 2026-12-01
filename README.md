@@ -725,7 +725,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **An agent needs a decision only you can make:** it calls `ask_owner`. The phase shows `needs_answer` in
   `bifrost status` and stops counting as stalled; reply with `bifrost requests answer <id> --answer "..."`.
 - **A plan before the code:** with `plan_review`, the agent's queue starts with `submit_plan`. Another agent
-  approves or returns it with `review_plan` (or you do, with `bifrost plan-review approve <id>` /
+  finds it in its own queue as `review_plan` and approves or returns it with `review_plan` (or you do, with `bifrost plan-review approve <id>` /
   `return <id> --notes "..."`; `plan_reviewer = "owner"` makes that the only way). `request_review` answers
   `PLAN_NOT_APPROVED` until then. An approved plan is final and stays with the phase if another agent takes
   it over.

@@ -89,8 +89,7 @@ def listing(
         return {"to_review": [_row(r) for r in pending]}
     cfg = core._cfg(config)
     mine = [_row(r) for r in newest if r["agent"] == agent]
-    open_to_agents = cfg.plan_reviewer == "agent"
-    others = [r for r in pending if open_to_agents and _refusal(agent, r, cfg) is None]
+    others = core.reviewable_plans(con, agent, cfg)
     return {"mine": mine, "to_review": [_row(r) for r in others]}
 
 

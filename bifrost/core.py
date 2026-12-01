@@ -623,7 +623,8 @@ def ready_work(
     renew: bool = True,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase (all
+    """The agent's queue: P1 fix what the reviewer sent back, send or fix a plan that is owed,
+    and decide another agent's pending plan (`review_plan`); P2 start an unblocked phase (all
     dependencies MERGED, no lane or file contention). P2 brings at most one phase per lane and only
     the slots that still fit under the limit of parallel agents. `renew=False` only reads (whoever
     waits from outside must not keep another agent's phases alive)."""
@@ -655,6 +656,11 @@ def ready_work(
                 {"priority": 2, "action": action, "phase": f["id"], "title": f["title"]}
             )
             lanes[f["id"]] = f["lane"]
+    p1 += [
+        {"priority": 1, "action": "review_plan", "plan": r["id"], "phase": r["phase_id"],
+         "author": r["agent"]}
+        for r in reviewable_plans(con, agent, cfg)
+    ]  # fmt: skip
     slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
     merged = sum(1 for f in board.phases if f["merged_sha"])
@@ -665,6 +671,24 @@ def ready_work(
         "active": [f["id"] for f in board.active],
         "merged": f"{merged}/{len(board.phases)}",
     }
+
+
+def reviewable_plans(con: sqlite3.Connection, agent: str, cfg: Config) -> list[sqlite3.Row]:
+    """The pending plans `agent` may decide: none when the owner decides them
+    (`plan_reviewer = "owner"`), never its own and, under `review_other_family`, not those of
+    its family. Only the newest plan of each phase counts."""
+    if cfg.plan_reviewer != "agent":
+        return []
+    pending = con.execute(
+        "SELECT * FROM plans WHERE id IN (SELECT MAX(id) FROM plans GROUP BY phase_id)"
+        " AND status='pending' ORDER BY id"
+    ).fetchall()
+    family = agent_family(agent) if cfg.review_other_family else None
+    return [
+        r
+        for r in pending
+        if r["agent"] != agent and (family is None or family != agent_family(r["agent"]))
+    ]
 
 
 def _plan_work(con: sqlite3.Connection, f: sqlite3.Row, cfg: Config) -> list[dict[str, Any]]:

@@ -43,7 +43,8 @@ INSTRUCTIONS = """Phase coordination between agents.
 Implementer: ready_work -> start_phase (returns worktree, branch and the `touches` scope) ->
 work only inside the scope -> commit -> request_review (summary + tests) -> inbox until the
 verdict arrives -> ack.
-Reviewer: list_pending -> claim_review -> submit_review.
+Reviewer: list_pending -> claim_review -> submit_review. A `review_plan` item in ready_work
+is another agent's plan waiting for your verdict: read it in plans_status, then review_plan.
 No agent merges: the project owner merges and bifrost verifies it in git.
 journal: record a non-obvious trade-off, rejected alternative or pitfall in the private diary
 (never what `git log` already says); recall: search it before deciding again."""
