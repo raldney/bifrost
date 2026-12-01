@@ -690,6 +690,8 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
   `request_scope`. `bifrost requests` lists what is waiting; `bifrost requests grant <id>` widens the phase's
   `touches` at once (write the same paths in the unit, or the next `plan sync` takes them back) or prints a
   unit skeleton for a proposed phase; `decline <id> --answer "..."` says no.
+- **An agent needs a decision only you can make:** it calls `ask_owner`. The phase shows `needs_answer` in
+  `bifrost status` and stops counting as stalled; reply with `bifrost requests answer <id> --answer "..."`.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
@@ -720,6 +722,7 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 | `journal(...)` / `recall(...)` | everyone | Private Second Brain vault (see [9.4](#94-second-brain-bifrost-brain)). |
 | `upsert_phase(...)` | admin (`BIFROST_ADMIN=1`) | Registers or updates a phase; never touches its state. |
 | `propose_phase(title, reason, touches?, found_in?)` · `request_scope(phase_id, files, reason)` · `my_requests` | implementer | Work found outside the phase, or files the phase needs outside `touches`: asked of the owner (`bifrost requests`) instead of worked around. |
+| `ask_owner(phase_id, question)` | implementer | A decision only the owner can make; the answer comes back in `my_requests`. |
 
 Also: the prompt `prime`, and the read-only resources `bifrost://status`, `bifrost://queue` (the queue
 without renewing or claiming) and `bifrost://phase/{phase_id}`. Every answer carries an `warning` when bifrost's
@@ -782,7 +785,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline ID] [--answer T] [--all]` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` · `gc [--dry-run]` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 

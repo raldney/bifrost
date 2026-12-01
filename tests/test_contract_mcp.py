@@ -36,6 +36,7 @@ ESPERADO = {
     "propose_phase": (False, False, False, False),
     "request_scope": (False, False, False, False),
     "my_requests": (True, None, None, False),
+    "ask_owner": (False, False, False, False),
 }
 
 

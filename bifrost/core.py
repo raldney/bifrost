@@ -1407,15 +1407,25 @@ def status(
     now = _now(now)
     cfg = _cfg(config)
     phases: list[dict[str, Any]] = []
+    asking = {
+        r["phase_id"]
+        for r in con.execute(
+            "SELECT DISTINCT phase_id FROM requests WHERE kind='question' AND status='open'"
+        )
+    }
     for f in _phases(con):
         st = phase_status(con, f["id"], now, config=cfg)
         row: dict[str, Any] = {
             "id": f["id"], "status": st, "lane": f["lane"], "agent": f["claimed_by"],
             "branch": f["branch"],
         }  # fmt: skip
+        waiting = f["id"] in asking and st in ACTIVE_STATUSES
         if st == "IN_PROGRESS" and repo is not None:
             row["idle_minutes"] = _idle_minutes(con, repo, f, now)
-            row["stalled"] = row["idle_minutes"] >= cfg.stalled_after_minutes
+            # an agent waiting for the owner's answer is not stuck: the owner is
+            row["stalled"] = not waiting and row["idle_minutes"] >= cfg.stalled_after_minutes
+        if waiting:
+            row["needs_answer"] = True
         phases.append(row)
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {

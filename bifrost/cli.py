@@ -280,7 +280,7 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
 
 
 def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
-    """`bifrost requests [list|grant ID|decline ID]`: what agents asked of the owner."""
+    """`bifrost requests [list|grant ID|decline ID|answer ID]`: what agents asked of the owner."""
     if args.action == "list":
         return requests.listing(con, only_open=not args.all)
     if args.id is None:
@@ -826,7 +826,7 @@ def build_parser() -> argparse.ArgumentParser:
         "requests", help="what agents asked of the owner: proposed phases and wider scopes"
     )
     requests_cmd.add_argument(
-        "action", nargs="?", default="list", choices=("list", "grant", "decline")
+        "action", nargs="?", default="list", choices=("list", "grant", "decline", "answer")
     )
     requests_cmd.add_argument("id", nargs="?", type=int)
     requests_cmd.add_argument("--answer", help="a note the agent reads with the answer")

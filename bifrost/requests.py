@@ -1,7 +1,7 @@
 # pyright: reportPrivateUsage=false
 """What an agent asks of the owner instead of working around a rule.
 
-Two kinds, both stored in `state.db` and answered by the owner from the CLI
+Three kinds, all stored in `state.db` and answered by the owner from the CLI
 (`bifrost requests`):
 
 - `phase`: work the agent found that is outside its phase (a bug next door, a missing step). It
@@ -9,6 +9,8 @@ Two kinds, both stored in `state.db` and answered by the owner from the CLI
   proposal comes back with a unit skeleton for the owner to save; the plan stays the source.
 - `scope`: files outside the phase's `touches` that the phase turned out to need. Granting adds
   them to the phase at once, so the guard and the review accept them.
+- `question`: a decision only the owner can make, asked instead of guessed. While it is open the
+  phase shows `needs_answer` in `bifrost status` and does not count as stalled.
 """
 
 import json
@@ -18,7 +20,7 @@ from typing import Any
 from bifrost import core
 from bifrost.errors import BifrostError
 
-KINDS = ("phase", "scope")
+KINDS = ("phase", "scope", "question")
 
 
 def _row(r: sqlite3.Row) -> dict[str, Any]:
@@ -90,6 +92,25 @@ def request_scope(
     return {"request": request_id, "status": "open"}
 
 
+def ask_owner(
+    con: sqlite3.Connection, agent: str, phase_id: str, question: str, now: float | None = None
+) -> dict[str, Any]:
+    """Asks the owner something about a phase the agent holds. The answer comes back in
+    `my_requests`."""
+    if not question.strip():
+        raise BifrostError("the question is empty", code="REQUEST_DATA_REQUIRED")
+    with core.transaction(con):
+        f = core._phase(con, phase_id)
+        if f["claimed_by"] != agent:
+            raise BifrostError(
+                f"phase '{phase_id}' is reserved for {f['claimed_by']}, not for {agent}",
+                code="PHASE_RESERVED_BY_OTHER_AGENT",
+            )
+        payload = {"question": question.strip()}
+        request_id = _open(con, "question", agent, phase_id, payload, core._now(now))
+    return {"request": request_id, "status": "open"}
+
+
 def listing(
     con: sqlite3.Connection, *, agent: str | None = None, only_open: bool = False
 ) -> list[dict[str, Any]]:
@@ -121,7 +142,8 @@ def decide(
 ) -> dict[str, Any]:
     """The owner's answer. A granted `scope` request widens the phase's `touches` now (write the
     same paths in the unit, or the next `plan sync` takes them back); a granted `phase` proposal
-    returns a unit skeleton to save and sync."""
+    returns a unit skeleton to save and sync. A `question` is neither granted nor declined: it
+    is `answered`, and the answer is required."""
     now = core._now(now)
     with core.transaction(con):
         r = con.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -133,6 +155,13 @@ def decide(
             )
         payload = json.loads(r["payload"])
         status = "granted" if grant else "declined"
+        if r["kind"] == "question":
+            status = "answered"
+            if not answer.strip():
+                raise BifrostError(
+                    f"request {request_id} is a question: answer it with --answer",
+                    code="REQUEST_DATA_REQUIRED",
+                )
         con.execute(
             "UPDATE requests SET status=?, answer=?, decided_at=? WHERE id=?",
             (status, answer.strip(), now, request_id),

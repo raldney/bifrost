@@ -572,9 +572,18 @@ def _register_requests(server: MCPServer) -> None:
         with _state() as (con, _repo, agent):
             return requests.request_scope(con, agent, phase_id, files, reason)
 
+    @server.tool(annotations=_WRITES)
+    def ask_owner(phase_id: str, question: str) -> dict[str, Any]:
+        """A decision about your phase that only the owner can make: ask it instead of guessing.
+        The phase shows as waiting for an answer (not as stalled) until the owner replies; read
+        the answer with `my_requests`."""
+        with _state() as (con, _repo, agent):
+            return requests.ask_owner(con, agent, phase_id, question)
+
     @server.tool(annotations=_READ_ONLY)
     def my_requests() -> dict[str, Any]:
-        """What you asked of the owner (`propose_phase`, `request_scope`) and each answer."""
+        """What you asked of the owner (`propose_phase`, `request_scope`, `ask_owner`) and each
+        answer."""
         with _state() as (con, _repo, agent):
             return {"requests": requests.listing(con, agent=agent)}
 
