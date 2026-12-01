@@ -138,6 +138,30 @@ def test_each_running_phase_gets_its_own_slot_for_ports_and_names(con, repo):
     assert b_again["env"]["PORT"] == "3002"
 
 
+# ── a returned phase nobody comes back for ───────────────────────────────────────────────────
+
+
+def test_returned_phase_expires_only_when_the_repository_sets_a_limit(con, repo):
+    phase(con, "a")
+    wt, _ = started(con, repo, "g1", "a")
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "g1", "r", "ok", now=T0)["review"]
+    core.claim_review(con, "c1", review, T0)
+    finding = {"file": "a.txt", "line": 1, "problem": "p", "expected": "e"}
+    core.submit_review(con, repo, "c1", review, "changes_requested", findings=[finding], now=T0)
+    lease_end = T0 + core.PHASE_LEASE_S
+    cfg = Config(returned_expiry_minutes=30)
+    assert core.phase_status(con, "a", lease_end + 29 * MINUTE, config=cfg) == "CHANGES_REQUESTED"
+    assert core.phase_status(con, "a", lease_end + 31 * MINUTE, config=cfg) == "ABANDONED"
+    assert core.phase_status(con, "a", lease_end + 31 * MINUTE) == "CHANGES_REQUESTED"  # default
+    queue = core.ready_work(con, "g2", lease_end + 31 * MINUTE, config=cfg)["queue"]
+    assert queue == [{"priority": 2, "action": "take_over", "phase": "a", "title": "Fase a"}]
+    # once taken, it is the new agent's phase to fix
+    started(con, repo, "g2", "a", config=cfg, now=lease_end + 31 * MINUTE)
+    fix = core.ready_work(con, "g2", lease_end + 32 * MINUTE, config=cfg)["queue"]
+    assert fix == [{"priority": 1, "action": "fix", "phase": "a", "findings": 1}]
+
+
 # ── stalled phases ───────────────────────────────────────────────────────────────────────────
 
 

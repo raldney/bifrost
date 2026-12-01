@@ -460,6 +460,7 @@ bifrost never ignores one silently.
 | `max_changed_files` · `max_changed_lines` | `0` | A review above either is refused with `REVIEW_TOO_LARGE`: split the phase. `0` = no limit. |
 | `review_other_family` | `false` | `true`: the reviewer must be of another agent family than the author (`claude-2` cannot review `claude-1`; `gemini-1` can). |
 | `stalled_after_minutes` | `120` | A phase in progress with no commit for this long shows `stalled` in `bifrost status`. |
+| `returned_expiry_minutes` | `0` | A returned or blocked phase whose author's claim ran out this long ago becomes `ABANDONED`, so another agent can take it over. `0` = never. |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -984,9 +985,9 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   caveat applies to both: they stop an agent that calls the CLI from a shell with no terminal, not a process that
   already runs as your user. For a real guarantee, run agents in a sandbox without access to
   `~/.local/state/bifrost` and the CLI, or approve from another system user.
-- **No automatic expiry in review or blocked.** A phase `IN_REVIEW`, `CHANGES_REQUESTED` or `BLOCKED` does not
-  expire automatically; today the implementer resolves it with a new `request_review`, or the owner hands it
-  to another agent with `bifrost reassign <phase> <agent>` (allowed outside open/approved reviews).
+- **No expiry by default in review or blocked.** A phase `IN_REVIEW` never expires. `CHANGES_REQUESTED` and
+  `BLOCKED` expire only with `returned_expiry_minutes`; otherwise the implementer resolves it with a new
+  `request_review`, or the owner hands it to another agent with `bifrost reassign <phase> <agent>`.
 - **The owner sets the pace.** `APPROVED` phases keep their agent slot, and merges go one at a time at a
   terminal. There is no merge queue and no batch merge.
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle

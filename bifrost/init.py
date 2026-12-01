@@ -67,6 +67,10 @@ _DESCRIPTIONS: dict[str, str] = {
     "stalled_after_minutes": (
         "A phase in progress with no commit for this long shows as stalled in `bifrost status`."
     ),
+    "returned_expiry_minutes": (
+        "A returned or blocked phase whose author's claim ran out this many minutes ago can be "
+        "taken by another agent (0 = never)."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "

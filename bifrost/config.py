@@ -142,6 +142,9 @@ class Config:
     max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
     review_other_family: bool = False  # the reviewer must be of another agent family
     stalled_after_minutes: int = 120  # a phase in progress with no commit for this long is stalled
+    # a returned or blocked phase whose author's claim ran out this long ago can be taken by
+    # another agent; 0 = never
+    returned_expiry_minutes: int = 0
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -402,6 +405,7 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "max_changed_lines": _count,
     "review_other_family": _flag,
     "stalled_after_minutes": _integer,
+    "returned_expiry_minutes": _count,
 }
 
 

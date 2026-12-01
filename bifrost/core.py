@@ -376,25 +376,37 @@ def _last_review(con: sqlite3.Connection, phase_id: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
-def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> str:
+def phase_status(
+    con: sqlite3.Connection,
+    phase_id: str,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> str:
     """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (approved, waiting for the owner's
     merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
     (taken out of the plan for good by `abandon`; checked after MERGED and before the reviews).
     Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
-    return _status_from(_phase(con, phase_id), _last_review(con, phase_id), _now(now))
+    expiry_s = _cfg(config).returned_expiry_minutes * 60
+    return _status_from(_phase(con, phase_id), _last_review(con, phase_id), _now(now), expiry_s)
 
 
-def _status_from(f: sqlite3.Row, r: sqlite3.Row | None, now: float) -> str:
-    """The status of the phase `f`, given its last review `r` (None: never asked for one)."""
+def _status_from(
+    f: sqlite3.Row, r: sqlite3.Row | None, now: float, returned_expiry_s: float = 0
+) -> str:
+    """The status of the phase `f`, given its last review `r` (None: never asked for one). With
+    `returned_expiry_s`, a returned or blocked phase whose author's claim ran out that long ago is
+    ABANDONED: nobody is coming back for it, so another agent may take it over."""
     if f["merged_sha"]:
         return "MERGED"
     if f["dropped_at"] is not None:
         return "DROPPED"
     if r is not None:
-        if r["verdict"] == "changes_requested":
-            return "CHANGES_REQUESTED"
-        if r["verdict"] == "blocked":
-            return "BLOCKED"
+        if r["verdict"] in ("changes_requested", "blocked"):
+            gone = returned_expiry_s > 0 and (f["lease_until"] or 0) + returned_expiry_s < now
+            if gone:
+                return "ABANDONED"
+            return "CHANGES_REQUESTED" if r["verdict"] == "changes_requested" else "BLOCKED"
         if r["verdict"] == "approved":
             return "APPROVED"
         if r["verdict"] is None:
@@ -442,7 +454,7 @@ class _Board:
         ]
 
 
-def _board(con: sqlite3.Connection, now: float) -> _Board:
+def _board(con: sqlite3.Connection, now: float, cfg: Config | None = None) -> _Board:
     phases = _phases(con)
     last = {
         r["phase_id"]: r
@@ -451,7 +463,8 @@ def _board(con: sqlite3.Connection, now: float) -> _Board:
             " WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY phase_id)"
         )
     }
-    status = {f["id"]: _status_from(f, last.get(f["id"]), now) for f in phases}
+    expiry_s = _cfg(cfg).returned_expiry_minutes * 60
+    status = {f["id"]: _status_from(f, last.get(f["id"]), now, expiry_s) for f in phases}
     waits_on: dict[str, list[str]] = {}
     for r in con.execute("SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY rowid"):
         waits_on.setdefault(r["to_id"], []).append(r["from_id"])
@@ -542,7 +555,8 @@ def ready_work(
     candidates: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}
     waiting: list[dict[str, str]] = []
-    board = _board(con, now)
+    cfg = _cfg(config)
+    board = _board(con, now, cfg)
     for f in board.phases:
         st = board.status[f["id"]]
         if st == "CHANGES_REQUESTED" and f["claimed_by"] == agent:
@@ -592,13 +606,13 @@ def start_phase(
     limit = cfg.max_agents
     with transaction(con):
         f = _phase(con, phase_id)
-        st = phase_status(con, phase_id, now)
+        st = phase_status(con, phase_id, now, config=cfg)
         if st not in ("OPEN", "ABANDONED"):
             raise BifrostError(
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
             )
-        reason = _ineligible_reason(_board(con, now), f, limit)
+        reason = _ineligible_reason(_board(con, now, cfg), f, limit)
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
@@ -1292,7 +1306,7 @@ def status(
     cfg = _cfg(config)
     phases: list[dict[str, Any]] = []
     for f in _phases(con):
-        st = phase_status(con, f["id"], now)
+        st = phase_status(con, f["id"], now, config=cfg)
         row: dict[str, Any] = {
             "id": f["id"], "status": st, "lane": f["lane"], "agent": f["claimed_by"],
             "branch": f["branch"],
