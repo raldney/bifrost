@@ -718,6 +718,9 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **A person reviews the code:** a unit with `review = "human"` is refused to agents (`REVIEW_HUMAN_ONLY`).
   You claim and decide from a terminal: `bifrost claim <review> --agent owner`, then
   `bifrost submit <review> --agent owner --verdict approved`.
+- **The queue is slow and you want to know why:** `bifrost stats` ends with the phases other phases wait
+  for (the one holding most first, with how long ago it was started) and the paths two or more live phases
+  contend for.
 - **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
   the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and

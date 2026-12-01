@@ -347,3 +347,28 @@ def test_only_the_holder_asks_and_the_question_cannot_be_empty(con, repo):
     with pytest.raises(BifrostError) as e:
         requests.ask_owner(con, "g1", "a", " ")
     assert e.value.code == "REQUEST_DATA_REQUIRED"
+
+
+# ── where the queue is held ──────────────────────────────────────────────────────────────────
+
+
+def test_blocking_lists_who_holds_the_queue_and_the_contended_paths(con, repo, tmp_path, capsys):
+    phase(con, "a", touches=("src/api/**",))
+    phase(con, "b", blocked_by=("a",), touches=("src/api/rotas.py",))
+    phase(con, "c", blocked_by=("a",), touches=("docs/**",))
+    phase(con, "d", blocked_by=("c",), touches=("web/**",))
+    started(con, repo, "g1", "a")
+    held = core.blocking(con, T0 + 600)
+    assert held["phases"] == [
+        {"phase": "a", "status": "IN_PROGRESS", "agent": "g1", "blocks": ["b", "c"], "minutes": 10},
+        {"phase": "c", "status": "OPEN", "agent": None, "blocks": ["d"], "minutes": None},
+    ]
+    assert held["paths"] == [
+        {"path": "src/api/**", "phases": ["a", "b"]},
+        {"path": "src/api/rotas.py", "phases": ["a", "b"]},
+    ]
+    assert core.blocking(con, T0, config=Config(shared_paths=("src/api/**",)))["paths"] == []
+    db = tmp_path / "estado" / "state.db"
+    assert cli.main(["--repo", str(repo), "--db", str(db), "stats"]) == 0
+    text = capsys.readouterr().out
+    assert "holding the queue" in text and "-> b, c" in text and "src/api/**: a, b" in text

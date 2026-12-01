@@ -265,7 +265,7 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
         case "reassign":
             return core.reassign(con, args.phase, args.agent)
         case "stats":
-            return _stats(con)
+            return _stats(con, repo)
         case "merge":
             if args.queue:
                 return _merge_queue(con, repo, args)
@@ -301,7 +301,25 @@ def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> A
     return plans.decide(con, core.OWNER, args.id, verdict, notes=args.notes or "", owner=True)
 
 
-def _stats(con: sqlite3.Connection) -> Any:
+def _stats(con: sqlite3.Connection, repo: Path) -> Any:
+    _agent_stats(con)
+    held = core.blocking(con, config=config_module.load_or_default(repo))
+    if held["phases"]:
+        print("\nholding the queue (phase, status, agent, minutes since started -> waiting):")
+    for b in held["phases"]:
+        minutes = "-" if b["minutes"] is None else str(b["minutes"])
+        print(
+            f"  {b['phase']:14} {b['status']:18} {b['agent'] or '-':12} {minutes:>6}"
+            f"  -> {', '.join(b['blocks'])}"
+        )
+    if held["paths"]:
+        print("\ncontended paths (path: the phases that want it):")
+    for path in held["paths"]:
+        print(f"  {path['path']}: {', '.join(path['phases'])}")
+    return None
+
+
+def _agent_stats(con: sqlite3.Connection) -> None:
     s = core.stats(con)
     header = (
         f"{'agent':14} {'phases':>5} {'merged':>6} {'reviews':>7} {'returned':>8} {'ret/phase':>9}"
@@ -315,7 +333,6 @@ def _stats(con: sqlite3.Connection) -> Any:
             f"{a['returns_per_phase']:>9}  "
             f"{x['BLOCKER']:>7} {x['MAJOR']:>5} {x['MINOR']:>5}"
         )
-    return None
 
 
 def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:

@@ -1584,6 +1584,49 @@ def _status_extras(
     return extras
 
 
+def blocking(
+    con: sqlite3.Connection, now: float | None = None, *, config: Config | None = None
+) -> dict[str, Any]:
+    """Where the queue is held. `phases`: each phase other phases wait for, with those it holds
+    and the minutes since it was first started (None: nobody started it), the one holding most
+    first. `paths`: each `touches` pattern two or more live phases contend for."""
+    now = _now(now)
+    cfg = _cfg(config)
+    board = _board(con, now, cfg)
+    live = [f for f in board.phases if board.status[f["id"]] not in _DONE]
+    held: dict[str, list[str]] = {}
+    for f in live:
+        for b in board.pending_blockers(f["id"]):
+            held.setdefault(b, []).append(f["id"])
+    by_id = {f["id"]: f for f in board.phases}
+    started = {
+        r["ref"]: r["ts"]
+        for r in con.execute(
+            "SELECT ref, MIN(ts) AS ts FROM events WHERE kind='phase_started' GROUP BY ref"
+        )
+    }
+    phases: list[dict[str, Any]] = [
+        {"phase": b, "status": board.status[b], "agent": by_id[b]["claimed_by"],
+         "blocks": sorted(ids),
+         "minutes": int((now - started[b]) // 60) if b in started else None}
+        for b, ids in held.items()
+    ]  # fmt: skip
+    phases.sort(key=lambda x: (-len(x["blocks"]), x["phase"]))
+    wanted: dict[str, list[str]] = {}
+    for f in live:
+        for pattern in _contended(f["touches"], cfg.shared_paths):
+            wanted.setdefault(pattern, [])
+    for pattern, ids in wanted.items():
+        ids += [
+            f["id"]
+            for f in live
+            if _overlaps([pattern], _contended(f["touches"], cfg.shared_paths))
+        ]
+    paths = [{"path": k, "phases": v} for k, v in sorted(wanted.items()) if len(v) > 1]
+    paths.sort(key=lambda x: (-len(x["phases"]), x["path"]))
+    return {"phases": phases, "paths": paths}
+
+
 def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> dict[str, Any]:
     """A phase's card (pure read): what was registered, the derived status and the dependencies
     still open. A phase that does not exist is refused like in any other operation."""
