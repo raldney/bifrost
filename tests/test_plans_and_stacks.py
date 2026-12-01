@@ -303,6 +303,22 @@ def test_a_unit_that_absorbs_the_one_it_stacks_on_stacks_on_nothing(tmp_path):
     assert (only.id, only.stack_on, only.depends_on) == ("p-2", None, ())
 
 
+@pytest.mark.parametrize(
+    ("line", "message"),
+    [
+        ('checks = "true"', "checks must be a list"),
+        ("checks = [1]", "checks must be a list"),
+        ('plan_review = "false"', "plan_review must be true or false"),
+        ('stack_on = ["p-1"]', "stack_on must be the id"),
+    ],
+)
+def test_a_unit_with_a_field_of_the_wrong_type_is_refused(tmp_path, line, message):
+    file = tmp_path / "ut-1.md"
+    file.write_text(f'+++\nid = "p-1"\ntitle = "A"\n{line}\n+++\n')
+    with pytest.raises(BifrostError, match=message):
+        plan.read_unit(file)
+
+
 # ── a person as the reviewer ─────────────────────────────────────────────────────────────────
 
 

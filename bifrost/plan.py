@@ -27,7 +27,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from bifrost import core, frontmatter
 from bifrost.config import Config
@@ -93,6 +93,23 @@ def _front_matter_message(error: str) -> str:
     return "front matter without the closing '+++' line"
 
 
+def _check_types(name: str, meta: dict[str, Any]) -> None:
+    """`checks`, `plan_review` and `stack_on` in the type the queue stores. Built without this,
+    `checks = "true"` became four commands (one per letter) and `plan_review = "false"` asked
+    for a plan."""
+    checks = meta.get("checks", [])
+    if not isinstance(checks, list) or not all(
+        isinstance(c, str) for c in cast("list[Any]", checks)
+    ):
+        raise core.BifrostError(
+            f'{name}: checks must be a list of commands, e.g. ["uv run pytest"]'
+        )
+    if not isinstance(meta.get("plan_review", False), bool):
+        raise core.BifrostError(f"{name}: plan_review must be true or false")
+    if not isinstance(meta.get("stack_on", ""), str):
+        raise core.BifrostError(f"{name}: stack_on must be the id of one unit")
+
+
 def read_unit(file: Path) -> Unit | None:
     """The unit of a file, or None if it has no front matter (it is not a plan unit)."""
     meta, error, _ = frontmatter.split_front_matter(file.read_text(encoding="utf-8"))
@@ -115,6 +132,7 @@ def read_unit(file: Path) -> Unit | None:
         raise core.BifrostError(
             f"{file.name}: review = {meta['review']!r}; use one of {', '.join(core.REVIEW_MODES)}"
         )
+    _check_types(file.name, meta)
     return Unit(
         file=file, id=str(meta["id"]), title=str(meta["title"]), lane=meta.get("lane"),
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
