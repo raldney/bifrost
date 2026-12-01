@@ -27,7 +27,9 @@ def read_path(repo: Path) -> Path:
 def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     for r in con.execute("SELECT * FROM phases ORDER BY id"):
-        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k != "worktree"}})  # noqa: SIM118
+        # the worktree path and the slot belong to this machine, not to the plan
+        local = ("worktree", "slot")
+        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k not in local}})  # noqa: SIM118
     output += [
         {"t": "edge", **dict(r)}
         for r in con.execute("SELECT * FROM edges ORDER BY from_id, to_id, relation")

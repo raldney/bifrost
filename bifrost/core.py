@@ -178,6 +178,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
     if "checks" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
+    if "slot" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
     review_columns = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
     if "evidence" not in review_columns:
         con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
@@ -586,7 +588,8 @@ def start_phase(
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
     (not from the repository's default branch). Returns the agent's isolation variables."""
     now = _now(now)
-    limit = _cfg(config).max_agents
+    cfg = _cfg(config)
+    limit = cfg.max_agents
     with transaction(con):
         f = _phase(con, phase_id)
         st = phase_status(con, phase_id, now)
@@ -599,10 +602,11 @@ def start_phase(
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
-        previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"])
+        previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"], f["slot"])
+        slot = _free_slot(con, f)
         con.execute(
-            "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
-            (agent, now + PHASE_LEASE_S, phase_id),
+            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, slot=? WHERE id=?",
+            (agent, now + PHASE_LEASE_S, slot, phase_id),
         )
     try:
         destination, reused, warning = _prepare_worktree(repo, f, fetch)
@@ -610,7 +614,7 @@ def start_phase(
         # git failed after the claim was stored: put the phase back as it was, so the lane and the
         # agent slot are not stuck until the claim expires
         con.execute(
-            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?"
+            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?, slot=?"
             " WHERE id=? AND claimed_by=?",
             (*previous, phase_id, agent),
         )
@@ -627,11 +631,28 @@ def start_phase(
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
         "instructions": f["instructions"],
-        "env": {"BIFROST_AGENT": agent, **_cfg(config).phase_environment(agent)},
+        "env": {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, phase_id, slot)},
     }
     if warning:
         output["warning"] = warning
     return output
+
+
+def _free_slot(con: sqlite3.Connection, f: sqlite3.Row) -> int:
+    """The lowest number (from 1) no other running phase holds: what `{slot}` in `[phase_env]`
+    becomes, so each worktree gets its own port or database name. A phase keeps its number while
+    nobody else took it."""
+    taken = {
+        r["slot"]
+        for r in con.execute(
+            "SELECT slot FROM phases WHERE started=1 AND merged_sha IS NULL AND dropped_at IS NULL"
+            " AND slot IS NOT NULL AND id<>?",
+            (f["id"],),
+        )
+    }
+    if f["slot"] is not None and f["slot"] not in taken:
+        return int(f["slot"])
+    return next(n for n in range(1, len(taken) + 2) if n not in taken)
 
 
 def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:

@@ -116,6 +116,26 @@ def test_same_family_cannot_review_when_the_repository_asks_for_another(con, rep
     core.claim_review(con, "owner", review, T0, config=cfg)
 
 
+# ── slots: one number per running phase ──────────────────────────────────────────────────────
+
+
+def test_each_running_phase_gets_its_own_slot_for_ports_and_names(con, repo):
+    phase(con, "a", touches=("a/**",))
+    phase(con, "b", touches=("b/**",))
+    phase(con, "c", touches=("c/**",))
+    cfg = Config(phase_env={"PORT": "{slot+3000}", "DB": "app_{phase}_{slot}", "WHO": "{agent}"})
+    _, a = started(con, repo, "g1", "a", config=cfg)
+    _, b = started(con, repo, "g2", "b", config=cfg)
+    assert a["env"] == {"BIFROST_AGENT": "g1", "PORT": "3001", "DB": "app_a_1", "WHO": "g1"}
+    assert b["env"]["PORT"] == "3002" and b["env"]["DB"] == "app_b_2"
+    # a merged phase frees its number; a phase taken up again keeps its own
+    con.execute("UPDATE phases SET merged_sha='x' WHERE id='a'")
+    _, c = started(con, repo, "g3", "c", config=cfg)
+    assert c["env"]["PORT"] == "3001"
+    _, b_again = started(con, repo, "g4", "b", config=cfg, now=T0 + 3600)
+    assert b_again["env"]["PORT"] == "3002"
+
+
 # ── config and units ─────────────────────────────────────────────────────────────────────────
 
 
