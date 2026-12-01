@@ -632,7 +632,9 @@ rest again. A phase that conflicts goes back the same way, and a phase stacked o
 `[merge].after` hook fails is listed in `failed` and the others still become `MERGED`. If the base alone already fails the checks, nothing is merged and no
 phase is blamed. An error that stops the batch after a phase was already merged or returned does not hide
 that: the result is printed, with the phases that did not go through in `failed` (they stay `APPROVED`). Between attempts the checkout is reset to where it started; it was checked to be clean
-first, so only this run's merge commits are undone.
+first, so only this run's merge commits are undone. A tracked file that changes there while the batch runs
+(your own edit, when the merge has no `[merge].worktree`, or something a check wrote) stops it with
+`MERGE_DIRTY` instead of being reset away.
 
 **Legacy script.** With `integration_script` (or `--script`), the script does the whole merge. It runs from the repo
 root with `$1` the phase suffix (the `phase` group of `branch_pattern`), `$2` the review id and `$3` the

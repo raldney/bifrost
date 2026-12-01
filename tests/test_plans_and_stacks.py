@@ -773,3 +773,25 @@ def test_a_batch_that_fails_before_anything_happened_raises(con, repo, tmp_path,
     with pytest.raises(BifrostError) as e:
         merge_batch(con, repo, batch_cfg(tmp_path), ["a", "b", "c"])
     assert e.value.code == "MERGE_PUSH_FAILED"
+
+
+@pytest.mark.parametrize(("edited", "undone"), [("owner.txt", True), ("a.txt", False)])
+def test_a_batch_never_resets_away_an_edit_made_while_it_ran(con, repo, tmp_path, edited, undone):
+    """Without `[merge].worktree` the batch runs in the owner's repository: a file edited there
+    during the checks stops the batch. The merges are undone around the edit when git can."""
+    three_approved(con, repo, ("x\n", "QUEBRA\n", "x\n"))
+    commit_file(repo, "owner.txt", "v1\n")
+    git(repo, "push", "-q", "origin", "integ")
+    start = git(repo, "rev-parse", "HEAD")
+    body = (
+        "import pathlib, sys\n"
+        f"pathlib.Path({edited!r}).write_text('edited by hand\\n')\n"
+        "sys.exit(1 if 'QUEBRA' in pathlib.Path('b.txt').read_text() else 0)\n"
+    )
+    with pytest.raises(BifrostError) as e:
+        merge_batch(con, repo, batch_cfg(tmp_path, body), ["a", "b", "c"])
+    assert e.value.code == "MERGE_DIRTY" and edited in str(e.value)
+    assert (repo / edited).read_text() == "edited by hand\n"
+    assert (git(repo, "rev-parse", "HEAD") == start) is undone
+    assert ("NOT pushed" in str(e.value)) is not undone
+    assert [core.phase_status(con, x) for x in "abc"] == ["APPROVED"] * 3

@@ -14,6 +14,7 @@ the first phase whose arrival breaks it is found by bisection, left out and hand
 author, and the rest is tried again.
 """
 
+import contextlib
 import os
 import shlex
 import sqlite3
@@ -230,13 +231,45 @@ def _message(f: sqlite3.Row) -> str:
     return f"merge: {f['phase']} {f['title']} ({f['branch']} -> {f['base_branch']})"
 
 
+def _changed(checkout: Path) -> list[str]:
+    """Tracked files with uncommitted changes in the checkout."""
+    out = core._git(checkout, "status", "--porcelain", "--untracked-files=no", check=False).stdout
+    return [line[3:] for line in out.splitlines() if line.strip()]
+
+
+def _back_to(checkout: Path, start: str) -> None:
+    """Undoes this run's merges: the checkout goes back to `start`. The checkout was clean when
+    the batch began, so a tracked file changed since is somebody's edit (without
+    `[merge].worktree` this is the owner's own repository) or something a check wrote: it is
+    not thrown away. The batch stops, with the merges undone around those changes."""
+    changed = _changed(checkout)
+    if not changed:
+        core._git(checkout, "reset", "-q", "--hard", start)
+        return
+    # --keep moves the branch and keeps local changes; it refuses when one of them is in a
+    # file the undone merges touched, and then the checkout is left exactly as it is
+    kept = core._git(checkout, "reset", "-q", "--keep", start, check=False).returncode == 0
+    state = (
+        f"the batch's local merges were undone and the changes kept (HEAD is back at {start[:8]})"
+        if kept
+        else f"nothing was touched: the batch's merges are still local and NOT pushed; undo "
+        f"them with `git reset --keep {start[:8]}` once the changes are saved"
+    )
+    raise BifrostError(
+        f"the integration checkout {checkout} got uncommitted changes while the batch ran "
+        f"({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); {state}. Commit or "
+        "stash them (or give the merge its own checkout with `[merge].worktree`) and run again",
+        code="MERGE_DIRTY",
+    )
+
+
 def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, list[str]]]:
     """Puts the checkout back at `start` and merges each item in order. Returns the items that
     did not merge, each with its conflicting files; their merges are aborted, the others stay.
     A merge that fails with no conflicting file (no git identity, a hook that refuses) is not
     the phase's fault: the checkout goes back to `start` and the error is raised."""
     git = core._git
-    git(checkout, "reset", "-q", "--hard", start)
+    _back_to(checkout, start)
     failed: list[tuple[Item, list[str]]] = []
     for f, r in items:
         m = git(checkout, "merge", "--no-ff", "-q", "-m", _message(f), r["head_sha"], check=False)
@@ -246,7 +279,7 @@ def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, lis
         git(checkout, "merge", "--abort", check=False)
         files = [a for a in unmerged.split("\0") if a]
         if not files:
-            git(checkout, "reset", "-q", "--hard", start)
+            _back_to(checkout, start)
             raise BifrostError(
                 f"merge of {f['id']} ({r['head_sha'][:8]}) failed, and not because of a conflict; "
                 "nothing was merged and no phase was returned:\n" + (m.stdout + m.stderr).strip(),
@@ -309,14 +342,16 @@ def _batch_base(
     start = git(checkout, "rev-parse", "HEAD").stdout.strip()
     try:
         items = _settle(con, cfg, checkout, start, items, result["returned"], result["skipped"])
-    except BaseException:
+    except BaseException as stopped:
         # interrupted (Ctrl-C during the checks) or failed: the merges piled so far are local
         # and unchecked, and the next merge would push them along with its own
         git(checkout, "merge", "--abort", check=False)
-        git(checkout, "reset", "-q", "--hard", start, check=False)
+        if not (isinstance(stopped, BifrostError) and stopped.code == "MERGE_DIRTY"):
+            with contextlib.suppress(BifrostError):  # `stopped` is the error worth raising
+                _back_to(checkout, start)
         raise
     if not items:
-        git(checkout, "reset", "-q", "--hard", start)
+        _back_to(checkout, start)
         return
     _push(checkout, base)
     # everything is in the remote base now: one phase's failure must not leave the others
@@ -394,7 +429,9 @@ def merge_batch(
     error and stay APPROVED, and the other bases still run.
 
     The integration checkout is reset to where it started between attempts; `_integration`
-    already refused a checkout with uncommitted changes, so only this run's merges are undone."""
+    already refused a checkout with uncommitted changes, so only this run's merges are undone.
+    A tracked file changed while the batch runs stops it with MERGE_DIRTY instead of being
+    reset away (`_back_to`)."""
     together = frozenset(phase_ids)
     items = [prepare(con, repo, p, together=together) for p in phase_ids]
     result: dict[str, list[Any]] = {"merged": [], "returned": [], "skipped": [], "failed": []}
