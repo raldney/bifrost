@@ -800,7 +800,7 @@ code changed after the server started ("restart the client session").
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
 | `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
 | `REVIEW_TOO_LARGE` · `REVIEWER_SAME_FAMILY` | over `max_changed_files`/`max_changed_lines` · reviewer of the author's family with `review_other_family` |
-| `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` | `propose_phase`/`request_scope` without text · no such request · already answered |
+| `REQUEST_DATA_REQUIRED` · `REQUEST_NOT_FOUND` · `REQUEST_DECIDED` · `REQUEST_KIND_MISMATCH` | `propose_phase`/`request_scope` without text · no such request · already answered · `answer` on a scope or phase request, or `grant`/`decline` on a question |
 | `PLAN_NOT_APPROVED` · `PLAN_EMPTY` · `PLAN_ALREADY_APPROVED` | `request_review` before the plan is approved · `submit_plan` without text · on a plan already approved |
 | `PLAN_NOT_FOUND` · `PLAN_DECIDED` · `PLAN_OWNER_ONLY` · `NOTES_REQUIRED` | `review_plan`: no such plan · already decided · `plan_reviewer = "owner"` · `changes_requested` without `notes` |
 | `REVIEW_HUMAN_ONLY` · `REVIEW_NEEDS_OWNER` | an agent claiming a `review = "human"` phase · `--agent owner` without an interactive terminal |

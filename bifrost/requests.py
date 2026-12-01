@@ -138,12 +138,14 @@ def decide(
     *,
     grant: bool,
     answer: str = "",
+    answering: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     """The owner's answer. A granted `scope` request widens the phase's `touches` now (write the
     same paths in the unit, or the next `plan sync` takes them back); a granted `phase` proposal
     returns a unit skeleton to save and sync. A `question` is neither granted nor declined: it
-    is `answered`, and the answer is required."""
+    is `answered` (`answering`), and the answer is required. Answering a `scope` or `phase`
+    request is refused, so a reply never grants anything by accident."""
     now = core._now(now)
     with core.transaction(con):
         r = con.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
@@ -155,6 +157,12 @@ def decide(
             )
         payload = json.loads(r["payload"])
         status = "granted" if grant else "declined"
+        if answering != (r["kind"] == "question"):
+            verbs = "`answer`" if r["kind"] == "question" else "`grant` or `decline`"
+            raise BifrostError(
+                f"request {request_id} is a {r['kind']} request: use {verbs}",
+                code="REQUEST_KIND_MISMATCH",
+            )
         if r["kind"] == "question":
             status = "answered"
             if not answer.strip():

@@ -542,3 +542,21 @@ def test_claiming_from_the_tui_follows_the_repository_rules(con, repo, tmp_path)
         actions.claim(db, "claude-2", review, repo=repo)
     assert e.value.code == "REVIEWER_SAME_FAMILY"
     actions.claim(db, "gemini-1", review, repo=repo)
+
+
+def test_answering_a_scope_request_grants_nothing(con, repo, tmp_path, capsys):
+    phase(con, "a", touches=("a.txt",))
+    started(con, repo, "g1", "a")
+    scope = requests.request_scope(con, "g1", "a", ["src/auth/**"], "preciso")["request"]
+    asked = requests.ask_owner(con, "g1", "a", "posso?", T0)["request"]
+    db = tmp_path / "estado" / "state.db"
+    code, _ = run(repo, db, capsys, "requests", "answer", str(scope), "--answer", "não")
+    assert code == 1
+    code, _ = run(repo, db, capsys, "requests", "grant", str(asked), "--answer", "sim")
+    assert code == 1
+    statuses = [r["status"] for r in requests.listing(con, agent="g1")]
+    assert statuses == ["open", "open"]
+    assert core.phase_card(con, "a")["touches"] == ["a.txt"]
+    with pytest.raises(BifrostError) as e:
+        requests.decide(con, scope, grant=True, answering=True)
+    assert e.value.code == "REQUEST_KIND_MISMATCH"

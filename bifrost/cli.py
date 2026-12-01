@@ -287,7 +287,10 @@ def _requests_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
         return requests.listing(con, only_open=not args.all)
     if args.id is None:
         raise core.BifrostError(f"requests {args.action} needs the request id")
-    return requests.decide(con, args.id, grant=args.action != "decline", answer=args.answer or "")
+    return requests.decide(
+        con, args.id, grant=args.action == "grant", answer=args.answer or "",
+        answering=args.action == "answer",
+    )  # fmt: skip
 
 
 def _plan_review_command(con: sqlite3.Connection, args: argparse.Namespace) -> Any:
