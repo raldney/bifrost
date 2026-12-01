@@ -138,6 +138,30 @@ def test_each_running_phase_gets_its_own_slot_for_ports_and_names(con, repo):
     assert b_again["env"]["PORT"] == "3002"
 
 
+# ── handover: what the next agent gets from the one before ───────────────────────────────────
+
+
+def test_taking_a_phase_over_brings_the_previous_agent_and_the_last_verdict(con, repo):
+    phase(con, "a")
+    wt, first = started(con, repo, "g1", "a")
+    assert "handover" not in first
+    commit_file(wt, "a.txt")
+    review = core.request_review(con, wt, "g1", "o que fiz", "ok", now=T0)["review"]
+    core.claim_review(con, "c1", review, T0)
+    finding = {"file": "a.txt", "line": 1, "problem": "errado", "expected": "certo"}
+    core.submit_review(
+        con, repo, "c1", review, "changes_requested", notes="quase", findings=[finding], now=T0
+    )
+    cfg = Config(returned_expiry_minutes=60)
+    later = T0 + core.PHASE_LEASE_S + 61 * MINUTE
+    _, second = started(con, repo, "g2", "a", config=cfg, now=later)
+    trail = second["handover"]
+    assert trail["previous_agent"] == "g1" and trail["reviews"] == 1
+    assert trail["last_review"]["verdict"] == "changes_requested"
+    assert trail["last_review"]["notes"] == "quase"
+    assert trail["last_review"]["findings"][0]["problem"] == "errado"
+
+
 # ── a returned phase nobody comes back for ───────────────────────────────────────────────────
 
 

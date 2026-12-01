@@ -677,6 +677,8 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **A phase leaves the plan for good:** `bifrost abandon <phase> --reason "<text>"` marks it `DROPPED`.
   Allowed from `OPEN`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused while someone works on it or
   while a live phase depends on it. `plan sync` never brings it back.
+- **Taking a phase over:** `start_phase` on a phase someone else held returns `handover`: the previous agent,
+  the number of reviews and the last verdict with its findings.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
   worktrees are not touched; remove them with `git worktree remove` and `git branch -D`.
 

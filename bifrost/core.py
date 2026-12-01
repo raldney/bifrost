@@ -617,6 +617,7 @@ def start_phase(
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
         previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"], f["slot"])
+        handover = _handover(con, f, agent)
         slot = _free_slot(con, f)
         con.execute(
             "UPDATE phases SET started=1, claimed_by=?, lease_until=?, slot=? WHERE id=?",
@@ -647,6 +648,8 @@ def start_phase(
         "instructions": f["instructions"],
         "env": {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, phase_id, slot)},
     }
+    if handover is not None:
+        output["handover"] = handover
     if warning:
         output["warning"] = warning
     return output
@@ -667,6 +670,27 @@ def _free_slot(con: sqlite3.Connection, f: sqlite3.Row) -> int:
     if f["slot"] is not None and f["slot"] not in taken:
         return int(f["slot"])
     return next(n for n in range(1, len(taken) + 2) if n not in taken)
+
+
+def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, Any] | None:
+    """What the agent taking a phase over needs from whoever held it before: who it was, how many
+    rounds the phase went through and the last verdict with its findings. None on a first start."""
+    if not f["started"] or f["claimed_by"] in (None, agent):
+        return None
+    reviews = con.execute(
+        "SELECT * FROM reviews WHERE phase_id=? AND verdict IS NOT NULL AND verdict<>'superseded'"
+        " ORDER BY id",
+        (f["id"],),
+    ).fetchall()
+    trail: dict[str, Any] = {"previous_agent": f["claimed_by"], "reviews": len(reviews)}
+    if reviews:
+        last = reviews[-1]
+        trail["last_review"] = {
+            "review": last["id"], "verdict": last["verdict"], "reviewer": last["claimed_by"],
+            "summary": last["summary"], "notes": last["notes"] or "",
+            "findings": _read_findings(last["findings"]),
+        }  # fmt: skip
+    return trail
 
 
 def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
