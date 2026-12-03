@@ -90,6 +90,7 @@ HIDDEN_GROUPS: frozenset[str] = frozenset({"merged", "dropped"})  # shown only w
 # (`_group_key`). A status not listed here is "other".
 _GROUP_OF_STATUS: Mapping[str, str] = {
     "APPROVED": "approved",
+    "PR_OPEN": "approved",
     "IN_REVIEW": "review",
     "CHANGES_REQUESTED": "review",
     "IN_PROGRESS": "working",
@@ -99,7 +100,7 @@ _GROUP_OF_STATUS: Mapping[str, str] = {
     "ABANDONED": "dropped",
     "DROPPED": "dropped",
 }  # fmt: skip
-_CLOSED = frozenset({"MERGED", "DROPPED"})  # no longer blocks anything
+_CLOSED = frozenset({"MERGED", "DROPPED", "PR_OPEN"})  # no longer blocks anything
 
 
 @dataclass(frozen=True)

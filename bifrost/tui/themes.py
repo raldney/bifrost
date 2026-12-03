@@ -60,6 +60,7 @@ _GLYPHS: Mapping[str, tuple[str, str]] = {
     "in_review": ("◐", "~"),
     "changes_requested": ("↺", "<"),
     "approved": ("◆", "^"),
+    "pr_open": ("⎇", "P"),
     "blocked": ("✗", "x"),
     "abandoned": ("⊘", "!"),
     "merged": ("✓", "+"),
@@ -72,6 +73,7 @@ _WORDS: Mapping[str, str] = {
     "in_review": "in review",
     "changes_requested": "changes requested",
     "approved": "approved",
+    "pr_open": "PR open",
     "blocked": "blocked",
     "abandoned": "abandoned",
     "merged": "merged",
@@ -85,6 +87,7 @@ _PHASE_KEYS: Mapping[str, str] = {
     "IN_REVIEW": "in_review",
     "CHANGES_REQUESTED": "changes_requested",
     "APPROVED": "approved",
+    "PR_OPEN": "pr_open",
     "BLOCKED": "blocked",
     "ABANDONED": "abandoned",
     "MERGED": "merged",
@@ -94,6 +97,7 @@ _PHASE_KEYS: Mapping[str, str] = {
 # Queue group (`format.GROUP_ORDER`) -> header label. Plain words in both themes.
 _GROUP_LABELS: Mapping[str, str] = {
     "approved": "approved",
+    "pr_open": "PR open",
     "review": "review",
     "working": "working",
     "ready": "ready",

@@ -43,8 +43,9 @@ _DESCRIPTIONS: dict[str, str] = {
         "(each with {files}), `cwd`, `extensions`, `timeout_s`. Absent = runs nothing."
     ),
     "merge": (
-        "Native `bifrost merge`: `checks` (commands run in the phase's worktree), `cwd`, "
-        "`worktree` (integration checkout), `after` (hooks after the merge). Absent = plain merge."
+        'Native `bifrost merge` / `bifrost pr`: `strategy` ("direct" or "pr"), `pr_draft`, '
+        "`checks` (commands run in the phase's worktree), `cwd`, `worktree` (integration checkout),"
+        " `after` (hooks after the merge/PR). Absent = plain direct merge."
     ),
     "specs": (
         "Project rules for `bifrost specs check` (forbidden_patterns, required_existing_paths)."
@@ -70,7 +71,10 @@ _EXAMPLES = {
         'runbooks_glob = ["docs/runbooks/*.md"], '
         'path_roots = ["backend", "frontend", "docs", "infra"] }'
     ),
-    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integration", after = [] }',
+    "merge": (
+        '{ strategy = "direct", pr_draft = false, checks = ["make check"], cwd = ".", '
+        'worktree = "../integration", after = [] }'
+    ),
 }
 _RAW = frozenset(
     {"review_gate", "merge", "sync", "docs"}

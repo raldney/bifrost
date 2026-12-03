@@ -26,6 +26,7 @@ from bifrost import (
     overview,
     owner,
     plan,
+    pr,
     specs,
     state_mirror,
     sync,
@@ -264,6 +265,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return _stats(con)
         case "merge":
             return _merge_command(con, repo, args)
+        case "pr":
+            return _pr_command(con, repo, args)
         case _:
             return _state(con, repo, args)
 
@@ -304,6 +307,12 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     cfg = config_module.load(repo)
     native = not args.script and cfg.integration_script is None
     if native:
+        if cfg.merge.strategy == "pr":
+            raise core.BifrostError(
+                f'this repository uses [merge] strategy = "pr"; '
+                f"run `bifrost pr open {args.phase}` instead",
+                code="MERGE_STRATEGY_IS_PR",
+            )
         owner.confirm_merge(
             con, repo, args.phase, r["id"], interactive=_interactive_terminal(),
             confirm=owner.ask_terminal, system_user=_system_user(),
@@ -347,6 +356,36 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     if rc != 0:
         raise core.BifrostError(f"the integration script {script.name} exited with code {rc}")
     return {"phase": args.phase, "review": r["id"], "merge": "ok"}
+
+
+def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost pr open|sync|mark-merged`: pull-request workflow for APPROVED phases."""
+    if args.pr_action == "sync":
+        return pr.sync_prs(con, repo)
+    if args.pr_action == "mark-merged":
+        return pr.mark_pr_merged(con, args.phase, sha=args.sha or "")
+    f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok)
+    cfg = config_module.load(repo)
+    owner.confirm_merge(
+        con,
+        repo,
+        args.phase,
+        r["id"],
+        interactive=_interactive_terminal(),
+        confirm=owner.ask_terminal,
+        system_user=_system_user(),
+        action="opening the PR",
+    )
+    log(f"pr open {args.phase}: pushing {f['branch']} -> {f['base_branch']}")
+    return pr.open_pr(
+        con,
+        repo,
+        cfg,
+        args.phase,
+        title=args.title or "",
+        body=args.body or "",
+        draft=True if args.draft else None,
+    )
 
 
 def _state(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -417,7 +456,7 @@ def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
                 )
-            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state":
+            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "pr" | "state":
                 return _extras(con, repo, args)
             case "seed":
                 phases = core.seed_phases(json.loads(Path(args.file).read_text()))
@@ -727,6 +766,26 @@ def build_parser() -> argparse.ArgumentParser:
     merge_cmd.add_argument(
         "--user-ok", action="store_true", help="owner's go-ahead for a critical phase"
     )
+    pr_cmd = sub.add_parser(
+        "pr",
+        help="pull-request workflow for APPROVED phases (open, sync, mark-merged)",
+    )
+    pr_sub = pr_cmd.add_subparsers(dest="pr_action", required=True)
+    pr_open = pr_sub.add_parser("open", help="pushes the APPROVED branch and opens a PR via gh")
+    pr_open.add_argument("phase")
+    pr_open.add_argument("--title", help="custom PR title")
+    pr_open.add_argument("--body", help="custom PR body")
+    pr_open.add_argument("--draft", action="store_true", help="open PR as draft")
+    pr_open.add_argument(
+        "--user-ok", action="store_true", help="owner's go-ahead for a critical phase"
+    )
+    pr_sub.add_parser("sync", help="checks open PRs via gh and marks merged ones as MERGED")
+    pr_mark = pr_sub.add_parser(
+        "mark-merged",
+        help="manually marks a PR_OPEN/APPROVED phase as MERGED (supports squash/rebase merges)",
+    )
+    pr_mark.add_argument("phase")
+    pr_mark.add_argument("--sha", help="merge commit SHA (defaults to the PR's approved head SHA)")
     state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/state.jsonl (to resume on another PC)"
     )

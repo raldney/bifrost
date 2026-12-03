@@ -101,6 +101,7 @@ def confirm_merge(  # noqa: PLR0913
     interactive: bool,
     confirm: Confirm,
     system_user: str,
+    action: str = "the merge",
 ) -> None:
     """The native merge's pre-flight and the owner's answer, in the CLI's order: the approved
     head is checked in git before asking; the answer is recorded as `merge_confirmed` only after
@@ -108,7 +109,7 @@ def confirm_merge(  # noqa: PLR0913
     merge.prepare(con, repo, phase_id)  # head == approved review, before asking the owner
     require_owner(
         con, review_id, interactive=interactive, confirm=confirm,
-        action="the merge", code="MERGE_NEEDS_OWNER",
+        action=action, code="MERGE_NEEDS_OWNER",
     )  # fmt: skip
     record_confirmed(con, phase_id, review_id, system_user=system_user, tty=interactive)
 

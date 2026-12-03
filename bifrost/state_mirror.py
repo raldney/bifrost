@@ -71,10 +71,16 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
                     con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
                 ):
                     added[order] += 1
-                elif order == "phase" and d.get("merged_sha"):
-                    n = con.execute(
-                        "UPDATE phases SET merged_sha=? WHERE id=? AND merged_sha IS NULL",
-                        (d["merged_sha"], d["id"]),
-                    ).rowcount
-                    added["merged_sha"] += n
+                elif order == "phase":
+                    if d.get("merged_sha"):
+                        n = con.execute(
+                            "UPDATE phases SET merged_sha=? WHERE id=? AND merged_sha IS NULL",
+                            (d["merged_sha"], d["id"]),
+                        ).rowcount
+                        added["merged_sha"] += n
+                    if d.get("pr_url"):
+                        con.execute(
+                            "UPDATE phases SET pr_url=?, pr_sha=? WHERE id=? AND pr_url IS NULL",
+                            (d["pr_url"], d.get("pr_sha"), d["id"]),
+                        )
     return added

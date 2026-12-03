@@ -64,13 +64,15 @@ class ReviewGate:
 
 @dataclass(frozen=True)
 class MergeCfg:
-    """`[merge]`: what the native `bifrost merge` does besides `git merge --no-ff` + push."""
+    """`[merge]`: what `bifrost merge` (or `bifrost pr open` when `strategy = "pr"`) does."""
 
+    strategy: str = "direct"  # "direct" (git merge --no-ff + push) or "pr" (push branch + gh pr)
+    pr_draft: bool = False  # only for strategy = "pr": open PRs as draft by default
     checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
     worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
-    after: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
+    after: tuple[str, ...] = ()  # hooks after the merge/PR (BIFROST_* in the environment)
 
 
 @dataclass(frozen=True)
@@ -223,12 +225,28 @@ def _review_gate(key: str, value: Any) -> ReviewGate:
     return ReviewGate(commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout)
 
 
+def _merge_strategy(key: str, value: Any) -> str:
+    if value not in ("direct", "pr"):
+        raise ValueError(f'\'{key}\' must be "direct" or "pr", got {value!r}')
+    return str(value)
+
+
+def _boolean(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'{key}' must be a boolean, got {value!r}")
+    return value
+
+
 def _merge(key: str, value: Any) -> MergeCfg:
     t = _table(key, value)
-    unknown_keys = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "after"})
+    unknown_keys = sorted(
+        set(t) - {"strategy", "pr_draft", "checks", "cwd", "worktree", "worktrees", "after"}
+    )
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     return MergeCfg(
+        strategy=_merge_strategy(f"{key}.strategy", t["strategy"]) if "strategy" in t else "direct",
+        pr_draft=_boolean(f"{key}.pr_draft", t["pr_draft"]) if "pr_draft" in t else False,
         checks=_items_tuple(f"{key}.checks", t.get("checks", [])),
         cwd=_relative_path(f"{key}.cwd", t["cwd"]) if "cwd" in t else Path(),
         worktree=Path(_text(f"{key}.worktree", t["worktree"])) if "worktree" in t else None,

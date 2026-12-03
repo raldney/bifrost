@@ -51,6 +51,7 @@ _SEAL = {
     "IN_PROGRESS": "🔄 in progress",
     "IN_REVIEW": "👀 in review",
     "APPROVED": "☑️ approved (awaiting merge)",
+    "PR_OPEN": "🔀 PR open",
     "CHANGES_REQUESTED": "🔁 being fixed",
     "BLOCKED": "⛔ blocked",
     "ABANDONED": "♻️ abandoned",

@@ -117,6 +117,8 @@ stateDiagram-v2
     IN_REVIEW --> BLOCKED: blocked
     BLOCKED --> IN_REVIEW: request_review once unblocked
     IN_REVIEW --> APPROVED: approved
+    APPROVED --> PR_OPEN: bifrost pr open (strategy = "pr")
+    PR_OPEN --> MERGED: bifrost pr sync / mark-merged
     APPROVED --> MERGED: owner merges, verified in git
     OPEN --> DROPPED: bifrost abandon
     ABANDONED --> DROPPED: bifrost abandon
@@ -563,15 +565,35 @@ With neither `integration_script` nor `--script`, the merge is **native**:
 
 ```toml
 [merge]
-worktree = "../integration"          # checkout of the base; relative to the repo
+strategy = "direct"                  # "direct" (default) | "pr" (push branch + gh pr)
+pr_draft = false                     # optional, only for strategy = "pr"
+worktree = "../integration"          # checkout of the base; relative to the repo (direct mode)
 checks = ["make check"]              # run in the phase's worktree
 cwd = "backend"                      # optional, relative to the worktree
-after = ["./tools/notify.sh"]       # optional hooks after the merge
+after = ["./tools/notify.sh"]       # optional hooks after the merge or PR (BIFROST_PR_URL in pr mode)
 
-[merge.worktrees]                    # optional: one checkout per base
+[merge.worktrees]                    # optional: one checkout per base (direct mode)
 staging = "."
 "integration/v2" = ".claude/worktrees/integ-v2"
 ```
+
+**Pull-request mode (`strategy = "pr"`).** For repositories where direct pushes to the integration branch are
+blocked and approved phases go to Pull Requests, set `strategy = "pr"` under `[merge]`. In this mode,
+`bifrost merge <phase>` refuses (`MERGE_STRATEGY_IS_PR`) and the owner uses `bifrost pr`:
+
+```bash
+bifrost pr open app-1.4              # checks, git push -u, gh pr create (or reuses open PR) -> PR_OPEN
+bifrost pr sync                      # inspects PR_OPEN phases via `gh pr view` -> marks MERGED (incl. squash/rebase)
+bifrost pr mark-merged app-1.4       # manual fallback (accepts --sha) when `gh` is unavailable
+```
+
+- `PR_OPEN` frees the agent slot, `lane`, `touches` and `blocked_by` so work keeps flowing while the PR awaits
+  human review.
+- **Stacked PRs:** when a phase depends on a single `PR_OPEN` phase, `start_phase` automatically sets its
+  `base_branch` to the parent PR's branch (and records `stacked_on`), so the new worktree inherits the parent's
+  commits, `request_review` diffs only the child's commits, and `bifrost pr open` targets the parent branch on
+  GitHub. If a phase has 2+ simultaneous `PR_OPEN` dependencies (diamond), it stays waiting until at most one
+  remains open.
 
 The merge does not rewrite the plan table: run `plan sync` again to refresh it.
 
@@ -729,6 +751,8 @@ code changed after the server started ("restart the client session").
 | `MERGE_HEAD_DIVERGED` · `MERGE_CHECK_FAILED` · `MERGE_WRONG_BASE` · `MERGE_DIRTY` | native merge: head moved · a check failed · wrong base checked out · dirty checkout |
 | `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `after` hook failed |
 | `MERGE_NO_BRANCH` · `MERGE_NO_WORKTREE` | native merge: phase branch or worktree missing |
+| `MERGE_STRATEGY_IS_PR` · `GH_NOT_FOUND` · `GH_TIMEOUT` | `bifrost merge` on a `strategy = "pr"` repo · `gh` missing or timed out |
+| `PR_PUSH_FAILED` · `PR_CREATE_FAILED` · `PR_HOOK_FAILED` · `MERGE_SHA_REQUIRED` | `bifrost pr`: push failed · `gh pr create` failed · `after` hook failed · no SHA for `mark-merged` |
 | `NO_VERDICT_TO_ACK` · `PHASE_CYCLE` | `ack` without a verdict · circular dependency |
 | `DROP_REASON_REQUIRED` · `PHASE_ALREADY_MERGED` · `PHASE_ALREADY_DROPPED` · `PHASE_IN_USE` · `PHASE_HAS_DEPENDENTS` · `PHASE_DROPPED` | `abandon` refusals, and `request_review` on a dropped phase |
 | `SYNC_NOT_CONFIGURED` · `SYNC_DIVERGED` · `SYNC_CHECKSUM` · `SYNC_NO_STATE` | `sync`: no `[sync]` · divergence guard · bad checksum · nothing to send or fetch |
@@ -745,7 +769,7 @@ repository of the current directory (also from inside a worktree).
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `pr open PHASE [--title T] [--body B] [--draft] [--user-ok]` · `pr sync` · `pr mark-merged PHASE [--sha SHA]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
@@ -771,6 +795,7 @@ bifrost/core.py      rules and state (no MCP SDK): phases, reviews, guards, seed
 bifrost/server.py    MCP server (stdio), a thin shell over the core
 bifrost/cli.py       CLI
 bifrost/merge.py   native merge
+bifrost/pr.py      pull-request workflow (`strategy = "pr"`): open, sync, manual mark-merged
 bifrost/plan.py     plan sync: units and specs into the queue, state into the plan table
 bifrost/guard.py    pre-commit guard and hook installer
 bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guards
@@ -1136,7 +1161,7 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
 | `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
 | `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
-| `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges |
+| `m` | queue | integrate an `APPROVED` phase: `bifrost merge` (or `bifrost pr open` when `[merge].strategy = "pr"`), then the owner's modal; only `y` runs |
 | `a` | queue | abandon the phase with a reason; only `y` abandons |
 | `s` | any | sync the queue with the plan (units folder and integration branch); `enter` confirms |
 | `p` | any, under 80 columns | show or hide the project picker |

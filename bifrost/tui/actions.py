@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal
 
 from bifrost import config as config_module
-from bifrost import core, overview, owner, plan
+from bifrost import core, overview, owner, plan, pr
 from bifrost import merge as native_merge
 from bifrost.config import Config
 from bifrost.tui import load
@@ -221,6 +221,17 @@ def merge(  # noqa: PLR0913
     with closing(opener(db)) as con:
         f, r = owner.merge_gate(con, phase, user_ok=False)
         log(f"gate ok: {phase} is APPROVED by review {r['id']}")
+        if cfg.merge.strategy == "pr":
+            preview = pr_preview(db, repo, phase, f["title"], f["base_branch"], r)
+            owner.confirm_merge(
+                con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
+                confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
+                action="opening the PR",
+            )  # fmt: skip
+            log("owner answered yes; running checks, pushing branch and opening PR")
+            res = pr.open_pr(con, repo, cfg, phase)
+            log(f"PR open: {res['pr_url']}")
+            return Done(f"PR opened for {phase}: {res['pr_url']}", load.ALL_TABS)
         preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
         owner.confirm_merge(
             con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
@@ -254,6 +265,19 @@ def merge_preview(  # noqa: PLR0913
         "check changes nothing."
     )
     return Preview(effect, _cli_line(db, repo, "merge", phase))
+
+
+def pr_preview(  # noqa: PLR0913
+    db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
+) -> Preview:
+    head = str(review["head_sha"])[:8]
+    effect = (
+        f"phase {phase}: {title}\n"
+        f"review {review['id']} · base {base} · head {head}\n"
+        f"Runs [merge].checks, pushes the phase branch and opens a PR into {base} via gh. "
+        "The phase moves to PR_OPEN and frees its slot, lane and blockers."
+    )
+    return Preview(effect, _cli_line(db, repo, "pr", "open", phase))
 
 
 def abandon_preview(db: Path, repo: Path | None, phase: str, reason: str) -> Preview:

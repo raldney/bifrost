@@ -55,6 +55,9 @@ CREATE TABLE IF NOT EXISTS phases (
     worktree TEXT,
     started INTEGER NOT NULL DEFAULT 0,
     merged_sha TEXT,
+    pr_url TEXT,
+    pr_sha TEXT,
+    stacked_on TEXT,
     claimed_by TEXT,
     lease_until REAL,
     dropped_at REAL,
@@ -153,6 +156,12 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
     if "dropped_reason" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
+    if "pr_url" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN pr_url TEXT")
+    if "pr_sha" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN pr_sha TEXT")
+    if "stacked_on" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN stacked_on TEXT")
     _index_one_open(con)
 
 
@@ -313,7 +322,9 @@ def upsert_phase(  # noqa: PLR0913
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
-                 branch=excluded.branch, base_branch=excluded.base_branch""",
+                 branch=excluded.branch,
+                 base_branch=CASE WHEN phases.stacked_on IS NOT NULL
+                   THEN phases.base_branch ELSE excluded.base_branch END""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
              json.dumps(sorted(touches)), branch, base_branch),
         )  # fmt: skip
@@ -332,8 +343,9 @@ def _last_review(con: sqlite3.Connection, phase_id: str) -> sqlite3.Row | None:
 
 def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> str:
     """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (approved, waiting for the owner's
-    merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
-    (taken out of the plan for good by `abandon`; checked after MERGED and before the reviews).
+    merge or PR; holds the lane and the files), PR_OPEN (approved and PR opened; releases slot,
+    lane, touches and blockers), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED (taken out
+    of the plan for good by `abandon`; checked after MERGED and before the reviews).
     Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
     now = _now(now)
     f = _phase(con, phase_id)
@@ -348,6 +360,8 @@ def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = Non
         if r["verdict"] == "blocked":
             return "BLOCKED"
         if r["verdict"] == "approved":
+            if f["pr_url"] and f["pr_sha"] == r["head_sha"]:
+                return "PR_OPEN"
             return "APPROVED"
         if r["verdict"] is None:
             return "IN_REVIEW"
@@ -367,7 +381,17 @@ def _pending_blockers(con: sqlite3.Connection, phase_id: str, now: float) -> lis
             "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
         ).fetchall()
     ]
-    return [i for i in ids if phase_status(con, i, now) not in ("MERGED", "DROPPED")]
+    return [i for i in ids if phase_status(con, i, now) not in ("MERGED", "DROPPED", "PR_OPEN")]
+
+
+def _pr_open_blockers(con: sqlite3.Connection, phase_id: str, now: float) -> list[str]:
+    ids = [
+        r["from_id"]
+        for r in con.execute(
+            "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
+        ).fetchall()
+    ]
+    return [i for i in ids if phase_status(con, i, now) == "PR_OPEN"]
 
 
 def blockers(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> list[str]:
@@ -403,6 +427,12 @@ def _ineligible_reason(
     pending_blockers = _pending_blockers(con, phase["id"], now)
     if pending_blockers:
         return "waits for " + ", ".join(pending_blockers)
+    pr_deps = _pr_open_blockers(con, phase["id"], now)
+    if len(pr_deps) > 1:
+        return (
+            f"cannot stack on multiple PR_OPEN deps ({', '.join(pr_deps)}); "
+            "merge at least one first"
+        )
     if (c := _conflict(con, phase, now)) is not None:
         return c
     if len(_active(con, now)) >= limit:
@@ -523,24 +553,38 @@ def start_phase(  # noqa: PLR0913
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
-        previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"])
+        previous = (
+            f["started"], f["claimed_by"], f["lease_until"], f["worktree"],
+            f["base_branch"], f["stacked_on"],
+        )  # fmt: skip
+        pr_deps = _pr_open_blockers(con, phase_id, now)
+        stacked_on = f["stacked_on"]
+        effective_base = f["base_branch"]
+        if len(pr_deps) == 1:
+            parent = _phase(con, pr_deps[0])
+            effective_base = parent["branch"]
+            stacked_on = parent["id"]
         con.execute(
-            "UPDATE phases SET started=1, claimed_by=?, lease_until=? WHERE id=?",
-            (agent, now + PHASE_LEASE_S, phase_id),
+            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, base_branch=?, stacked_on=?"
+            " WHERE id=?",
+            (agent, now + PHASE_LEASE_S, effective_base, stacked_on, phase_id),
         )
+        f = _phase(con, phase_id)
     try:
         destination, reused, warning = _prepare_worktree(repo, f, fetch)
     except BaseException:
         # git failed after the claim was stored: put the phase back as it was, so the lane and the
         # agent slot are not stuck until the claim expires
         con.execute(
-            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?"
-            " WHERE id=? AND claimed_by=?",
+            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?,"
+            " base_branch=?, stacked_on=? WHERE id=? AND claimed_by=?",
             (*previous, phase_id, agent),
         )
         raise
     con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destination), phase_id))
-    _event(con, "phase_started", agent, phase_id, now, branch=f["branch"])
+    _event(
+        con, "phase_started", agent, phase_id, now, branch=f["branch"], stacked_on=f["stacked_on"]
+    )
     output: dict[str, Any] = {
         "phase": phase_id,
         "branch": f["branch"],
@@ -553,6 +597,8 @@ def start_phase(  # noqa: PLR0913
         "instructions": f["instructions"],
         "env": {"BIFROST_AGENT": agent, "S3_PREFIXO_CHAVES": f"dev-{agent}"},
     }
+    if f["stacked_on"]:
+        output["stacked_on"] = f["stacked_on"]
     if warning:
         output["warning"] = warning
     return output
@@ -733,7 +779,7 @@ def request_review(  # noqa: PLR0913
             code="REVIEW_DATA_REQUIRED",
         )
     branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    bases = {r["base_branch"] for r in _phases(con)}
+    bases = {r["base_branch"] for r in _phases(con) if not r["stacked_on"]}
     if branch in cfg.protected_branches or branch in bases:
         raise BifrostError(
             f"'{branch}' is a protected or integration branch; "
@@ -1069,11 +1115,15 @@ def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
 def status(con: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
     """Overview for the user (`bifrost status`)."""
     now = _now(now)
-    phases = [
-        {"id": f["id"], "status": phase_status(con, f["id"], now), "lane": f["lane"],
-         "agent": f["claimed_by"], "branch": f["branch"]}
-        for f in _phases(con)
-    ]  # fmt: skip
+    phases: list[dict[str, Any]] = []
+    for f in _phases(con):
+        item: dict[str, Any] = {
+            "id": f["id"], "status": phase_status(con, f["id"], now), "lane": f["lane"],
+            "agent": f["claimed_by"], "branch": f["branch"],
+        }  # fmt: skip
+        if f["pr_url"]:
+            item["pr_url"] = f["pr_url"]
+        phases.append(item)
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {
         "merged": f"{sum(1 for f in alive if f['status'] == 'MERGED')}/{len(alive)}",
@@ -1233,13 +1283,21 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
 # ── administration: merge already done, export and seed ─────────────────────────────────────────
 
 
-def mark_merged(
-    con: sqlite3.Connection, repo: Path, phase_id: str, sha: str, *, fetch: bool = True
+def mark_merged(  # noqa: PLR0913
+    con: sqlite3.Connection,
+    repo: Path,
+    phase_id: str,
+    sha: str,
+    *,
+    fetch: bool = True,
+    verify: bool = True,
 ) -> None:
-    """Marks the phase as merged (phases that entered the base before bifrost existed). The SHA only
-    counts if it is an ancestor of the phase's base: the same test as `submit_review(merged)`."""
+    """Marks the phase as merged. By default (`verify=True`) the SHA only counts if it is an
+    ancestor of the phase's base: the same test as `submit_review(merged)`. Pass `verify=False`
+    for PR squash/rebase merges where the remote created a new commit SHA."""
     f = _phase(con, phase_id)
-    _verify_merge(repo, f["base_branch"], sha, fetch)
+    if verify:
+        _verify_merge(repo, f["base_branch"], sha, fetch)
     with transaction(con):
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
 
