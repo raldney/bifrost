@@ -83,6 +83,8 @@ class QueueItem:
     status: str
     agent: str | None
     branch: str
+    pr_url: str | None = None
+    stacked_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +185,8 @@ class PhaseDetail:
     instructions: str
     last_review: LastReview | None
     plan_path: str | None = None  # where the unit came from (`plan sync`), as written
+    pr_url: str | None = None
+    stacked_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -334,11 +338,16 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
         ):
             return []
         rows = con.execute("SELECT * FROM phases ORDER BY priority, id").fetchall()
+        cols = _columns(con, "phases")
+        has_pr = "pr_url" in cols
+        has_stack = "stacked_on" in cols
         return [
             QueueItem(
                 id=row["id"], title=row["title"], priority=row["priority"], lane=row["lane"],
                 status=core.phase_status(con, row["id"], now), agent=row["claimed_by"],
                 branch=row["branch"],
+                pr_url=row["pr_url"] if has_pr else None,
+                stacked_on=row["stacked_on"] if has_stack else None,
             )
             for row in rows
         ]  # fmt: skip
@@ -621,6 +630,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         card = core.phase_card(con, phase_id, now)
         last = _last_review(con, phase_id)
         plan_path = _plan_path(con, phase_id)
+        pr_url, stacked_on = _pr_meta(con, phase_id)
     finally:
         con.close()
     return PhaseDetail(
@@ -629,6 +639,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
         instructions=card["instructions"], last_review=last, plan_path=plan_path,
+        pr_url=pr_url, stacked_on=stacked_on,
     )  # fmt: skip
 
 
@@ -636,6 +647,23 @@ def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
     """Where the phase's unit came from, as `plan sync` wrote it (a read; the card has no field)."""
     row = con.execute("SELECT plan_path FROM phases WHERE id = ?", (phase_id,)).fetchone()
     return None if row is None or row[0] is None else str(row[0])
+
+
+def _pr_meta(con: sqlite3.Connection, phase_id: str) -> tuple[str | None, str | None]:
+    cols = _columns(con, "phases")
+    if "pr_url" not in cols and "stacked_on" not in cols:
+        return None, None
+    pr_col = "pr_url" if "pr_url" in cols else "NULL"
+    stack_col = "stacked_on" if "stacked_on" in cols else "NULL"
+    row = con.execute(
+        f"SELECT {pr_col}, {stack_col} FROM phases WHERE id = ?", (phase_id,)
+    ).fetchone()
+    if row is None:
+        return None, None
+    return (
+        None if row[0] is None else str(row[0]),
+        None if row[1] is None else str(row[1]),
+    )
 
 
 def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:

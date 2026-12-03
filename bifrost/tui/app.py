@@ -84,7 +84,7 @@ NO_SELECTION = "pick a project on the left (enter)"
 # The write keys, and the tab each one belongs to (None: any tab of the project).
 _WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
-    "merge": "queue", "abandon": "queue",
+    "pr_sync": None, "merge": "queue", "abandon": "queue",
 }  # fmt: skip
 # Keys that belong to one tab without a write (for the help screen).
 _VIEW_TABS: dict[str, str] = {
@@ -142,6 +142,7 @@ class BifrostApp(App[None]):
         Binding("g", "grant", "grant"),
         Binding("k", "ack", "ack"),
         Binding("s", "plan_sync", "sync"),
+        Binding("P", "pr_sync", "pr sync", show=False),
         Binding("m", "merge", "merge"),
         Binding("a", "abandon", "abandon"),
         Binding("question_mark", "help", "help"),
@@ -762,9 +763,17 @@ class BifrostApp(App[None]):
                         wide=self._wide,
                         ascii_only=ascii_only,
                     )
+                    if item.status == "PR_OPEN":
+                        tag = fmt.pr_label(item.pr_url)
+                        if tag:
+                            status = f"{status} {tag}"
+                    title = item.title
+                    if item.stacked_on and item.status not in ("MERGED", "DROPPED"):
+                        arrow = "<-" if ascii_only else "↳"
+                        title = f"{title} {arrow} {item.stacked_on}"
                     table.add_row(
                         Text(item.id),
-                        Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
+                        Text(fmt.clip(title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
                         Text(item.lane or "-"),
                         Text(status),
                         Text(item.agent or "-"),
@@ -1092,6 +1101,18 @@ class BifrostApp(App[None]):
                 lambda: actions.ack(project.db, author, review, opener=self._opener),
                 _ACK_TABS,
             ),
+        )
+
+    def action_pr_sync(self) -> None:
+        """Runs `bifrost pr sync` on the selected project and reloads all tabs."""
+        project = self._writable("pr_sync", needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        repo = project.repo
+        self._start_write(
+            "pr sync",
+            lambda: actions.pr_sync(project.db, repo, opener=self._opener),
+            load.ALL_TABS,
         )
 
     def action_merge(self) -> None:

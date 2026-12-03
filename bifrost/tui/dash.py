@@ -50,6 +50,7 @@ class DashKpis:
     online: int
     memory_count: int
     brain_recent: int | None
+    pr_open: int = 0
 
 
 def compute_kpis(
@@ -64,6 +65,7 @@ def compute_kpis(
     merged = sum(1 for item in queue if themes.phase_status_key(item.status) == "merged")
     pct = merged * 100 // alive if alive > 0 else 0
     approved = sum(1 for item in queue if item.status == "APPROVED")
+    pr_open = sum(1 for item in queue if item.status == "PR_OPEN")
     blocked = sum(1 for item in queue if item.status in ("BLOCKED", "CHANGES_REQUESTED"))
     return DashKpis(
         merged=merged,
@@ -75,6 +77,7 @@ def compute_kpis(
         online=len(agents),
         memory_count=memory_count,
         brain_recent=brain_recent,
+        pr_open=pr_open,
     )
 
 
@@ -91,14 +94,16 @@ def progress_bar(merged: int, alive: int, width: int = 12, *, ascii_only: bool) 
 def format_kpi_strip(kpis: DashKpis, *, scope: str, wide: bool, ascii_only: bool) -> str:
     """Compact 1-2 line KPI strip for wide (>=100) or narrow (<100) terminals."""
     bar = progress_bar(kpis.merged, kpis.alive, width=12 if wide else 8, ascii_only=ascii_only)
+    pr_narrow = f"  PR:{kpis.pr_open}" if kpis.pr_open > 0 else ""
+    pr_wide = f"   PR {kpis.pr_open}" if kpis.pr_open > 0 else ""
     if not wide:
         return (
-            f"{bar}  Pend:{kpis.pending}  Appr:{kpis.approved}  "
+            f"{bar}  Pend:{kpis.pending}  Appr:{kpis.approved}{pr_narrow}  "
             f"Blk:{kpis.blocked}  On:{kpis.online}  ({scope}, v:toggle)"
         )
     brain_part = f"   Brain: {kpis.brain_recent} (7d)" if kpis.brain_recent is not None else ""
     line1 = (
-        f"Progress {bar}   Pending {kpis.pending}   Approved {kpis.approved}   "
+        f"Progress {bar}   Pending {kpis.pending}   Approved {kpis.approved}{pr_wide}   "
         f"Blocked {kpis.blocked}   Online {kpis.online}"
     )
     line2 = f"Memory {kpis.memory_count} facts{brain_part}   Scope: {scope} (v: all/proj)"
@@ -130,6 +135,12 @@ def build_attention(
         if p.status == "APPROVED":
             detail = fmt.clip(f"{p.title} (approved)", 34, ascii_only=ascii_only)
             items.append(AttentionItem("MERGE", p.id, detail, "queue", p.id))
+    for p in queue:
+        if p.status == "PR_OPEN":
+            tag = fmt.pr_label(p.pr_url)
+            prefix = f"{tag} " if tag else ""
+            detail = fmt.clip(f"{prefix}{p.title} (PR open)", 34, ascii_only=ascii_only)
+            items.append(AttentionItem("PR", p.id, detail, "queue", p.id))
     for p in queue:
         if p.status == "CHANGES_REQUESTED":
             detail = fmt.clip(f"{p.title} (changes)", 34, ascii_only=ascii_only)
@@ -215,7 +226,7 @@ def compute_fronts(queue: Sequence[QueueItem]) -> tuple[FrontProgress, ...]:
             b["merged"] += 1
         elif st == "IN_PROGRESS":
             b["in_progress"] += 1
-        elif st in ("PENDING_REVIEW", "IN_REVIEW", "APPROVED"):
+        elif st in ("PENDING_REVIEW", "IN_REVIEW", "APPROVED", "PR_OPEN"):
             b["review"] += 1
         elif st in ("BLOCKED", "CHANGES_REQUESTED", "ABANDONED"):
             b["blocked"] += 1
@@ -250,6 +261,9 @@ def format_kpi_rich(kpis: DashKpis, *, scope: str, wide: bool, ascii_only: bool)
     out.append(str(kpis.pending), style="bold cyan" if kpis.pending > 0 else "dim")
     out.append("   Appr ", style="dim")
     out.append(str(kpis.approved), style="bold green" if kpis.approved > 0 else "dim")
+    if kpis.pr_open > 0:
+        out.append("   PR ", style="dim")
+        out.append(str(kpis.pr_open), style="bold magenta")
     out.append("   Blk ", style="dim")
     out.append(str(kpis.blocked), style="bold red" if kpis.blocked > 0 else "dim")
     out.append("   On ", style="dim")

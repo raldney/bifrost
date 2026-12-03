@@ -83,14 +83,14 @@ def filter_queue(items: Sequence[QueueItem], text: str) -> list[QueueItem]:
 # ── the queue, grouped by next action ────────────────────────────────────────────────────────────
 
 GROUP_ORDER: tuple[str, ...] = (
-    "approved", "review", "working", "ready", "blocked", "merged", "dropped", "other",
+    "approved", "pr_open", "review", "working", "ready", "blocked", "merged", "dropped", "other",
 )  # fmt: skip
 HIDDEN_GROUPS: frozenset[str] = frozenset({"merged", "dropped"})  # shown only with `h`
 # phase status (`core.phase_status`) -> group. An OPEN phase with a pending blocker is "blocked"
 # (`_group_key`). A status not listed here is "other".
 _GROUP_OF_STATUS: Mapping[str, str] = {
     "APPROVED": "approved",
-    "PR_OPEN": "approved",
+    "PR_OPEN": "pr_open",
     "IN_REVIEW": "review",
     "CHANGES_REQUESTED": "review",
     "IN_PROGRESS": "working",
@@ -271,6 +271,14 @@ def clock(ts: float) -> str:
     return time.strftime("%H:%M:%S", time.localtime(ts))
 
 
+def pr_label(pr_url: str | None) -> str | None:
+    """Extracts `#42` from a GitHub/GitLab PR URL when present."""
+    if not pr_url:
+        return None
+    tail = pr_url.rstrip("/").rsplit("/", 1)[-1]
+    return f"#{tail}" if tail.isdigit() else None
+
+
 def detail_text(detail: PhaseDetail, *, ascii_only: bool) -> str:
     """The phase detail as plain text: every field in full, status with its word."""
     status = themes.status_cell(
@@ -283,6 +291,12 @@ def detail_text(detail: PhaseDetail, *, ascii_only: bool) -> str:
         f"status: {status}",
         f"lane: {detail.lane or 'none'}",
         f"branch: {detail.branch} (base {detail.base_branch})",
+    ]
+    if detail.stacked_on:
+        lines.append(f"stacked on: {detail.stacked_on}")
+    if detail.pr_url:
+        lines.append(f"pr: {detail.pr_url}")
+    lines += [
         f"agent: {detail.agent or 'none'}",
         f"touches: {_join(detail.touches)}",
         f"blocked by: {_join(detail.blocked_by)}",

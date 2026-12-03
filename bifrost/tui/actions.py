@@ -243,6 +243,22 @@ def merge(  # noqa: PLR0913
     return Done(f"merged {phase} into {f['base_branch']}", load.ALL_TABS)
 
 
+def pr_sync(db: Path, repo: Path, *, opener: Opener = core.open_db) -> Done:
+    """`bifrost pr sync`: checks open PRs via `gh pr view` and marks merged ones as MERGED."""
+    with closing(opener(db)) as con:
+        res = pr.sync_prs(con, repo)
+    merged_n = len(res["merged"])
+    open_n = len(res["open"])
+    closed_n = len(res["closed"])
+    err_n = len(res["errors"])
+    parts = [f"PR sync: {merged_n} merged", f"{open_n} open"]
+    if closed_n:
+        parts.append(f"{closed_n} closed")
+    if err_n:
+        parts.append(f"{err_n} errors")
+    return Done(", ".join(parts), load.ALL_TABS)
+
+
 def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db) -> Done:
     """`bifrost abandon PHASE --reason`. The CLI has no owner check here; the TUI requires a
     terminal at action time as well, and the modal's `y` is the go-ahead."""

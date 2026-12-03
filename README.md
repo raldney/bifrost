@@ -1162,6 +1162,7 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
 | `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
 | `m` | queue | integrate an `APPROVED` phase: `bifrost merge` (or `bifrost pr open` when `[merge].strategy = "pr"`), then the owner's modal; only `y` runs |
+| `P` | any | run `bifrost pr sync` on the current project and reload all tabs |
 | `a` | queue | abandon the phase with a reason; only `y` abandons |
 | `s` | any | sync the queue with the plan (units folder and integration branch); `enter` confirms |
 | `p` | any, under 80 columns | show or hide the project picker |

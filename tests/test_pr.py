@@ -308,3 +308,56 @@ def test_cli_merge_refuses_when_strategy_is_pr_and_pr_commands_work(
     out, err = capsys.readouterr()
     assert code == 0, err
     assert json.loads(out)["merge"] == "ok"
+
+
+def test_tui_overview_format_dash_and_pr_sync_action(approved_phase, repo, monkeypatch):
+    from bifrost import overview
+    from bifrost.tui import actions, dash
+    from bifrost.tui import format as tui_fmt
+
+    con, db, _, _ = approved_phase
+    monkeypatch.setattr(
+        pr,
+        "_run_gh",
+        lambda _r, *a: _ok("[]" if a[:2] == ("pr", "list") else f"{PR_URL}\n"),
+    )
+    cfg = Config(merge=MergeCfg(strategy="pr"))
+    pr.open_pr(con, repo, cfg, "ld-1")
+    core.start_phase(con, repo, "g2", "ld-2", now=T0, config=cfg)
+
+    project = overview.Project(id="ld", name="legaldesk", db=db, has_db=True, repo=repo)
+    items = overview.queue(project, now=T0)
+    by_id = {i.id: i for i in items}
+    assert by_id["ld-1"].status == "PR_OPEN"
+    assert by_id["ld-1"].pr_url == PR_URL
+    assert by_id["ld-2"].stacked_on == "ld-1"
+
+    # Dedicated PR open group
+    groups = tui_fmt.order_queue(items, overview.queue_facts(project))
+    assert any(g.key == "pr_open" and [i.id for i in g.items] == ["ld-1"] for g in groups)
+
+    # Phase detail shows pr url and stacked_on
+    d1 = tui_fmt.detail_text(overview.phase_detail(project, "ld-1", now=T0), ascii_only=True)
+    d2 = tui_fmt.detail_text(overview.phase_detail(project, "ld-2", now=T0), ascii_only=True)
+    assert f"pr: {PR_URL}" in d1
+    assert "stacked on: ld-1" in d2
+
+    # Dash KPIs, Fronts, and Attention reflect PR_OPEN
+    kpis = dash.compute_kpis(items, [], [], 0, None)
+    assert kpis.pr_open == 1
+    assert "PR 1" in dash.format_kpi_strip(kpis, scope="proj", wide=True, ascii_only=True)
+    assert "PR 1" in dash.format_kpi_rich(kpis, scope="proj", wide=True, ascii_only=True).plain
+    fronts = dash.compute_fronts(items)
+    assert fronts[0].review == 1  # ld-1 PR_OPEN counted in review, not open
+    attn = dash.build_attention(items, [], ascii_only=True)
+    assert any(a.kind == "PR" and a.ref == "ld-1" and "#42" in a.detail for a in attn)
+
+    # TUI pr_sync action marks PR merged
+    monkeypatch.setattr(
+        pr,
+        "_run_gh",
+        lambda _r, *a: _ok(json.dumps({"state": "MERGED", "mergeCommit": {"oid": "a" * 40}})),
+    )
+    done = actions.pr_sync(db, repo)
+    assert "1 merged" in done.message
+    assert core.phase_status(con, "ld-1") == "MERGED"

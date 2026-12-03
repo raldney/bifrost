@@ -360,7 +360,8 @@ def phase_status(con: sqlite3.Connection, phase_id: str, now: float | None = Non
         if r["verdict"] == "blocked":
             return "BLOCKED"
         if r["verdict"] == "approved":
-            if f["pr_url"] and f["pr_sha"] == r["head_sha"]:
+            cols = f.keys()
+            if "pr_url" in cols and f["pr_url"] and f["pr_sha"] == r["head_sha"]:
                 return "PR_OPEN"
             return "APPROVED"
         if r["verdict"] is None:
