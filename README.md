@@ -567,6 +567,7 @@ With neither `integration_script` nor `--script`, the merge is **native**:
 [merge]
 strategy = "direct"                  # "direct" (default) | "pr" (push branch + gh pr)
 pr_draft = false                     # optional, only for strategy = "pr"
+pr_require_owner = false             # optional: require interactive y/N before opening a PR (default false)
 worktree = "../integration"          # checkout of the base; relative to the repo (direct mode)
 checks = ["make check"]              # run in the phase's worktree
 cwd = "backend"                      # optional, relative to the worktree

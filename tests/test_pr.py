@@ -289,9 +289,8 @@ def test_cli_merge_refuses_when_strategy_is_pr_and_pr_commands_work(
     assert code == 1
     assert "bifrost pr open ld-1" in err
 
-    # `bifrost pr open` succeeds with owner confirmation
-    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    # `bifrost pr open` succeeds without TTY by default (pr_require_owner = false)
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
     monkeypatch.setattr(
         pr,
         "_run_gh",
@@ -308,6 +307,19 @@ def test_cli_merge_refuses_when_strategy_is_pr_and_pr_commands_work(
     out, err = capsys.readouterr()
     assert code == 0, err
     assert json.loads(out)["merge"] == "ok"
+
+
+def test_cli_pr_open_requires_owner_only_when_configured(approved_phase, repo, capsys, monkeypatch):
+    _, db, _, _ = approved_phase
+    cfg_file = repo / ".bifrost" / "config.toml"
+    cfg_file.parent.mkdir(parents=True, exist_ok=True)
+    cfg_file.write_text('[merge]\nstrategy = "pr"\npr_require_owner = true\n', encoding="utf-8")
+
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    code = cli.main(["--repo", str(repo), "--db", str(db), "pr", "open", "ld-1"])
+    _, err = capsys.readouterr()
+    assert code == 1
+    assert "MERGE_NEEDS_OWNER" in err
 
 
 def test_tui_overview_format_dash_and_pr_sync_action(approved_phase, repo, monkeypatch):

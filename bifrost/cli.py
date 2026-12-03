@@ -364,18 +364,21 @@ def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -
         return pr.sync_prs(con, repo)
     if args.pr_action == "mark-merged":
         return pr.mark_pr_merged(con, args.phase, sha=args.sha or "")
-    f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok)
     cfg = config_module.load(repo)
-    owner.confirm_merge(
-        con,
-        repo,
-        args.phase,
-        r["id"],
-        interactive=_interactive_terminal(),
-        confirm=owner.ask_terminal,
-        system_user=_system_user(),
-        action="opening the PR",
+    f, r = owner.merge_gate(
+        con, args.phase, user_ok=args.user_ok or not cfg.merge.pr_require_owner
     )
+    if cfg.merge.pr_require_owner:
+        owner.confirm_merge(
+            con,
+            repo,
+            args.phase,
+            r["id"],
+            interactive=_interactive_terminal(),
+            confirm=owner.ask_terminal,
+            system_user=_system_user(),
+            action="opening the PR",
+        )
     log(f"pr open {args.phase}: pushing {f['branch']} -> {f['base_branch']}")
     return pr.open_pr(
         con,

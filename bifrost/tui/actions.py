@@ -219,16 +219,20 @@ def merge(  # noqa: PLR0913
     merge. Refusals are the core's `BifrostError`s; nothing is recorded before a yes."""
     cfg = config_module.load(repo)
     with closing(opener(db)) as con:
-        f, r = owner.merge_gate(con, phase, user_ok=False)
+        is_pr = cfg.merge.strategy == "pr"
+        f, r = owner.merge_gate(con, phase, user_ok=is_pr and not cfg.merge.pr_require_owner)
         log(f"gate ok: {phase} is APPROVED by review {r['id']}")
-        if cfg.merge.strategy == "pr":
-            preview = pr_preview(db, repo, phase, f["title"], f["base_branch"], r)
-            owner.confirm_merge(
-                con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
-                confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
-                action="opening the PR",
-            )  # fmt: skip
-            log("owner answered yes; running checks, pushing branch and opening PR")
+        if is_pr:
+            if cfg.merge.pr_require_owner:
+                preview = pr_preview(db, repo, phase, f["title"], f["base_branch"], r)
+                owner.confirm_merge(
+                    con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
+                    confirm=lambda question: ask(question, preview),
+                    system_user=owner.system_user(), action="opening the PR",
+                )  # fmt: skip
+                log("owner answered yes; running checks, pushing branch and opening PR")
+            else:
+                log("running checks, pushing branch and opening PR")
             res = pr.open_pr(con, repo, cfg, phase)
             log(f"PR open: {res['pr_url']}")
             return Done(f"PR opened for {phase}: {res['pr_url']}", load.ALL_TABS)

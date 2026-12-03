@@ -68,6 +68,7 @@ class MergeCfg:
 
     strategy: str = "direct"  # "direct" (git merge --no-ff + push) or "pr" (push branch + gh pr)
     pr_draft: bool = False  # only for strategy = "pr": open PRs as draft by default
+    pr_require_owner: bool = False  # only for strategy = "pr": require TTY y/N before opening PR
     checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
@@ -240,13 +241,28 @@ def _boolean(key: str, value: Any) -> bool:
 def _merge(key: str, value: Any) -> MergeCfg:
     t = _table(key, value)
     unknown_keys = sorted(
-        set(t) - {"strategy", "pr_draft", "checks", "cwd", "worktree", "worktrees", "after"}
+        set(t)
+        - {
+            "strategy",
+            "pr_draft",
+            "pr_require_owner",
+            "checks",
+            "cwd",
+            "worktree",
+            "worktrees",
+            "after",
+        }
     )
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     return MergeCfg(
         strategy=_merge_strategy(f"{key}.strategy", t["strategy"]) if "strategy" in t else "direct",
         pr_draft=_boolean(f"{key}.pr_draft", t["pr_draft"]) if "pr_draft" in t else False,
+        pr_require_owner=(
+            _boolean(f"{key}.pr_require_owner", t["pr_require_owner"])
+            if "pr_require_owner" in t
+            else False
+        ),
         checks=_items_tuple(f"{key}.checks", t.get("checks", [])),
         cwd=_relative_path(f"{key}.cwd", t["cwd"]) if "cwd" in t else Path(),
         worktree=Path(_text(f"{key}.worktree", t["worktree"])) if "worktree" in t else None,
