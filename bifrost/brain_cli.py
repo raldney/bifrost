@@ -11,15 +11,17 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from bifrost import brain, brain_git, brain_index, connect
 from bifrost.brain_config import BrainConfig, check_vault_path, load_config, user_config_path
@@ -38,6 +40,8 @@ INBOX_STALE_DAYS = 14
 _INBOX_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
 _DETAIL_MAX = 300
 _DAY_S = 86400
+# `brain log` bodies may be longer than the MCP `journal` limit (brain.MAX_BODY_BYTES).
+CLI_MAX_BODY_BYTES = 64 * 1024
 
 
 def _err(code: str, message: str) -> BifrostError:
@@ -58,7 +62,11 @@ def register(sub: Any) -> None:
     init = cmds.add_parser("init", help="creates the vault and registers it in the user config")
     init.add_argument("vault_path")
     log = cmds.add_parser("log", help="captures a note (3-second positional capture)")
-    log.add_argument("text", nargs="?", help="note text; the title is its first sentence")
+    log.add_argument(
+        "text", nargs="?", help="note text, or - to read stdin; the title is its first sentence"
+    )
+    log.add_argument("--file", help="read the note body from this file")
+    log.add_argument("--edit", action="store_true", help="write the body in $EDITOR")
     log.add_argument("-k", "--kind", choices=KIND_CHOICES, default="note")
     log.add_argument("--title")
     log.add_argument("--project", help="project slug (default: the git repo of the cwd)")
@@ -147,8 +155,62 @@ def derive_title(text: str) -> str:
     return line[: brain.MAX_TITLE].rstrip()
 
 
+def _one_source(args: argparse.Namespace) -> None:
+    given = [args.text is not None, args.file is not None, args.edit]
+    if sum(given) > 1:
+        raise _err("BRAIN_INVALID_INPUT", "give only one of: text, -, --file or --edit")
+
+
+def _captured(stream: BinaryIO) -> str:
+    """Reads at most one byte over the limit, so a huge input is never held in memory."""
+    raw = stream.read(CLI_MAX_BODY_BYTES + 1)
+    if len(raw) > CLI_MAX_BODY_BYTES:
+        raise _err("BRAIN_INVALID_INPUT", f"body exceeds {CLI_MAX_BODY_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _err("BRAIN_INVALID_INPUT", "the body must be UTF-8 text") from exc
+    if not text.strip():
+        raise _err("BRAIN_INVALID_INPUT", "the captured body is empty; nothing was written")
+    return text
+
+
+def _from_file(path: str) -> str:
+    try:
+        with Path(path).expanduser().open("rb") as fh:
+            return _captured(fh)
+    except OSError as exc:
+        raise _err("BRAIN_INVALID_INPUT", f"cannot read --file {path}: {exc.strerror}") from exc
+
+
+def _from_editor() -> str:
+    editor = os.environ.get("EDITOR") or "vi"
+    fd, name = tempfile.mkstemp(prefix="bifrost-brain-", suffix=".md")
+    os.close(fd)
+    try:
+        result = subprocess.run([*shlex.split(editor), name], check=False)
+        if result.returncode != 0:
+            raise _err("BRAIN_INVALID_INPUT", "the editor failed; nothing was written")
+        with open(name, "rb") as fh:
+            return _captured(fh)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _body(args: argparse.Namespace) -> str:
+    """The body from the one input source given: positional text, `-` (stdin), --file or --edit."""
+    _one_source(args)
+    if args.edit:
+        return _from_editor()
+    if args.file is not None:
+        return _from_file(args.file)
+    if args.text == "-":
+        return _captured(sys.stdin.buffer)
+    return args.text or ""
+
+
 def _draft(args: argparse.Namespace) -> brain.NoteDraft:
-    text = (args.text or "").strip()
+    text = _body(args).strip()
     title = (args.title or derive_title(text)).strip()
     if not title:
         raise _err("BRAIN_INVALID_INPUT", "give the note text or --title")
@@ -185,7 +247,7 @@ def _atomic_create(target: Path, data: bytes) -> None:
 
 
 def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
-    brain.check_draft(draft)
+    brain.check_draft(draft, max_body_bytes=CLI_MAX_BODY_BYTES)
     note_id = uuid.uuid4().hex[:8]
     slug = _note_slug(draft.title)
     rel = Path(INBOX) / f"{when.date().isoformat()}-{slug}-{note_id}.md"
@@ -214,7 +276,7 @@ def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brai
     when = datetime.now().astimezone()
     with brain_git.vault_lock(vault):
         rel = (
-            brain.write_note(vault, project, draft, now=when)
+            brain.write_note(vault, project, draft, now=when, max_body_bytes=CLI_MAX_BODY_BYTES)
             if project
             else _write_inbox(vault, draft, when)
         )
@@ -240,7 +302,7 @@ def _log(args: argparse.Namespace) -> int:
     cfg, vault = _config()
     draft = _draft(args)
     if args.project is None and _cwd_root() is not None:
-        result = brain.journal_note(Path.cwd(), draft)
+        result = brain.journal_note(Path.cwd(), draft, max_body_bytes=CLI_MAX_BODY_BYTES)
         if result.commit_warning:
             sys.stderr.write(f"warning: {result.commit_warning}\n")
         _out(f"{result.path.as_posix()} ({result.note_id})")
@@ -365,7 +427,9 @@ def _triage(args: argparse.Namespace) -> int:
         raise _err("BRAIN_INVALID_INPUT", "triage needs both --note and --project")
     kind = _kind(args.kind) if args.kind else None
     tags = _tags(args.tags) if args.tags is not None else None
-    opts = brain.TriageOptions(kind=kind, tags=tags, auto_commit=cfg.auto_commit)
+    opts = brain.TriageOptions(
+        kind=kind, tags=tags, auto_commit=cfg.auto_commit, max_body_bytes=CLI_MAX_BODY_BYTES
+    )
     moved = brain.triage_inbox_note(vault, args.note, args.project, opts)
     _out(f"{moved} ({args.note})")
     return 0

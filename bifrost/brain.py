@@ -330,14 +330,14 @@ def _tag_ok(tag: str) -> bool:
     return bool(tag.strip()) and len(tag) <= MAX_TAG_LEN and not _CTRL_RE.search(tag)
 
 
-def _check_sizes(draft: NoteDraft) -> None:
+def _check_sizes(draft: NoteDraft, max_body_bytes: int) -> None:
     if not draft.title.strip() or len(draft.title) > MAX_TITLE or _CTRL_RE.search(draft.title):
         raise _err(
             "BRAIN_INVALID_INPUT",
             f"title must be 1-{MAX_TITLE} printable chars on a single line",
         )
-    if len(draft.body.encode()) > MAX_BODY_BYTES:
-        raise _err("BRAIN_INVALID_INPUT", f"body exceeds {MAX_BODY_BYTES} bytes")
+    if len(draft.body.encode()) > max_body_bytes:
+        raise _err("BRAIN_INVALID_INPUT", f"body exceeds {max_body_bytes} bytes")
     if len(draft.tags) > MAX_TAGS or any(not _tag_ok(t) for t in draft.tags):
         raise _err(
             "BRAIN_INVALID_INPUT",
@@ -347,11 +347,12 @@ def _check_sizes(draft: NoteDraft) -> None:
         raise _err("BRAIN_INVALID_INPUT", f"source must be one of {', '.join(SOURCES)}")
 
 
-def check_draft(draft: NoteDraft) -> None:
-    """Validation, then the fail-closed secret guard; runs before anything touches the disk."""
+def check_draft(draft: NoteDraft, *, max_body_bytes: int = MAX_BODY_BYTES) -> None:
+    """Validation, then the fail-closed secret guard; runs before anything touches the disk.
+    The body limit is a parameter: the MCP `journal` keeps the default, the CLI passes its own."""
     if draft.kind not in KINDS:
         raise _err("BRAIN_INVALID_KIND", f"kind must be one of {', '.join(KINDS)}")
-    _check_sizes(draft)
+    _check_sizes(draft, max_body_bytes)
     _check_secrets(draft)
 
 
@@ -398,12 +399,19 @@ def _ensure_folder_note(vault: Path, project: str) -> None:
     _atomic_write(hub, f"{head}\n# {project}\n".encode(), 0o644)
 
 
-def write_note(vault: Path, project: str, draft: NoteDraft, *, now: datetime | None = None) -> Path:
+def write_note(
+    vault: Path,
+    project: str,
+    draft: NoteDraft,
+    *,
+    now: datetime | None = None,
+    max_body_bytes: int = MAX_BODY_BYTES,
+) -> Path:
     """Create one new immutable note (and the project Folder Note once); returns the vault-relative
     path. Never overwrites an existing file."""
     if not SLUG_RE.fullmatch(project):
         raise _err("BRAIN_INVALID_INPUT", "invalid project slug")
-    check_draft(draft)
+    check_draft(draft, max_body_bytes=max_body_bytes)
     when = now or datetime.now().astimezone()
     note_id = uuid.uuid4().hex[:8]
     rel = (
@@ -532,12 +540,18 @@ def _record(vault: Path, rel: Path, now_ts: float) -> None:
         )
 
 
-def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> NoteResult:
+def journal_note(
+    repo: Path,
+    draft: NoteDraft,
+    *,
+    now: datetime | None = None,
+    max_body_bytes: int = MAX_BODY_BYTES,
+) -> NoteResult:
     """Entry point for a repository: trusted config -> vault checks -> project binding -> dedup /
     rate limit / supersedes -> write -> index, all under `vault.lock`, then the surgical
     auto-commit when enabled. `now` (naive = UTC) is injectable for tests."""
     cfg, ref, vault = _open_vault(repo)
-    check_draft(draft)
+    check_draft(draft, max_body_bytes=max_body_bytes)
     _brain_dir(vault)
     when = now or datetime.now().astimezone()
     with brain_git.vault_lock(vault):
@@ -694,6 +708,7 @@ class TriageOptions:
     kind: str | None = None
     tags: tuple[str, ...] | None = None
     auto_commit: bool = True
+    max_body_bytes: int = MAX_BODY_BYTES  # the CLI passes its larger capture limit
 
 
 def _tag_list(value: Value) -> list[str]:
@@ -710,7 +725,8 @@ def _triaged_text(note: _InboxFile, project: str, opts: TriageOptions) -> str:
             title=str(note.props.get("title") or ""),
             body=note.body,
             tags=tuple(new_tags),
-        )
+        ),
+        max_body_bytes=opts.max_body_bytes,
     )
     meta: dict[str, Value] = {**note.props, "project": project, "kind": new_kind, "tags": new_tags}
     return f"{dump_frontmatter(meta)}[[{project}]]\n{note.body}"
