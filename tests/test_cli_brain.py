@@ -1,9 +1,12 @@
 """brain-4: `bifrost brain ...` subcommands and the doctor's brain checks."""
 
+import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Iterator, Sequence
 from datetime import date, datetime, timedelta
@@ -722,3 +725,137 @@ def test_bifrost_never_runs_push_or_pull(
     cli._verify_brain()  # pyright: ignore[reportPrivateUsage]
     assert calls
     assert not [tok for cmd in calls for tok in cmd if tok in ("push", "pull", "fetch")]
+
+
+# ------------------------------------------------------------ brain-9: long capture
+
+
+def _stdin(monkeypatch: pytest.MonkeyPatch, data: bytes) -> None:
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+
+
+def _editor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: str | None) -> None:
+    """EDITOR is a python script: it writes `content` into the temp file, or leaves it alone."""
+    script = tmp_path / "fake_editor.py"
+    write = "" if content is None else f"open(sys.argv[1], 'w').write({content!r})\n"
+    script.write_text(f"import sys\n{write}")
+    monkeypatch.setenv("EDITOR", f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}")
+
+
+def test_log_stdin_writes_the_same_note_shape(
+    ready: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stdin(monkeypatch, b"First line here. Second sentence.\nmore\n")
+    assert run(capsys, "log", "-", "--tag", "a")[0] == 0
+    text = notes(ready, "inbox")[0].read_text()
+    assert 'title: "First line here."' in text
+    assert 'tags: ["a"]' in text
+    assert "Second sentence." in text
+
+
+def test_log_file_writes_the_same_note_shape(
+    ready: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    body = tmp_path / "body.md"
+    body.write_text("Long body from a file. And more detail.\n", encoding="utf-8")
+    assert run(capsys, "log", "--file", str(body), "--title", "From file")[0] == 0
+    text = notes(ready, "inbox")[0].read_text()
+    assert "# From file\n" in text and "And more detail." in text
+
+
+def test_log_edit_captures_the_saved_text(
+    ready: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _editor(tmp_path, monkeypatch, "Edited note. Body from the editor.")
+    assert run(capsys, "log", "--edit")[0] == 0
+    text = notes(ready, "inbox")[0].read_text()
+    assert 'title: "Edited note."' in text and "Body from the editor." in text
+
+
+def test_log_empty_stdin_writes_nothing(ready: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _stdin(monkeypatch, b"  \n")
+    assert code_raised("log", "-") == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_empty_file_writes_nothing(ready: Path, tmp_path: Path) -> None:
+    empty = tmp_path / "empty.md"
+    empty.write_text("\n", encoding="utf-8")
+    assert code_raised("log", "--file", str(empty)) == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_missing_file_writes_nothing(ready: Path, tmp_path: Path) -> None:
+    assert code_raised("log", "--file", str(tmp_path / "nope.md")) == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_editor_closed_unchanged_writes_nothing(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _editor(tmp_path, monkeypatch, None)
+    assert code_raised("log", "--edit") == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_editor_saved_empty_writes_nothing(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _editor(tmp_path, monkeypatch, "   ")
+    assert code_raised("log", "--edit") == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_cli_body_limit_is_64_kib_and_named(ready: Path, tmp_path: Path) -> None:
+    ok = tmp_path / "ok.md"
+    ok.write_text("a" * 20_000, encoding="utf-8")
+    assert brain_cli.CLI_MAX_BODY_BYTES == 64 * 1024
+    assert cli.main(["brain", "log", "--file", str(ok)]) == 0
+    big = tmp_path / "big.md"
+    big.write_text("a" * (64 * 1024 + 1), encoding="utf-8")
+    with pytest.raises(BifrostError) as exc:
+        cli._NO_DB["brain"](cli.build_parser().parse_args(["brain", "log", "--file", str(big)]))  # pyright: ignore[reportPrivateUsage]
+    assert exc.value.code == "BRAIN_INVALID_INPUT"
+    assert str(brain_cli.CLI_MAX_BODY_BYTES) in str(exc.value)
+    assert len(notes(ready, "inbox")) == 1
+
+
+def test_log_stdin_secret_is_refused_and_writes_nothing(
+    ready: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "AKIA" + "A" * 16
+    _stdin(monkeypatch, f"deploy key {secret}\n".encode())
+    assert code_raised("log", "-") == "BRAIN_SECRET_DETECTED"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_file_secret_is_refused_and_writes_nothing(ready: Path, tmp_path: Path) -> None:
+    secret = "AKIA" + "A" * 16
+    leak = tmp_path / "leak.md"
+    leak.write_text(f"token {secret}\n", encoding="utf-8")
+    assert code_raised("log", "--file", str(leak)) == "BRAIN_SECRET_DETECTED"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_editor_secret_is_refused_and_writes_nothing(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _editor(tmp_path, monkeypatch, "key AKIA" + "A" * 16)
+    assert code_raised("log", "--edit") == "BRAIN_SECRET_DETECTED"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_input_sources_are_mutually_exclusive(ready: Path, tmp_path: Path) -> None:
+    body = tmp_path / "body.md"
+    body.write_text("text", encoding="utf-8")
+    assert code_raised("log", "-", "--file", str(body)) == "BRAIN_INVALID_INPUT"
+    assert code_raised("log", "inline", "--file", str(body)) == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []
+
+
+def test_log_empty_stdin_with_title_still_writes_nothing(
+    ready: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stdin(monkeypatch, b"\n")
+    assert code_raised("log", "-", "--title", "Has a title") == "BRAIN_INVALID_INPUT"
+    assert notes(ready, "inbox") == []

@@ -574,6 +574,26 @@ def test_false_positive_corpus_passes(text: str) -> None:
     brain.check_draft(draft(body=text, title=text[:100]))
 
 
+def test_body_limit_defaults_to_the_mcp_limit() -> None:
+    big = "x" * (brain.MAX_BODY_BYTES + 1)
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(body=big))
+    assert exc.value.code == "BRAIN_INVALID_INPUT"
+    assert str(brain.MAX_BODY_BYTES) in str(exc.value)
+
+
+def test_body_limit_parameter_lets_the_cli_take_more() -> None:
+    body = "x" * (brain.MAX_BODY_BYTES + 100)
+    brain.check_draft(draft(body=body), max_body_bytes=64 * 1024)
+
+
+def test_body_limit_parameter_is_enforced_and_named() -> None:
+    with pytest.raises(BifrostError) as exc:
+        brain.check_draft(draft(body="x" * 101), max_body_bytes=100)
+    assert exc.value.code == "BRAIN_INVALID_INPUT"
+    assert "100 bytes" in str(exc.value)
+
+
 # -------------------------------------------------------------- safe vault path
 
 
