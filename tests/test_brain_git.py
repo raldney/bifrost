@@ -441,3 +441,55 @@ def test_rename_of_an_untracked_inbox_note_commits_only_the_new_file(vault: Path
     assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is True
     assert git(vault, "show", "--name-status", "--format=", "HEAD").split() == ["A", NEW]
     assert _notes(vault) == [NEW]
+
+
+# -------------------------------------------- brain-8: upstream state (read-only)
+
+
+def _commit_dated(cwd: Path, name: str, when: str) -> None:
+    (cwd / name).write_text("x\n")
+    git(cwd, "add", name)
+    subprocess.run(
+        ["git", "-C", str(cwd), "commit", "-q", "-m", name],
+        check=True,
+        env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when},
+    )
+
+
+def test_upstream_state_without_remote_reports_no_remote(tmp_path: Path) -> None:
+    local = tmp_path / "solo"
+    local.mkdir()
+    git(local, "init", "-q", "-b", "main")
+    git(local, "config", "user.email", "t@t")
+    git(local, "config", "user.name", "t")
+    _commit_dated(local, "a.md", "2020-01-01T00:00:00+0000")
+    state = brain_git.upstream_state(local)
+    assert (state.remote, state.tracking, state.unpushed, state.oldest_ts) == (
+        False,
+        False,
+        0,
+        None,
+    )
+
+
+def test_upstream_state_remote_without_upstream_is_not_tracking(repo: Path) -> None:
+    git(repo, "branch", "--unset-upstream")
+    state = brain_git.upstream_state(repo)
+    assert state.remote is True and state.tracking is False
+
+
+def test_upstream_state_counts_unpushed_commits_and_oldest_timestamp(repo: Path) -> None:
+    git(repo, "push", "-q", "-u", "origin", "main")
+    _commit_dated(repo, "old.md", "2020-01-01T00:00:00+0000")
+    _commit_dated(repo, "b.md", "2026-12-01T00:00:00+0000")
+    _commit_dated(repo, "c.md", "2026-12-02T00:00:00+0000")
+    state = brain_git.upstream_state(repo)
+    expected = datetime.fromisoformat("2020-01-01T00:00:00+00:00").timestamp()
+    assert (state.remote, state.tracking, state.unpushed) == (True, True, 3)
+    assert state.oldest_ts == expected
+
+
+def test_upstream_state_after_push_has_nothing_unpushed(repo: Path) -> None:
+    git(repo, "push", "-q", "-u", "origin", "main")
+    state = brain_git.upstream_state(repo)
+    assert (state.tracking, state.unpushed, state.oldest_ts) == (True, 0, None)

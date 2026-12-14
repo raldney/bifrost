@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -296,8 +296,11 @@ def test_verify_brain_unconfigured_even_with_empty_table() -> None:
     assert cli._verify_brain() == []  # pyright: ignore[reportPrivateUsage]
 
 
-def test_verify_brain_passes_when_healthy(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_verify_brain_passes_when_healthy(
+    ready: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     run(capsys, "log", "healthy note")
+    _remote(ready, tmp_path)
     checks = cli._verify_brain()  # pyright: ignore[reportPrivateUsage]
     names = [c.name for c in checks]
     assert {"brain vault", "brain git", "brain index"} <= set(names)
@@ -617,3 +620,105 @@ def test_triage_cli_errors_are_named(
     before = sorted(ready.rglob("*.md"))
     assert code_raised(*argv) == code
     assert sorted(ready.rglob("*.md")) == before
+
+
+# ---------------------------------------------------------------- brain-8: doctor warnings
+
+
+def _checks() -> dict[str, Any]:
+    return {c.name: c for c in cli._verify_brain()}  # pyright: ignore[reportPrivateUsage]
+
+
+def _remote(vault: Path, tmp_path: Path) -> None:
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    git(vault, "remote", "add", "origin", str(bare))
+    git(vault, "push", "-q", "-u", "origin", "HEAD")
+
+
+def test_verify_warns_when_the_vault_has_no_remote(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(capsys, "log", "sem remote")
+    check = _checks()["brain push"]
+    assert check.ok and check.warning
+    assert "no git remote" in check.detail
+    assert "git -C" in check.hint and "remote add" in check.hint
+
+
+def test_verify_counts_unpushed_commits_and_oldest_age(
+    ready: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _remote(ready, tmp_path)
+    for i in range(3):
+        run(capsys, "log", f"nota {i}")
+    check = _checks()["brain push"]
+    assert check.ok and check.warning
+    assert "3 commit(s) not pushed" in check.detail and "oldest 0 day(s)" in check.detail
+    assert check.hint == f"git -C {ready} push"
+
+
+def test_verify_pushed_vault_has_no_brain_warning(
+    ready: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _remote(ready, tmp_path)
+    run(capsys, "reindex")
+    assert not [c for c in cli._verify_brain() if c.warning]  # pyright: ignore[reportPrivateUsage]
+
+
+def test_verify_warns_on_inbox_notes_older_than_14_days(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    today = date.today()
+    old = today - timedelta(days=15)
+    edge = today - timedelta(days=14)
+    (ready / "inbox" / f"{old.isoformat()}-velha-aaaa1111.md").write_text(
+        "---\nid: aaaa1111\n---\nx\n"
+    )
+    (ready / "inbox" / f"{edge.isoformat()}-borda-bbbb2222.md").write_text(
+        "---\nid: bbbb2222\n---\nx\n"
+    )
+    run(capsys, "reindex")
+    check = _checks()["brain inbox"]
+    assert check.ok and check.warning
+    assert f"{old.isoformat()}-velha-aaaa1111.md" in check.detail
+    assert "borda-bbbb2222" not in check.detail
+
+
+def test_verify_warns_on_markdown_over_one_mib_that_the_index_skips(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (ready / "projects" / "alpha").mkdir(parents=True)
+    (ready / "projects" / "alpha" / "big.md").write_text("x" * (1024 * 1024 + 1))
+    (ready / "projects" / "alpha" / "edge.md").write_text("y" * (1024 * 1024))
+    run(capsys, "reindex")
+    check = _checks()["brain oversized"]
+    assert check.ok and check.warning
+    assert "projects/alpha/big.md" in check.detail and "edge.md" not in check.detail
+
+
+def test_verify_warns_on_broken_wikilink(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    run(capsys, "log", "veja [[fantasma]] antes")
+    run(capsys, "reindex")
+    check = _checks()["brain links"]
+    assert check.ok and check.warning
+    assert "[[fantasma]]" in check.detail
+
+
+def test_bifrost_never_runs_push_or_pull(
+    ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _remote(ready, tmp_path)
+    real = subprocess.run
+    calls: list[list[str]] = []
+
+    def spy(cmd: list[str], *a: Any, **kw: Any) -> Any:
+        calls.append(list(cmd))
+        return real(cmd, *a, **kw)
+
+    monkeypatch.setattr(subprocess, "run", spy)
+    run(capsys, "log", "sem push")
+    run(capsys, "reindex")
+    cli._verify_brain()  # pyright: ignore[reportPrivateUsage]
+    assert calls
+    assert not [tok for cmd in calls for tok in cmd if tok in ("push", "pull", "fetch")]

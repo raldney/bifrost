@@ -156,6 +156,43 @@ The vault is local by default. bifrost never pushes and never pulls. To keep a b
 5. **Check before you push.** The secret guard runs when bifrost writes a note. It does not scan files you
    create or edit in Obsidian, or files you pull from another machine. Review new notes before pushing.
 
+## 10b. Sync options and the restore drill
+
+bifrost never runs `git push` or `git pull`. It only reports what is not yet on the remote, through
+`bifrost doctor`. Pick one way to move the vault between machines:
+
+- **Git remote with a post-commit push hook.** Add a private remote once with
+  `git -C <vault> remote add origin <url>` and `git -C <vault> push -u origin HEAD`. To push in the
+  background after each commit, save this as `<vault>/.git/hooks/post-commit` and make it executable
+  (`chmod +x`):
+
+  ```sh
+  #!/bin/sh
+  # Pushes in the background so the commit returns at once. Errors go to a log file.
+  git push -q origin HEAD >>"$HOME/.cache/brain-push.log" 2>&1 &
+  ```
+
+  `doctor` warns when commits are not pushed (count and age of the oldest) or when no remote exists.
+- **Obsidian Sync.** Syncs the folder through Obsidian's own service. Leave `.brain/` out of the sync
+  (it holds the rebuildable index and the lock), and keep git for history if you want both.
+- **Syncthing.** Syncs any folder between your devices. Ignore `.brain/` the same way. Two devices
+  editing the same note at the same time produce a `.sync-conflict` file: merge it by hand.
+
+Whichever you pick, the Markdown files are the source of truth. The index in `.brain/` can always be
+rebuilt from them.
+
+**Restore drill.** Run it once on a new machine, or after losing the vault, to prove the backup works:
+
+1. Clone the vault: `git clone <url> <new-vault>` (or copy the folder with Obsidian Sync or Syncthing).
+2. Rebuild the index from the Markdown only: `bifrost brain reindex` in a shell that has the vault
+   configured (`bifrost brain init <new-vault>`). It prints `indexed=N`.
+3. Check the counts: `indexed` should equal the number of `.md` notes under `projects/` and `inbox/`
+   (`find <new-vault>/projects <new-vault>/inbox -name '*.md' | wc -l`, folder notes included), and
+   `bifrost brain search "<a word you know>" --all` should find notes you expect.
+
+`bifrost doctor` also flags files it skips (over 1 MiB), wikilinks that point to no note, and inbox
+notes older than 14 days.
+
 ## Troubleshooting
 
 | Symptom | Meaning and fix |
@@ -167,3 +204,7 @@ The vault is local by default. bifrost never pushes and never pulls. To keep a b
 | `BRAIN_RATE_LIMITED` | More than 10 writes in a minute, or 50 in an hour, from this author. Retry later. |
 | `committed: false` and a `commit_warning` | The note is saved on disk and indexed, but not committed. Commit it yourself, after the warning's cause is gone. |
 | `bifrost doctor` warns about untracked notes | Commit those files in the vault. |
+| `brain push`: commits not pushed, or no remote | Push by hand with the command in the hint, or add a remote. bifrost does not push. |
+| `brain inbox`: notes older than 14 days | Triage them with `bifrost brain triage`, then commit. |
+| `brain oversized`: file over 1 MiB, not indexed | Split or shorten the file, then reindex. |
+| `brain links`: wikilink to no note | Create the target note or fix the link, then commit. |

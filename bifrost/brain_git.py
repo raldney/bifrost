@@ -9,6 +9,7 @@ import subprocess
 import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from bifrost.errors import BifrostError
@@ -180,3 +181,25 @@ def commit_rename(vault: Path, message: str, old: str, new: str) -> bool:
     if not done:
         _unstage(vault, targets)
     return done
+
+
+# ------------------------------------------------------------------ upstream (read-only)
+
+
+@dataclass(frozen=True)
+class Upstream:
+    remote: bool
+    tracking: bool
+    unpushed: int
+    oldest_ts: float | None
+
+
+def upstream_state(vault: Path) -> Upstream:
+    """Remote and upstream presence plus the commits not yet on `@{u}`. Read-only: never pushes."""
+    if not _lines(_git(vault, "remote")):
+        return Upstream(remote=False, tracking=False, unpushed=0, oldest_ts=None)
+    if _git(vault, "rev-parse", "--verify", "-q", "@{u}").returncode != 0:
+        return Upstream(remote=True, tracking=False, unpushed=0, oldest_ts=None)
+    stamps = [int(s) for s in _lines(_git(vault, "log", "--format=%ct", "@{u}..HEAD"))]
+    oldest = float(min(stamps)) if stamps else None
+    return Upstream(remote=True, tracking=True, unpushed=len(stamps), oldest_ts=oldest)

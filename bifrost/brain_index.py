@@ -9,15 +9,15 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
 from bifrost import brain_git
-from bifrost.brain import KINDS, parse_frontmatter, read_nofollow, safe_vault_path
+from bifrost.brain import KINDS, Value, parse_frontmatter, read_nofollow, safe_vault_path
 from bifrost.brain_config import SLUG_RE
 from bifrost.errors import BifrostError
 
@@ -91,14 +91,6 @@ class ReindexStats:
     removed: int = 0
     unchanged: int = 0
     skipped: int = 0
-
-
-@dataclass(frozen=True)
-class Diagnostics:
-    duplicate_ids: dict[str, list[str]]
-    untracked: list[str]
-    index_readable: bool
-    index_error: str = ""
 
 
 def epoch(when: datetime) -> float:
@@ -284,8 +276,8 @@ def _is_folder_note(rel: Path) -> bool:
     return rel.parts[0] == "projects" and len(rel.parts) == 3 and rel.stem == rel.parts[1]
 
 
-def _candidates(vault: Path) -> list[tuple[Path, os.stat_result]]:
-    found: list[tuple[Path, os.stat_result]] = []
+def _regular_md(vault: Path) -> Iterator[tuple[Path, os.stat_result]]:
+    """Every regular `.md` under the scan roots (no symlinks, no `.tmp.` files), any size."""
     for scan in SCAN_ROOTS:
         root = vault / scan
         if root.is_symlink() or not root.is_dir():
@@ -295,13 +287,17 @@ def _candidates(vault: Path) -> list[tuple[Path, os.stat_result]]:
                 if not name.endswith(".md") or name.startswith(".tmp."):
                     continue
                 full = Path(dirpath) / name
-                rel = full.relative_to(vault)
                 st = full.lstat()
-                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
-                    continue
-                if not _is_folder_note(rel):
-                    found.append((rel, st))
-    return found
+                if stat.S_ISREG(st.st_mode):
+                    yield full.relative_to(vault), st
+
+
+def _candidates(vault: Path) -> list[tuple[Path, os.stat_result]]:
+    return [
+        (rel, st)
+        for rel, st in _regular_md(vault)
+        if st.st_size <= MAX_FILE_BYTES and not _is_folder_note(rel)
+    ]
 
 
 def _reindex(conn: sqlite3.Connection, vault: Path, now_ts: float) -> ReindexStats:
@@ -520,6 +516,56 @@ def _untracked(vault: Path) -> list[str]:
     return out
 
 
+def _oversized(vault: Path) -> list[str]:
+    """Markdown files the index skips because they are over `MAX_FILE_BYTES`."""
+    return sorted(rel.as_posix() for rel, st in _regular_md(vault) if st.st_size > MAX_FILE_BYTES)
+
+
+def _link_target(raw: str) -> str:
+    """`[[x|alias]]`, `[[x#heading]]` and `[[ x ]]` all point at note `x`."""
+    return raw[2:-2].split("|", 1)[0].split("#", 1)[0].strip().casefold()
+
+
+def _known_names(vault: Path, meta: dict[str, Value], rel: Path) -> set[str]:
+    names = {rel.stem.casefold(), str(meta.get("id", "")).casefold()}
+    aliases = meta.get("aliases")
+    if isinstance(aliases, list):
+        names.update(a.casefold() for a in aliases)
+    return names
+
+
+def _broken_wikilinks(vault: Path) -> list[str]:
+    """One pass over the indexed notes: each `[[x]]` must name a file, an id or an alias."""
+    names: set[str] = set()
+    links: list[tuple[str, str]] = []
+    projects = vault / "projects"
+    if projects.is_dir():
+        names.update(p.name.casefold() for p in projects.iterdir() if p.is_dir())
+    for rel, _st in _candidates(vault):
+        try:
+            meta, body = parse_frontmatter(read_nofollow(vault / rel))
+        except OSError, BifrostError:
+            continue
+        names.update(_known_names(vault, meta, rel))
+        links.extend((rel.as_posix(), m) for m in _WIKILINK_RE.findall(body))
+    broken = {
+        f"{path} -> {raw}"
+        for path, raw in links
+        if (target := _link_target(raw)) and target not in names
+    }
+    return sorted(broken)
+
+
+@dataclass(frozen=True)
+class Diagnostics:
+    duplicate_ids: dict[str, list[str]]
+    untracked: list[str]
+    index_readable: bool
+    index_error: str = ""
+    oversized: list[str] = field(default_factory=list[str])
+    broken_links: list[str] = field(default_factory=list[str])
+
+
 def _duplicates(conn: sqlite3.Connection) -> dict[str, list[str]]:
     dups: dict[str, list[str]] = {}
     sql = (
@@ -532,14 +578,17 @@ def _duplicates(conn: sqlite3.Connection) -> dict[str, list[str]]:
 
 
 def diagnostics(vault: Path) -> Diagnostics:
-    """Read-only health report: duplicate ids, git-untracked notes, index readability."""
+    """Read-only health report: duplicate ids, git-untracked notes, index readability,
+    oversized files the index skips, and wikilinks that resolve to no note."""
     untracked = _untracked(vault)
+    oversized = _oversized(vault)
+    broken = _broken_wikilinks(vault)
     db = vault / _DB
     try:
         safe_vault_path(vault, _DB)
         if not db.exists():
-            return Diagnostics({}, untracked, False, "index.db is missing")
+            return Diagnostics({}, untracked, False, "index.db is missing", oversized, broken)
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5.0)) as conn:
-            return Diagnostics(_duplicates(conn), untracked, True)
+            return Diagnostics(_duplicates(conn), untracked, True, "", oversized, broken)
     except (sqlite3.DatabaseError, BifrostError) as e:
-        return Diagnostics({}, untracked, False, str(e))
+        return Diagnostics({}, untracked, False, str(e), oversized, broken)
