@@ -276,3 +276,41 @@ def test_merge_passes_phase_branch_and_base_to_script_via_env(repo, tmp_path, mo
         "1-1-perfect", "a", "feat/cancel-1-1-perfect", base
     )  # fmt: skip
     assert review.isdigit()
+
+
+def test_mark_merged_records_work_done_outside_the_flow(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    assert (
+        run(repo, db, "seed", seed_json(tmp_path, [phase("a"), phase("b", blocked_by=["a"])])) == 0
+    )
+    sha = git(repo, "rev-parse", "origin/integ")
+    capsys.readouterr()
+    assert run(repo, db, "mark-merged", "a", "--sha", sha, "--no-fetch") == 0
+    assert json.loads(capsys.readouterr().out) == {"phase": "a", "merged_sha": sha}
+    con = core.open_db(db)
+    assert core.phase_status(con, "a", T0) == "MERGED"
+    assert core.phase_status(con, "b", T0) == "OPEN"  # unblocked
+
+
+def test_mark_merged_refuses_sha_outside_the_base(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    assert run(repo, db, "seed", seed_json(tmp_path, [phase("a")])) == 0
+    git(repo, "checkout", "-q", "-b", "loose")
+    commit_file(repo, "loose.txt", "x", "outside the base")
+    outside = git(repo, "rev-parse", "HEAD")
+    git(repo, "checkout", "-q", "main")
+    assert run(repo, db, "mark-merged", "a", "--sha", outside, "--no-fetch") == 1
+    assert "is not an ancestor" in capsys.readouterr().err
+    assert core.phase_status(core.open_db(db), "a", T0) == "OPEN"
+
+
+def test_mark_merged_refuses_a_dropped_or_merged_phase(repo, tmp_path, capsys):
+    db = tmp_path / "s.db"
+    assert run(repo, db, "seed", seed_json(tmp_path, [phase("a"), phase("b")])) == 0
+    sha = git(repo, "rev-parse", "origin/integ")
+    assert run(repo, db, "abandon", "b", "--reason", "out of scope") == 0
+    assert run(repo, db, "mark-merged", "b", "--sha", sha, "--no-fetch") == 1
+    assert "is DROPPED" in capsys.readouterr().err
+    assert run(repo, db, "mark-merged", "a", "--sha", sha, "--no-fetch") == 0
+    assert run(repo, db, "mark-merged", "a", "--sha", sha, "--no-fetch") == 1
+    assert "already merged" in capsys.readouterr().err
