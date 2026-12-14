@@ -961,3 +961,147 @@ def test_status_filter_keeps_cross_project_isolation(world: tuple[Path, Path, Pa
     assert [h.id for h in scoped.hits] == [new.note_id]
     widened = brain.recall(alpha, brain.RecallQuery("cache", all_projects=True), now=later)
     assert [h.id for h in widened.hits] == [new.note_id]
+
+
+# ---------------------------------------------------------------- archived (brain-7)
+
+
+def _archived_pair(vault: Path, *, archiver_status: str = "active", project: str = "alpha") -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    put(
+        vault,
+        f"projects/{project}/arq.md",
+        note_text(
+            "arquivada", nid="arq00001", project=project, archives_id="old00001",
+            status=archiver_status,
+        ),
+    )  # fmt: skip
+    brain_index.reindex(vault, T0_TS)
+
+
+def test_active_archive_note_makes_old_one_archived_and_hides_it(vault: Path) -> None:
+    before = put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    _archived_pair(vault)
+    raw = before.read_bytes()
+    assert find(vault, "cache") == []
+    hits = brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
+    assert {h.id: h.status for h in hits} == {"old00001": "archived"}
+    assert before.read_bytes() == raw
+
+
+def test_archived_is_reported_by_all_status_and_get_note(vault: Path) -> None:
+    _archived_pair(vault)
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "archived"
+
+
+def test_inactive_archiver_does_not_archive(vault: Path) -> None:
+    _archived_pair(vault, archiver_status="draft")
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "active"
+
+
+def test_archive_from_another_project_does_not_count(vault: Path) -> None:
+    _archived_pair(vault, project="beta")
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "active"
+
+
+def test_own_status_archived_is_reported(vault: Path) -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache", nid="o1", status="archived"))
+    brain_index.reindex(vault, T0_TS)
+    hit = brain_index.get_note(vault, "o1", "alpha", T0_TS)
+    assert hit is not None and hit.status == "archived"
+
+
+# ---------------------------------------------------------------- CLI retirement (brain-7)
+
+
+def test_supersede_note_writes_a_new_note_and_leaves_the_old_bytes(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    new = brain.journal_note(alpha, draft("cache v2"), now=T0 + timedelta(seconds=1))
+    old_file = vault / old.path
+    before = old_file.read_bytes()
+    result = brain.supersede_note(alpha, old.note_id, new.note_id, now=T0 + timedelta(seconds=2))
+    assert old_file.read_bytes() == before
+    marker = vault / result.path
+    assert f"supersedes_id: {old.note_id}" in marker.read_text() or (
+        f'supersedes_id: "{old.note_id}"' in marker.read_text()
+    )
+    hits = brain_index.search(
+        vault, SearchQuery("cache", "alpha", status=None), T0.replace(tzinfo=UTC).timestamp() + 9
+    )
+    assert {h.id: h.status for h in hits}[old.note_id] == "superseded"
+    assert old.path not in find(vault, "cache v1")
+
+
+def test_supersede_note_by_must_be_an_existing_active_note_of_the_project(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, beta = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    other = seed_beta(vault, beta)
+    with pytest.raises(BifrostError) as unknown:
+        brain.supersede_note(alpha, old.note_id, "zzzz0000", now=T0)
+    with pytest.raises(BifrostError) as cross:
+        brain.supersede_note(alpha, old.note_id, other.note_id, now=T0)
+    with pytest.raises(BifrostError) as itself:
+        brain.supersede_note(alpha, old.note_id, old.note_id, now=T0)
+    assert code_of(unknown) == "BRAIN_NOTE_NOT_FOUND"
+    assert code_of(cross) == "BRAIN_NOTE_NOT_FOUND"
+    assert code_of(itself) == "BRAIN_INVALID_INPUT"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+def test_supersede_unknown_old_id_writes_nothing(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, _ = world
+    brain.journal_note(alpha, draft("cache v1"), now=T0)
+    with pytest.raises(BifrostError) as exc:
+        brain.supersede_note(alpha, "zzzz0000", "zzzz1111", now=T0)
+    assert code_of(exc) == "BRAIN_NOTE_NOT_FOUND"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+def test_archive_note_hides_the_old_note_and_never_edits_it(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    old_file = vault / old.path
+    before = old_file.read_bytes()
+    result = brain.archive_note(
+        alpha, old.note_id, reason="saiu de uso", now=T0 + timedelta(seconds=1)
+    )
+    assert old_file.read_bytes() == before
+    assert "archives_id" in (vault / result.path).read_text()
+    assert old.path not in find(vault, "cache v1")
+    hits = brain_index.search(
+        vault, SearchQuery("cache", "alpha", status=None), T0.replace(tzinfo=UTC).timestamp() + 9
+    )
+    assert {h.id: h.status for h in hits}[old.note_id] == "archived"
+
+
+def test_archive_note_unknown_or_foreign_id_is_refused_and_writes_nothing(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, beta = world
+    other = seed_beta(vault, beta)
+    for bad in ("zzzz0000", other.note_id):
+        with pytest.raises(BifrostError) as exc:
+            brain.archive_note(alpha, bad, now=T0)
+        assert code_of(exc) == "BRAIN_NOTE_NOT_FOUND"
+    assert not list((vault / "projects" / "alpha").glob("2026-*.md"))
+
+
+def test_archive_reason_with_a_secret_is_refused_and_writes_nothing(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    with pytest.raises(BifrostError) as exc:
+        brain.archive_note(alpha, old.note_id, reason="token=abcdefghijklmnop1234", now=T0)
+    assert code_of(exc) == "BRAIN_SECRET_DETECTED"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1

@@ -22,7 +22,7 @@ from bifrost.brain_config import SLUG_RE
 from bifrost.errors import BifrostError
 
 MAX_FILE_BYTES = 1024 * 1024
-SCHEMA_VERSION = 1  # PRAGMA user_version of index.db; bump when the layout changes
+SCHEMA_VERSION = 2  # PRAGMA user_version of index.db; bump when the layout changes
 ACTIVE_STATUS = "active"
 REINDEX_GATE_S = 5.0
 MIN_LIMIT, MAX_LIMIT = 1, 20
@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS notes(
   status TEXT NOT NULL, date TEXT NOT NULL, created TEXT NOT NULL, created_ts REAL NOT NULL,
   author TEXT NOT NULL, phase TEXT NOT NULL, branch TEXT NOT NULL, source TEXT NOT NULL,
   tags TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, supersedes_id TEXT NOT NULL,
-  mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, sha1 TEXT NOT NULL);
+  archives_id TEXT NOT NULL, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, sha1 TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS notes_id ON notes(id);
 CREATE INDEX IF NOT EXISTS notes_project_created ON notes(project, created_ts);
 CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
@@ -49,7 +49,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
 _EFFECTIVE_STATUS = """CASE WHEN n.status = 'superseded' OR EXISTS(
   SELECT 1 FROM notes s WHERE s.project = n.project AND s.supersedes_id = n.id
   AND s.supersedes_id != '' AND s.status = 'active' AND s.path != n.path)
-  THEN 'superseded' ELSE n.status END"""
+  THEN 'superseded' WHEN n.status = 'archived' OR EXISTS(
+  SELECT 1 FROM notes a WHERE a.project = n.project AND a.archives_id = n.id
+  AND a.archives_id != '' AND a.status = 'active' AND a.path != n.path)
+  THEN 'archived' ELSE n.status END"""
 _COLUMNS = (
     "n.path, n.id, n.project, n.kind, " + _EFFECTIVE_STATUS + ", n.date, n.created, n.created_ts, "
     "n.author, n.tags, n.title, n.body, n.supersedes_id"
@@ -253,7 +256,8 @@ def _parse(vault: Path, rel: Path, st: os.stat_result) -> _Row:
         _text(meta, "status") or "active", _text(meta, "date"), created,
         _created_ts(created, st.st_mtime_ns), _text(meta, "author"), _text(meta, "phase"),
         _text(meta, "branch"), _text(meta, "source") or "human", json.dumps(tags),
-        title, body, _text(meta, "supersedes_id"), st.st_mtime_ns, st.st_size,
+        title, body, _text(meta, "supersedes_id"), _text(meta, "archives_id"),
+        st.st_mtime_ns, st.st_size,
         hashlib.sha1(body.encode()).hexdigest(),
     )  # fmt: skip
     return _Row(values, (rel.as_posix(), title, body, " ".join(tags), project))
@@ -262,7 +266,7 @@ def _parse(vault: Path, rel: Path, st: os.stat_result) -> _Row:
 def _upsert(conn: sqlite3.Connection, row: _Row) -> None:
     path = row.values[0]
     conn.execute("DELETE FROM notes_fts WHERE path = ?", (path,))
-    conn.execute(f"INSERT OR REPLACE INTO notes VALUES ({','.join('?' * 19)})", row.values)
+    conn.execute(f"INSERT OR REPLACE INTO notes VALUES ({','.join('?' * 20)})", row.values)
     conn.execute(
         "INSERT INTO notes_fts(path, title, body, tags, project) VALUES (?,?,?,?,?)", row.fts
     )

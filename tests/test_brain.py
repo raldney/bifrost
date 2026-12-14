@@ -934,3 +934,148 @@ def test_journal_note_default_clock_is_local(
     assert created.endswith("-03:00")
     assert meta["date"] == created[:10]
     assert res.path.name.startswith(created[:10])
+
+
+# ------------------------------------------------------------ inbox triage (brain-7)
+
+
+@pytest.fixture
+def ready_app(ready_vault: Path) -> Path:
+    """A vault with the `app` and `x` project folder notes, committed."""
+    for slug in ("app", "x"):
+        note = ready_vault / "projects" / slug / f"{slug}.md"
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(f"---\ntitle: {slug}\n---\n# {slug}\n", "utf-8")
+    commit_vault(ready_vault, "projects")
+    return ready_vault
+
+
+def put_inbox(
+    vault: Path, nid: str, created: str, title: str = "ideia", tags: tuple[str, ...] = ()
+) -> str:
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "aliases": [title], "project": "inbox", "kind": "note",
+        "status": "active", "date": created[:10], "created": created, "author": "ag",
+        "source": "cli", "tags": list(tags),
+    }  # fmt: skip
+    rel = f"inbox/{created[:10]}-{nid}.md"
+    path = vault / rel
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"{brain.dump_frontmatter(meta)}\n# {title}\n\ncorpo da ideia\n", "utf-8")
+    return rel
+
+
+def commit_vault(vault: Path, message: str = "seed") -> None:
+    git(vault, "add", "-A")
+    git(vault, "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "-m", message)
+
+
+def vault_commits(vault: Path) -> list[str]:
+    return git(vault, "log", "--format=%s").splitlines()
+
+
+def test_list_inbox_is_oldest_first_and_skips_tmp_files(ready_app: Path) -> None:
+    put_inbox(ready_app, "bbbb2222", "2026-11-20T10:00:00")
+    put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    (ready_app / "inbox" / ".tmp.1.abcd.md").write_text("---\n---\n", "utf-8")
+    assert [n.id for n in brain.list_inbox(ready_app)] == ["aaaa1111", "bbbb2222"]
+
+
+def test_triage_moves_the_note_sets_kind_tags_and_hub_link(ready_app: Path) -> None:
+    rel = put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00", tags=("x",))
+    commit_vault(ready_app)
+    opts = brain.TriageOptions(kind="pitfall", tags=("cache", "ttl"))
+    new = brain.triage_inbox_note(ready_app, "aaaa1111", "app", opts)
+    assert new == f"projects/app/{Path(rel).name}"
+    assert not (ready_app / rel).exists()
+    meta, body = brain.parse_frontmatter((ready_app / new).read_text("utf-8"))
+    assert (meta["project"], meta["kind"], meta["tags"]) == ("app", "pitfall", ["cache", "ttl"])
+    assert "[[app]]" in body and "# ideia" in body
+
+
+def test_triage_keeps_kind_and_tags_when_not_given(ready_app: Path) -> None:
+    put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00", tags=("keep",))
+    commit_vault(ready_app)
+    new = brain.triage_inbox_note(ready_app, "aaaa1111", "app")
+    meta, _ = brain.parse_frontmatter((ready_app / new).read_text("utf-8"))
+    assert (meta["kind"], meta["tags"]) == ("note", ["keep"])
+
+
+def test_triage_is_one_commit_with_the_move(ready_app: Path) -> None:
+    put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    commit_vault(ready_app)
+    before = len(vault_commits(ready_app))
+    brain.triage_inbox_note(ready_app, "aaaa1111", "app", brain.TriageOptions("decision"))
+    assert len(vault_commits(ready_app)) == before + 1
+    assert vault_commits(ready_app)[0] == "journal(app): triage decision - ideia"
+    assert git(ready_app, "diff", "--cached", "--name-only") == ""
+
+
+def test_triage_without_auto_commit_moves_but_does_not_commit(
+    ready_app: Path,
+) -> None:
+    put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    commit_vault(ready_app)
+    before = vault_commits(ready_app)
+    brain.triage_inbox_note(ready_app, "aaaa1111", "app", brain.TriageOptions(auto_commit=False))
+    assert vault_commits(ready_app) == before
+    assert (ready_app / "projects" / "app" / "2026-11-10-aaaa1111.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "code"),
+    [
+        (("zzzz0000", "app"), "BRAIN_NOTE_NOT_FOUND"),
+        (("aaaa1111", "nao-existe"), "BRAIN_PROJECT_NOT_FOUND"),
+        (("aaaa1111", "app", {"kind": "tarefa"}), "BRAIN_INVALID_KIND"),
+        (("aaaa1111", "app", {"tags": ("x" * 41,)}), "BRAIN_INVALID_INPUT"),
+    ],
+)
+def test_triage_bad_input_fails_with_a_named_code_and_writes_nothing(
+    ready_app: Path, args: tuple[object, ...], code: str
+) -> None:
+    put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    put_inbox(ready_app, "bbbb2222", "2026-11-11T09:00:00")
+    commit_vault(ready_app)
+    snapshot = sorted(str(p.relative_to(ready_app)) for p in ready_app.rglob("*.md"))
+    before = vault_commits(ready_app)
+    pos, kw = args[:2], (args[2] if len(args) > 2 else {})
+    with pytest.raises(BifrostError) as exc:
+        brain.triage_inbox_note(ready_app, *pos, brain.TriageOptions(**kw))  # pyright: ignore[reportArgumentType]
+    assert code_of(exc) == code
+    assert sorted(str(p.relative_to(ready_app)) for p in ready_app.rglob("*.md")) == snapshot
+    assert vault_commits(ready_app) == before
+
+
+def test_triage_interrupted_during_commit_leaves_no_half_move(
+    ready_app: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    commit_vault(ready_app)
+    original = (ready_app / rel).read_bytes()
+    before = vault_commits(ready_app)
+
+    def interrupted(*_args: object) -> bool:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(brain.brain_git, "commit_rename", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        brain.triage_inbox_note(ready_app, "aaaa1111", "app", brain.TriageOptions("decision"))
+    assert (ready_app / rel).read_bytes() == original
+    assert not (ready_app / "projects" / "app" / Path(rel).name).exists()
+    assert vault_commits(ready_app) == before
+    assert git(ready_app, "diff", "--cached", "--name-only") == ""
+
+
+def test_triage_refused_commit_rolls_the_move_back(
+    ready_app: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rel = put_inbox(ready_app, "aaaa1111", "2026-11-10T09:00:00")
+    commit_vault(ready_app)
+    original = (ready_app / rel).read_bytes()
+    monkeypatch.setattr(brain.brain_git, "commit_rename", lambda *_a: False)
+    with pytest.raises(BifrostError) as exc:
+        brain.triage_inbox_note(ready_app, "aaaa1111", "app")
+    assert code_of(exc) == "BRAIN_GIT_FAILED"
+    assert (ready_app / rel).read_bytes() == original
+    assert not (ready_app / "projects" / "app" / Path(rel).name).exists()

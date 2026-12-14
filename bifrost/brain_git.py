@@ -153,3 +153,30 @@ def untracked(vault: Path, rels: Sequence[str]) -> list[str]:
     """The subset of `rels` that exists on disk and git does not track yet."""
     tracked = set(_lines(_git(vault, "ls-files", "--", *rels)))
     return [r for r in rels if r not in tracked and (vault / r).is_file()]
+
+
+def _unstage(vault: Path, targets: Sequence[str]) -> None:
+    _git(vault, "reset", "-q", "--", *targets)
+
+
+def commit_rename(vault: Path, message: str, old: str, new: str) -> bool:
+    """Commits a move as ONE commit: `old` is deleted when it is tracked (an inbox note that was
+    never committed contributes nothing), `new` is added. `False` means nothing was committed and
+    both paths are back to their state in HEAD; the caller undoes the files."""
+    targets = [old, new]
+    if _preflight(vault, targets) or not _has_head(vault):
+        return False
+    paths = targets if _lines(_git(vault, "ls-files", "--", old)) else [new]
+    identity = _identity(vault)
+    try:
+        staged_ok = _git(vault, "add", "-A", "--", *paths).returncode == 0
+        done = staged_ok and _git(
+            vault, "commit", "--only", "--no-verify", "-m", message, "--", *paths,
+            identity=identity,
+        ).returncode == 0  # fmt: skip
+    except BaseException:
+        _unstage(vault, targets)
+        raise
+    if not done:
+        _unstage(vault, targets)
+    return done

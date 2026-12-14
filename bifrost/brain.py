@@ -293,6 +293,8 @@ class NoteDraft:
     source: str = "explicit"
     supersedes: str = ""
     supersedes_id: str = ""
+    archives: str = ""
+    archives_id: str = ""
 
 
 _SECRET_PATTERNS = {
@@ -382,6 +384,9 @@ def _note_meta(draft: NoteDraft, project: str, note_id: str, now: datetime) -> d
         meta["supersedes"] = draft.supersedes
     if draft.supersedes_id:
         meta["supersedes_id"] = draft.supersedes_id
+    if draft.archives_id:
+        meta["archives"] = draft.archives
+        meta["archives_id"] = draft.archives_id
     return meta
 
 
@@ -491,6 +496,17 @@ def _with_supersedes(conn: sqlite3.Connection, project: str, draft: NoteDraft) -
     return replace(draft, supersedes=f"[[{Path(target.path).stem}]]", supersedes_id=target.id)
 
 
+def _with_archives(conn: sqlite3.Connection, project: str, draft: NoteDraft) -> NoteDraft:
+    from bifrost import brain_index
+
+    if not draft.archives_id:
+        return draft
+    target = brain_index.find_by_id(conn, draft.archives_id, project)
+    if target is None:
+        raise _err("BRAIN_NOTE_NOT_FOUND", "archive target not found in this project")
+    return replace(draft, archives=f"[[{Path(target.path).stem}]]", archives_id=target.id)
+
+
 def _precheck(vault: Path, project: str, draft: NoteDraft, now_ts: float) -> NoteDraft | NoteResult:
     """Under `vault.lock`: dedup, then rate limit, then supersedes validation."""
     from bifrost import brain_index
@@ -501,7 +517,7 @@ def _precheck(vault: Path, project: str, draft: NoteDraft, now_ts: float) -> Not
         if dup := brain_index.find_duplicate(conn, project, draft.title, draft.body, since):
             return NoteResult(Path(dup.path), note_id=dup.id, deduplicated=True)
         _check_rate(conn, draft.author, now_ts)
-        return _with_supersedes(conn, project, draft)
+        return _with_archives(conn, project, _with_supersedes(conn, project, draft))
 
     return brain_index.with_index(vault, run, now_ts, locked=True)
 
@@ -534,6 +550,236 @@ def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -
         if not cfg.auto_commit:
             return NoteResult(rel, note_id=_id_of(rel))
         return _auto_commit(vault, ref, gate, rel)
+
+
+def _retire_target(repo: Path, note_id: str, now: datetime | None) -> tuple[Path, ProjectRef, Hit]:
+    """The vault, project and index row of an existing note of the current project (B-01)."""
+    from bifrost import brain_index
+
+    _, ref, vault = _open_vault(repo)
+    hit = brain_index.get_note(vault, note_id, ref.slug, _epoch(now))
+    if hit is None:
+        raise _err("BRAIN_NOTE_NOT_FOUND", "note not found")
+    return vault, ref, hit
+
+
+def _retirement_draft(old: Hit, *, title: str, body: str, author: str, archive: bool) -> NoteDraft:
+    """The new note that retires `old`: `archives_id` when archiving, else `supersedes_id`."""
+    return NoteDraft(
+        kind=old.kind,
+        title=f"{title} {old.title}"[:MAX_TITLE],
+        body=body,
+        author=author,
+        source="cli",
+        supersedes_id="" if archive else old.id,
+        archives_id=old.id if archive else "",
+    )
+
+
+def supersede_note(
+    repo: Path, old_id: str, by_id: str, *, author: str = "human", now: datetime | None = None
+) -> NoteResult:
+    """Writes a NEW note that supersedes `old_id` and points at the existing active note
+    `by_id`. The old file is never edited; the replacement is what the human already wrote."""
+    _, _, old = _retire_target(repo, old_id, now)
+    _, _, replacement = _retire_target(repo, by_id, now)
+    if replacement.id == old.id:
+        raise _err("BRAIN_INVALID_INPUT", "a note cannot supersede itself")
+    from bifrost import brain_index
+
+    if replacement.status != brain_index.ACTIVE_STATUS:
+        raise _err("BRAIN_INVALID_INPUT", "the replacement must be an active note")
+    stem = Path(replacement.path).stem
+    draft = _retirement_draft(
+        old, title="Supersedes", body=f"Replaced by [[{stem}]].", author=author,
+        archive=False,
+    )  # fmt: skip
+    return journal_note(repo, draft, now=now)
+
+
+def archive_note(
+    repo: Path,
+    note_id: str,
+    *,
+    reason: str = "",
+    author: str = "human",
+    now: datetime | None = None,
+) -> NoteResult:
+    """Writes a NEW note that archives `note_id`; the old file is never edited."""
+    _, _, old = _retire_target(repo, note_id, now)
+    text = reason.strip() or "Archived without reason."
+    body = f"{text}\n\nArchived note: [[{Path(old.path).stem}]]."
+    draft = _retirement_draft(
+        old, title="Archived", body=body, author=author, archive=True,
+    )  # fmt: skip
+    return journal_note(repo, draft, now=now)
+
+
+# ------------------------------------------------------------------ inbox triage
+
+
+INBOX_DIR = "inbox"
+
+
+@dataclass(frozen=True)
+class InboxNote:
+    id: str
+    title: str
+    created: str
+    path: str
+
+
+@dataclass(frozen=True)
+class _InboxFile:
+    rel: Path
+    raw: bytes
+    props: dict[str, Value]
+    body: str
+
+
+def _inbox_paths(vault: Path) -> list[Path]:
+    root = safe_vault_path(vault, INBOX_DIR)
+    if not root.is_dir() or root.is_symlink():
+        return []
+    return sorted(
+        p for p in root.glob("*.md") if p.is_file() and not p.is_symlink()
+        and not p.name.startswith(".tmp.")
+    )  # fmt: skip
+
+
+def _read_inbox(vault: Path, path: Path) -> _InboxFile:
+    rel = path.relative_to(vault)
+    props, body = parse_frontmatter(read_nofollow(safe_vault_path(vault, rel)))
+    return _InboxFile(rel, path.read_bytes(), props, body)
+
+
+def _created_epoch(created: Value) -> float:
+    from bifrost import brain_index
+
+    try:
+        return brain_index.epoch(datetime.fromisoformat(str(created)))
+    except ValueError:
+        return 0.0
+
+
+def list_inbox(vault: Path) -> list[InboxNote]:
+    """Inbox notes, oldest first (by `created`, then path). Read-only."""
+    notes: list[InboxNote] = []
+    for path in _inbox_paths(vault):
+        note = _read_inbox(vault, path)
+        title = note.props.get("title")
+        notes.append(
+            InboxNote(
+                id=str(note.props.get("id") or ""),
+                title=str(title) if isinstance(title, str) and title else path.stem,
+                created=str(note.props.get("created") or ""),
+                path=note.rel.as_posix(),
+            )
+        )
+    return sorted(notes, key=lambda n: (_created_epoch(n.created), n.path))
+
+
+def _find_inbox(vault: Path, note_id: str) -> _InboxFile:
+    for path in _inbox_paths(vault):
+        note = _read_inbox(vault, path)
+        if note.props.get("id") == note_id:
+            return note
+    raise _err("BRAIN_NOTE_NOT_FOUND", "no inbox note with that id")
+
+
+@dataclass(frozen=True)
+class TriageOptions:
+    """What a triage changes; `None` keeps the note's own kind or tags."""
+
+    kind: str | None = None
+    tags: tuple[str, ...] | None = None
+    auto_commit: bool = True
+
+
+def _tag_list(value: Value) -> list[str]:
+    return list(value) if isinstance(value, list) else []
+
+
+def _triaged_text(note: _InboxFile, project: str, opts: TriageOptions) -> str:
+    """The moved note's bytes: project, kind and tags set, `[[project]]` hub link added."""
+    new_kind = opts.kind or str(note.props.get("kind") or "note")
+    new_tags = list(opts.tags) if opts.tags is not None else _tag_list(note.props.get("tags"))
+    check_draft(
+        NoteDraft(
+            kind=new_kind,
+            title=str(note.props.get("title") or ""),
+            body=note.body,
+            tags=tuple(new_tags),
+        )
+    )
+    meta: dict[str, Value] = {**note.props, "project": project, "kind": new_kind, "tags": new_tags}
+    return f"{dump_frontmatter(meta)}[[{project}]]\n{note.body}"
+
+
+def _check_triage_target(vault: Path, project: str, kind: str | None) -> None:
+    if not SLUG_RE.fullmatch(project) or not (
+        safe_vault_path(vault, Path("projects") / project / f"{project}.md").is_file()
+    ):
+        raise _err(
+            "BRAIN_PROJECT_NOT_FOUND", f"project '{project}' has no folder note in the vault"
+        )
+    if kind is not None and kind not in KINDS:
+        raise _err("BRAIN_INVALID_KIND", f"kind must be one of {', '.join(KINDS)}")
+
+
+def _undo_move(vault: Path, note: _InboxFile, new_path: Path) -> None:
+    new_path.unlink(missing_ok=True)
+    old_path = safe_vault_path(vault, note.rel)
+    if not old_path.exists():
+        _atomic_write(old_path, note.raw, 0o644)
+
+
+def _move_note(
+    vault: Path, note: _InboxFile, new_rel: Path, text: str, message: str | None
+) -> None:
+    """Writes the moved copy, removes the inbox file and, when `message` is given, commits both
+    paths as ONE commit. Any failure (or an interrupt) restores the inbox file and removes the
+    copy, so nothing is left half-moved."""
+    new_path = safe_vault_path(vault, new_rel)
+    if new_path.exists():
+        raise _err("BRAIN_INVALID_INPUT", "a note with this name already exists in the project")
+    try:
+        _atomic_write(new_path, text.encode(), 0o644)
+        safe_vault_path(vault, note.rel).unlink()
+        if message is not None and not brain_git.commit_rename(
+            vault, message, note.rel.as_posix(), new_rel.as_posix()
+        ):
+            raise _err("BRAIN_GIT_FAILED", "triage not committed; the note stays in the inbox")
+    except BaseException:
+        _undo_move(vault, note, new_path)
+        raise
+
+
+def _refresh_index(vault: Path) -> None:
+    from bifrost import brain_index
+
+    with contextlib.suppress(BifrostError, sqlite3.Error):
+        brain_index.reindex(vault, _epoch(None))
+
+
+def triage_inbox_note(
+    vault: Path, note_id: str, project: str, opts: TriageOptions | None = None
+) -> str:
+    """Moves one inbox note into `projects/<project>/`, sets kind/tags and the hub link, and
+    commits the move as ONE commit. Returns the new vault-relative path. Validation runs
+    before anything is written."""
+    opts = opts or TriageOptions()
+    _check_triage_target(vault, project, opts.kind)
+    with brain_git.vault_lock(vault):
+        note = _find_inbox(vault, note_id)
+        text = _triaged_text(note, project, opts)
+        new_rel = Path("projects") / project / note.rel.name
+        kind = opts.kind or str(note.props.get("kind") or "note")
+        title = str(note.props.get("title") or "")
+        message = f"journal({project}): triage {kind} - {title}" if opts.auto_commit else None
+        _move_note(vault, note, new_rel, text, message)
+    _refresh_index(vault)
+    return new_rel.as_posix()
 
 
 def save_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -> Path:
