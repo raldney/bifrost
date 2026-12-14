@@ -5,6 +5,7 @@ import os
 import sqlite3
 import subprocess
 import threading
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -247,7 +248,8 @@ def test_newer_active_note_makes_older_superseded_without_touching_it(vault: Pat
     )
     brain_index.reindex(vault, T0_TS)
     status = {
-        h.id: h.status for h in brain_index.search(vault, SearchQuery("cache", "alpha"), T0_TS)
+        h.id: h.status
+        for h in brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
     }
     assert status == {"old00001": "superseded", "new00001": "active"}
     assert old.read_bytes() == before
@@ -692,7 +694,7 @@ def test_supersedes_marks_old_note_and_never_edits_it(world: tuple[Path, Path, P
     )
     assert old_file.read_bytes() == before
     got = brain.recall(alpha, brain.RecallQuery("cache"), now=T0 + timedelta(seconds=2))
-    assert {h.id: h.status for h in got.hits} == {old.note_id: "superseded", new.note_id: "active"}
+    assert {h.id: h.status for h in got.hits} == {new.note_id: "active"}
     assert f'supersedes_id: "{old.note_id}"' in (vault / new.path).read_text() or (
         f"supersedes_id: {old.note_id}" in (vault / new.path).read_text()
     )
@@ -842,3 +844,120 @@ def test_integrity_error_does_not_trigger_rebuild(
     with pytest.raises(sqlite3.IntegrityError):
         brain_index.with_index(vault, violate, T0_TS)
     assert rebuilt == []
+
+
+# ---------------------------------------------------------------- brain-6: schema, status, clock
+
+
+def _stale_db(vault: Path, *, stamp: int) -> None:
+    """Old layout: `supersedes_id` gone; `stamp` is the user_version left behind."""
+    with closing(sqlite3.connect(vault / ".brain" / "index.db")) as conn:
+        conn.execute("ALTER TABLE notes DROP COLUMN supersedes_id")
+        conn.execute(f"PRAGMA user_version = {stamp}")
+        conn.commit()
+
+
+def _two_cache_notes(vault: Path) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache a", nid="a1"))
+    put(vault, "projects/alpha/b.md", note_text("cache b", nid="b1"))
+    brain_index.reindex(vault, T0_TS)
+
+
+def _spy_rebuild(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    real = brain_index._rebuild  # pyright: ignore[reportPrivateUsage]
+    calls: list[bool] = []
+
+    def spy(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(brain_index, "_rebuild", spy)
+    return calls
+
+
+def test_previous_schema_version_is_rebuilt_without_losing_notes(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_cache_notes(vault)
+    before = db_rows(vault, "SELECT path, id, title, body FROM notes ORDER BY path")
+    _stale_db(vault, stamp=0)
+    calls = _spy_rebuild(monkeypatch)
+    assert sorted(find(vault, "cache")) == ["projects/alpha/a.md", "projects/alpha/b.md"]
+    assert calls == [True]
+    assert db_rows(vault, "SELECT path, id, title, body FROM notes ORDER BY path") == before
+    assert db_rows(vault, "PRAGMA user_version") == [(brain_index.SCHEMA_VERSION,)]
+
+
+def test_stale_columns_under_current_version_are_rebuilt(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_cache_notes(vault)
+    _stale_db(vault, stamp=brain_index.SCHEMA_VERSION)
+    calls = _spy_rebuild(monkeypatch)
+    assert sorted(find(vault, "cache")) == ["projects/alpha/a.md", "projects/alpha/b.md"]
+    assert calls == [True]
+
+
+def test_fresh_index_is_stamped_and_not_rebuilt(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache a", nid="a1"))
+    calls = _spy_rebuild(monkeypatch)
+    brain_index.reindex(vault, T0_TS)
+    assert find(vault, "cache") == ["projects/alpha/a.md"]
+    assert calls == []
+    assert db_rows(vault, "PRAGMA user_version") == [(brain_index.SCHEMA_VERSION,)]
+
+
+def _superseded_pair(vault: Path) -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    put(
+        vault,
+        "projects/alpha/new.md",
+        note_text("cache v2", nid="new00001", supersedes_id="old00001"),
+    )
+    brain_index.reindex(vault, T0_TS)
+
+
+def test_default_search_and_digest_hide_superseded_notes(vault: Path) -> None:
+    _superseded_pair(vault)
+    assert find(vault, "cache") == ["projects/alpha/new.md"]
+    assert find(vault, "") == ["projects/alpha/new.md"]
+    assert [h.id for h in brain_index.digest(vault, "alpha", 7, T0_TS)] == ["new00001"]
+
+
+def test_all_status_returns_superseded_with_its_status(vault: Path) -> None:
+    _superseded_pair(vault)
+    hits = brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
+    assert {h.id: h.status for h in hits} == {"old00001": "superseded", "new00001": "active"}
+
+
+def test_naive_and_offset_created_keep_their_epoch(vault: Path) -> None:
+    put(
+        vault,
+        "projects/alpha/naive.md",
+        note_text("cache n", nid="n1", created="2026-11-25T20:00:00"),
+    )
+    put(
+        vault,
+        "projects/alpha/aware.md",
+        note_text("cache o", nid="o1", created="2026-11-25T20:00:00-03:00"),
+    )
+    brain_index.reindex(vault, T0_TS)
+    ts = {h.id: h.created_ts for h in brain_index.search(vault, SearchQuery("", "alpha"), T0_TS)}
+    assert ts == {"n1": T0_TS, "o1": T0_TS + 3 * 3600}
+
+
+def test_status_filter_keeps_cross_project_isolation(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, beta = world
+    configure(vault, cross=True)
+    old = brain.journal_note(beta, draft("cache beta v1"), now=T0)
+    new = brain.journal_note(
+        beta, draft("cache beta v2", supersedes_id=old.note_id), now=T0 + timedelta(minutes=1)
+    )
+    later = T0 + timedelta(minutes=2)
+    assert brain.recall(alpha, brain.RecallQuery("cache"), now=later).hits == ()
+    scoped = brain.recall(beta, brain.RecallQuery("cache"), now=later)
+    assert [h.id for h in scoped.hits] == [new.note_id]
+    widened = brain.recall(alpha, brain.RecallQuery("cache", all_projects=True), now=later)
+    assert [h.id for h in widened.hits] == [new.note_id]

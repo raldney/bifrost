@@ -17,7 +17,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,9 @@ def register(sub: Any) -> None:
     search.add_argument("--project")
     search.add_argument("-k", "--kind")
     search.add_argument("--all", action="store_true", help="every project")
+    search.add_argument(
+        "--all-status", action="store_true", help="include superseded and other non-active notes"
+    )
     search.add_argument("--limit", type=int, default=SEARCH_LIMIT)
     search.add_argument("--json", action="store_true")
     digest = cmds.add_parser("digest", help="chronological Markdown summary of recent notes")
@@ -175,7 +178,7 @@ def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
         "kind": draft.kind,
         "status": "active",
         "date": when.date().isoformat(),
-        "created": when.replace(microsecond=0, tzinfo=None).isoformat(),
+        "created": when.replace(microsecond=0).isoformat(),
         "author": draft.author,
         "source": draft.source,
         "tags": list(draft.tags),
@@ -187,7 +190,7 @@ def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
 
 def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brain.NoteDraft) -> str:
     """A note for a project given by name (or the inbox) when there is no repo to resolve."""
-    when = datetime.now(UTC)
+    when = datetime.now().astimezone()
     with brain_git.vault_lock(vault):
         rel = (
             brain.write_note(vault, project, draft, now=when)
@@ -243,7 +246,8 @@ def _search(args: argparse.Namespace) -> int:
     project = None if args.all else args.project or _repo_project(cfg)
     if project is None and not args.all:
         raise _err("BRAIN_PROJECT_REQUIRED", "outside a git repository pass --project or --all")
-    query = brain_index.SearchQuery(args.query, project, kind, args.limit)
+    status = None if args.all_status else brain_index.ACTIVE_STATUS
+    query = brain_index.SearchQuery(args.query, project, kind, args.limit, status)
     hits = brain_index.search(vault, query, time.time())
     if args.json:
         _out(json.dumps([dataclasses.asdict(h) for h in hits], ensure_ascii=False, indent=2))

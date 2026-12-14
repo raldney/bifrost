@@ -4,7 +4,9 @@ import json
 import os
 import stat
 import subprocess
-from datetime import datetime
+import time
+from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -897,3 +899,38 @@ def test_set_vault_path_failed_replace_keeps_old_config(
         brain_config.set_vault_path(vault)
     assert path.read_text() == '[brain]\nvault_path = "/old"\n'
     assert not list(path.parent.glob(".tmp.*"))
+
+
+# ---------------------------------------------------------------- brain-6: local clock
+
+NIGHT = datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone(timedelta(hours=-3)))
+
+
+@pytest.fixture
+def local_minus3(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Process clock at UTC-3 (POSIX TZ string, no tzdata needed)."""
+    monkeypatch.setenv("TZ", "<-03>3")
+    time.tzset()
+    yield
+    monkeypatch.undo()
+    time.tzset()
+
+
+def test_write_note_at_21h_local_uses_local_date_and_keeps_offset(ready_vault: Path) -> None:
+    rel = brain.write_note(ready_vault, "app", draft(), now=NIGHT)
+    assert rel.name.startswith("2026-12-14-")
+    meta, _ = brain.parse_frontmatter((ready_vault / rel).read_text())
+    assert meta["date"] == "2026-12-14"
+    assert meta["created"] == "2026-12-14T21:00:00-03:00"
+
+
+def test_journal_note_default_clock_is_local(
+    repo: Path, ready_vault: Path, local_minus3: None
+) -> None:
+    write_user_config(f'[brain]\nvault_path = "{ready_vault}"\nauto_commit = false\n')
+    res = brain.journal_note(repo, draft())
+    meta, _ = brain.parse_frontmatter((ready_vault / res.path).read_text())
+    created = str(meta["created"])
+    assert created.endswith("-03:00")
+    assert meta["date"] == created[:10]
+    assert res.path.name.startswith(created[:10])

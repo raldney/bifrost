@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Iterator, Sequence
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -371,7 +371,7 @@ def test_doctor_prints_brain_warning_line(
 def _created_age_s(path: Path) -> float:
     line = next(ln for ln in path.read_text().splitlines() if ln.startswith("created:"))
     stamp = datetime.fromisoformat(line.split(":", 1)[1].strip().strip('"'))
-    return abs((datetime.now(UTC).replace(tzinfo=None) - stamp).total_seconds())
+    return abs((datetime.now().astimezone() - stamp).total_seconds())
 
 
 @pytest.fixture
@@ -383,7 +383,7 @@ def sao_paulo(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     time.tzset()
 
 
-def test_loose_notes_are_stamped_in_utc_not_local_time(
+def test_loose_notes_are_stamped_in_local_time_with_offset(
     ready: Path, sao_paulo: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run(capsys, "log", "inbox note")
@@ -392,6 +392,7 @@ def test_loose_notes_are_stamped_in_utc_not_local_time(
     proj = next(p for p in notes(ready, "projects/alpha") if p.stem != "alpha")
     assert _created_age_s(inbox) < 120
     assert _created_age_s(proj) < 120
+    assert "-03:00" in inbox.read_text()
 
 
 def test_inbox_slug_is_ascii_folded(ready: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -447,3 +448,45 @@ def test_git_check_is_non_interactive(tmp_path: Path, monkeypatch: pytest.Monkey
     brain_cli._git_check(tmp_path)  # pyright: ignore[reportPrivateUsage]
     assert seen["stdin"] == subprocess.DEVNULL
     assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
+
+
+# ---------------------------------------------------------------- brain-6: clock, --all-status
+
+
+def _note_file(vault: Path, rel: str, title: str, status: str, nid: str) -> None:
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "project": "alpha", "kind": "decision", "status": status,
+        "date": "2026-12-14", "created": "2026-12-14T10:00:00-03:00", "author": "ag", "tags": [],
+    }  # fmt: skip
+    path = vault / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{brain.dump_frontmatter(meta)}\n# {title}\n\ncorpo\n", encoding="utf-8")
+
+
+def test_search_hides_superseded_by_default_and_all_status_shows_it(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _note_file(ready, "projects/alpha/old.md", "cache velha", "superseded", "old00001")
+    _note_file(ready, "projects/alpha/new.md", "cache nova", "active", "new00001")
+    run(capsys, "reindex")
+    _, out, _ = run(capsys, "search", "cache", "--project", "alpha", "--json")
+    assert [h["id"] for h in json.loads(out)] == ["new00001"]
+    _, out, _ = run(capsys, "search", "cache", "--project", "alpha", "--all-status", "--json")
+    assert {h["id"]: h["status"] for h in json.loads(out)} == {
+        "old00001": "superseded",
+        "new00001": "active",
+    }
+
+
+@pytest.mark.parametrize("extra", [[], ["--project", "alpha"]])
+def test_log_outside_a_repo_uses_local_clock_with_offset(
+    ready: Path, sao_paulo: None, capsys: pytest.CaptureFixture[str], extra: list[str]
+) -> None:
+    code, out, _ = run(capsys, "log", "nota do fim do dia", *extra)
+    assert code == 0
+    rel = Path(out.strip())
+    meta, _ = brain.parse_frontmatter((ready / rel).read_text())
+    created = str(meta["created"])
+    assert created.endswith("-03:00")
+    assert meta["date"] == created[:10]
+    assert rel.name.startswith(created[:10])

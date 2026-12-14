@@ -22,6 +22,8 @@ from bifrost.brain_config import SLUG_RE
 from bifrost.errors import BifrostError
 
 MAX_FILE_BYTES = 1024 * 1024
+SCHEMA_VERSION = 1  # PRAGMA user_version of index.db; bump when the layout changes
+ACTIVE_STATUS = "active"
 REINDEX_GATE_S = 5.0
 MIN_LIMIT, MAX_LIMIT = 1, 20
 SCAN_ROOTS = ("projects", "inbox")
@@ -77,6 +79,7 @@ class SearchQuery:
     project: str | None = None
     kind: str | None = None
     limit: int = 5
+    status: str | None = ACTIVE_STATUS  # effective status; None = every status
 
 
 @dataclass(frozen=True)
@@ -115,15 +118,42 @@ def _connect(path: Path, *, wal: bool = True) -> sqlite3.Connection:
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute(f"PRAGMA journal_mode = {'WAL' if wal else 'DELETE'}")
-        conn.executescript(_SCHEMA)
+        _create_schema(conn)
     except BaseException:
         conn.close()
         raise
     return conn
 
 
-def _is_corruption(exc: sqlite3.DatabaseError) -> bool:
+class StaleSchema(Exception):
+    """The database was written by another schema version; it is rebuilt from the Markdown."""
+
+
+def _is_corruption(exc: BaseException) -> bool:
     return type(exc) is sqlite3.DatabaseError
+
+
+def _needs_rebuild(exc: BaseException) -> bool:
+    if isinstance(exc, StaleSchema):
+        return True
+    if isinstance(exc, sqlite3.OperationalError):
+        return "no such column" in str(exc) or "no such table" in str(exc)
+    return _is_corruption(exc)
+
+
+def _create_schema(conn: sqlite3.Connection) -> None:
+    """A brand-new file is created at the current version; an existing one is left to
+    `_require_schema`, which decides whether it must be rebuilt."""
+    fresh = conn.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
+    conn.executescript(_SCHEMA)
+    if fresh:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _require_schema(conn: sqlite3.Connection) -> None:
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version != SCHEMA_VERSION:
+        raise StaleSchema(f"index schema {version}, expected {SCHEMA_VERSION}")
 
 
 def _rebuild(vault: Path, *, locked: bool, now_ts: float) -> None:
@@ -142,14 +172,16 @@ def _rebuild(vault: Path, *, locked: bool, now_ts: float) -> None:
 def with_index[T](
     vault: Path, fn: Callable[[sqlite3.Connection], T], now_ts: float, *, locked: bool = False
 ) -> T:
-    """Run `fn` on the index, rebuilding a corrupt database once. `locked` states that the caller
+    """Run `fn` on the index, rebuilding it once when it is corrupt or stale (another schema
+    version, or a query that names a column the file lacks). `locked` states that the caller
     already holds `vault.lock` (flock is per open file, so re-taking it would deadlock)."""
     for attempt in (0, 1):
         try:
             with closing(_connect(_db_path(vault))) as conn:
+                _require_schema(conn)
                 return fn(conn)
-        except sqlite3.DatabaseError as e:
-            if attempt or not _is_corruption(e):
+        except (sqlite3.DatabaseError, StaleSchema) as e:
+            if attempt or not _needs_rebuild(e):
                 raise
             _rebuild(vault, locked=locked, now_ts=now_ts)
     raise AssertionError("unreachable")  # pragma: no cover
@@ -359,6 +391,9 @@ def _where(q: SearchQuery) -> tuple[str, list[Any]]:
         if value is not None:
             clauses.append(f"n.{column} = ?")
             args.append(value)
+    if q.status is not None:
+        clauses.append(f"({_EFFECTIVE_STATUS}) = ?")
+        args.append(q.status)
     return "".join(f" AND {c}" for c in clauses), args
 
 
@@ -388,7 +423,7 @@ def search(vault: Path, q: SearchQuery, now_ts: float) -> list[Hit]:
 
 
 def _get(conn: sqlite3.Connection, note_id: str, project: str | None) -> Hit | None:
-    where, args = _where(SearchQuery(project=project))
+    where, args = _where(SearchQuery(project=project, status=None))
     sql = (
         f"SELECT {_COLUMNS} FROM notes n WHERE n.id = ?{where} "
         "ORDER BY n.created_ts, n.path LIMIT 1"
