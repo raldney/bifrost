@@ -1105,3 +1105,51 @@ def test_archive_reason_with_a_secret_is_refused_and_writes_nothing(
         brain.archive_note(alpha, old.note_id, reason="token=abcdefghijklmnop1234", now=T0)
     assert code_of(exc) == "BRAIN_SECRET_DETECTED"
     assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+# ---------------------------------------------------------------- brain-8: doctor data
+
+
+def test_oversized_lists_only_markdown_over_the_limit(vault: Path) -> None:
+    put(vault, "projects/alpha/big.md", "x" * (brain_index.MAX_FILE_BYTES + 1))
+    put(vault, "projects/alpha/edge.md", "y" * brain_index.MAX_FILE_BYTES)
+    assert brain_index.diagnostics(vault).oversized == ["projects/alpha/big.md"]
+
+
+def test_broken_wikilink_is_reported_and_known_targets_are_not(vault: Path) -> None:
+    put(vault, "projects/alpha/alpha.md", "# alpha\n")
+    put(vault, "projects/alpha/a.md", note_text("cache", "veja [[ghost]] e [[alpha]]", nid="a1"))
+    assert brain_index.diagnostics(vault).broken_links == ["projects/alpha/a.md -> [[ghost]]"]
+
+
+def test_wikilink_resolves_by_id_file_name_alias_with_pipe_and_heading(vault: Path) -> None:
+    put(vault, "projects/alpha/b.md", note_text("Outra", "x", nid="bbbb2222"))
+    alias = brain.dump_frontmatter(
+        {"id": "cccc3333", "title": "Gama", "aliases": ["Apelido Gama"], "project": "alpha"}
+    )
+    put(vault, "projects/alpha/c.md", f"{alias}\n# Gama\n\ncorpo\n")
+    put(
+        vault,
+        "projects/alpha/a.md",
+        note_text("cache", "[[bbbb2222]] [[b|texto]] [[b#secao]] [[Apelido Gama]]", nid="a1"),
+    )
+    assert brain_index.diagnostics(vault).broken_links == []
+
+
+def test_restore_drill_rebuilds_the_same_counts_from_markdown_only(
+    vault: Path, tmp_path: Path
+) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache", nid="a1"))
+    put(vault, "projects/alpha/b.md", note_text("fila", nid="b2"))
+    put(vault, "inbox/2026-11-25-ideia-c3.md", note_text("ideia", nid="c3", project="inbox"))
+    git(vault, "add", "-A")
+    git(vault, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "vault")
+    before = brain_index.reindex(vault, T0_TS)
+    before_rows = db_rows(vault, "SELECT count(*) FROM notes")
+    restored = tmp_path / "restored"
+    git(tmp_path, "clone", "-q", str(vault), str(restored))
+    assert not (restored / ".brain").exists()
+    after = brain_index.reindex(restored, T0_TS)
+    assert before.indexed == after.indexed == 3
+    assert db_rows(restored, "SELECT count(*) FROM notes") == before_rows == [(3,)]
+    assert db_rows(restored, "SELECT count(*) FROM notes_fts") == [(3,)]

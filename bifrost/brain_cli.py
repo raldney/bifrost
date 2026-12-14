@@ -17,7 +17,7 @@ import sys
 import time
 import unicodedata
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,12 @@ SEARCH_LIMIT = 10
 DIGEST_DAYS = 7
 SENTENCE_ENDS = (". ", "! ", "? ")
 IDX_MISSING = "index.db is missing"
+# Doctor: inbox notes older than this are flagged. A `[brain]` key would be nicer, but
+# brain_config.py is outside this unit's touches, so it stays a constant for now.
+INBOX_STALE_DAYS = 14
+_INBOX_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
+_DETAIL_MAX = 300
+_DAY_S = 86400
 
 
 def _err(code: str, message: str) -> BifrostError:
@@ -285,8 +291,8 @@ def render_digest(hits: list[brain_index.Hit], days: int) -> str:
             hit
         )
     lines = [f"# Brain digest: last {days} days"]
-    for date, projects in tree.items():
-        lines += ["", f"## {date}"]
+    for day, projects in tree.items():
+        lines += ["", f"## {day}"]
         for project, kinds in projects.items():
             lines += ["", f"### {project}"]
             for kind, group in kinds.items():
@@ -410,31 +416,94 @@ def _index_check(diag: brain_index.Diagnostics) -> connect.Check:
     return connect.Check("brain index", False, diag.index_error[:200], hint)
 
 
+def _warn(name: str, detail: str, hint: str) -> connect.Check:
+    return connect.Check(name, True, detail[:_DETAIL_MAX], hint, warning=True)
+
+
 def _health_warnings(diag: brain_index.Diagnostics) -> list[connect.Check]:
     out: list[connect.Check] = []
     if diag.duplicate_ids:
         ids = ", ".join(sorted(diag.duplicate_ids))
-        out.append(
-            connect.Check(
-                "brain ids",
-                True,
-                f"duplicate note ids: {ids}"[:300],
-                "give each note a unique id in its front matter",
-                warning=True,
-            )
-        )
+        out.append(_warn("brain ids", f"duplicate note ids: {ids}",
+                         "give each note a unique id in its front matter"))  # fmt: skip
     if diag.untracked:
         files = ", ".join(diag.untracked[:5])
-        out.append(
-            connect.Check(
-                "brain untracked",
-                True,
-                f"{len(diag.untracked)} untracked: {files}"[:300],
-                "commit them in the vault (git add && git commit)",
-                warning=True,
-            )
-        )
+        out.append(_warn("brain untracked", f"{len(diag.untracked)} untracked: {files}",
+                         "commit them in the vault (git add && git commit)"))  # fmt: skip
     return out
+
+
+def _content_warnings(diag: brain_index.Diagnostics, vault: Path) -> list[connect.Check]:
+    out: list[connect.Check] = []
+    if diag.oversized:
+        files = ", ".join(diag.oversized[:5])
+        out.append(_warn(
+            "brain oversized",
+            f"{len(diag.oversized)} Markdown file(s) over 1 MiB, not indexed: {files}",
+            f"split or shorten them, then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'split oversized notes'",
+        ))  # fmt: skip
+    if diag.broken_links:
+        links = ", ".join(diag.broken_links[:5])
+        out.append(_warn(
+            "brain links",
+            f"{len(diag.broken_links)} wikilink(s) resolve to no note: {links}",
+            f"create or fix the target, then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'fix wikilinks'",
+        ))  # fmt: skip
+    return out
+
+
+def _age_days(oldest_ts: float | None) -> int:
+    if oldest_ts is None:
+        return 0
+    return int((time.time() - oldest_ts) // _DAY_S)
+
+
+def _push_checks(vault: Path) -> list[connect.Check]:
+    """Read-only: reports unpushed commits, never runs push or pull."""
+    state = brain_git.upstream_state(vault)
+    if not state.remote:
+        return [_warn(
+            "brain push",
+            "no git remote configured: the vault exists only on this machine",
+            f"git -C {vault} remote add origin <url>",
+        )]  # fmt: skip
+    if not state.tracking:
+        return [_warn("brain push", "current branch has no upstream",
+                      f"git -C {vault} push -u origin HEAD")]  # fmt: skip
+    if not state.unpushed:
+        return []
+    age = _age_days(state.oldest_ts)
+    detail = f"{state.unpushed} commit(s) not pushed; oldest {age} day(s) old"
+    return [_warn("brain push", detail, f"git -C {vault} push")]
+
+
+def _inbox_day(name: str) -> date | None:
+    match = _INBOX_DAY_RE.match(name)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def _stale_inbox_checks(vault: Path) -> list[connect.Check]:
+    limit = date.today() - timedelta(days=INBOX_STALE_DAYS)
+    stale = [
+        p.name
+        for p in sorted((vault / INBOX).glob("*.md"))
+        if (day := _inbox_day(p.name)) is not None and day < limit
+    ]
+    if not stale:
+        return []
+    detail = (
+        f"{len(stale)} inbox note(s) older than {INBOX_STALE_DAYS} days: {', '.join(stale[:5])}"
+    )
+    hint = (f"triage them (bifrost brain triage), then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'triage inbox'")  # fmt: skip
+    return [_warn("brain inbox", detail, hint)]
 
 
 def verify() -> list[connect.Check]:
@@ -454,4 +523,7 @@ def verify() -> list[connect.Check]:
         _git_check(vault),
         _index_check(diag),
         *_health_warnings(diag),
+        *_content_warnings(diag, vault),
+        *_push_checks(vault),
+        *_stale_inbox_checks(vault),
     ]
