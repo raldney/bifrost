@@ -11,8 +11,8 @@ import sqlite3
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import closing, nullcontext
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -24,6 +24,10 @@ from bifrost.errors import BifrostError
 MAX_FILE_BYTES = 1024 * 1024
 SCHEMA_VERSION = 2  # PRAGMA user_version of index.db; bump when the layout changes
 ACTIVE_STATUS = "active"
+ANY_STATUS = "any"  # filter value: every status (no status clause)
+STATUSES = ("active", "superseded", "archived")
+SNIPPET_CHARS = 200  # snippet of a note with no query: the start of its body
+SNIPPET_TOKENS = 12  # FTS5 snippet() window, in tokens around the match
 REINDEX_GATE_S = 5.0
 MIN_LIMIT, MAX_LIMIT = 1, 20
 SCAN_ROOTS = ("projects", "inbox")
@@ -31,6 +35,7 @@ _DB = Path(".brain") / "index.db"
 _DB_TMP = Path(".brain") / "index.db.tmp"
 _TOKEN_RE = re.compile(r"\w+")
 _WIKILINK_RE = re.compile(r"\[\[[^\]\n]*\]\]")
+_DAY_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -74,6 +79,7 @@ class Hit:
     title: str
     body: str
     supersedes_id: str
+    snippet: str = ""
 
 
 @dataclass(frozen=True)
@@ -83,6 +89,10 @@ class SearchQuery:
     kind: str | None = None
     limit: int = 5
     status: str | None = ACTIVE_STATUS  # effective status; None = every status
+    tag: str | None = None  # exact match on one of the note's tags
+    since: float | None = None  # epoch, inclusive lower bound on created
+    until: float | None = None  # epoch, exclusive upper bound on created
+    offset: int = 0  # rows to skip, past the MAX_LIMIT window
 
 
 @dataclass(frozen=True)
@@ -374,13 +384,18 @@ def match_expression(query: str) -> str:
     return " ".join('"' + t.replace('"', '""') + '"' for t in _TOKEN_RE.findall(query))
 
 
-def _hit(row: tuple[Any, ...]) -> Hit:
+def _head(body: str) -> str:
+    return body[:SNIPPET_CHARS]
+
+
+def _hit(row: tuple[Any, ...], snippet: str | None = None) -> Hit:
     (path, note_id, project, kind, status, date, created, created_ts, author) = row[:9]
     tags: list[str] = json.loads(row[9])
     title, body, supersedes_id = row[10:13]
+    shown = _head(body) if snippet is None else snippet
     return Hit(
         path, note_id, project, kind, status, date, created, created_ts, author, tuple(tags),
-        title, body, supersedes_id,
+        title, body, supersedes_id, shown,
     )  # fmt: skip
 
 
@@ -394,31 +409,90 @@ def _where(q: SearchQuery) -> tuple[str, list[Any]]:
     if q.status is not None:
         clauses.append(f"({_EFFECTIVE_STATUS}) = ?")
         args.append(q.status)
+    if q.tag is not None:
+        clauses.append("EXISTS(SELECT 1 FROM json_each(n.tags) WHERE value = ?)")
+        args.append(q.tag)
+    if q.since is not None:
+        clauses.append("n.created_ts >= ?")
+        args.append(q.since)
+    if q.until is not None:
+        clauses.append("n.created_ts < ?")
+        args.append(q.until)
     return "".join(f" AND {c}" for c in clauses), args
+
+
+def _search_plain(
+    conn: sqlite3.Connection, q: SearchQuery, where: str, args: list[Any]
+) -> list[Hit]:
+    sql = (
+        f"SELECT {_COLUMNS} FROM notes n WHERE 1=1{where} "
+        "ORDER BY n.created_ts DESC, n.path LIMIT ? OFFSET ?"
+    )
+    rows = conn.execute(sql, [*args, q.limit, q.offset]).fetchall()
+    return [_hit(r) for r in rows]
+
+
+def _search_fts(conn: sqlite3.Connection, q: SearchQuery, where: str, args: list[Any]) -> list[Hit]:
+    match = match_expression(q.query)
+    if not match:
+        return []
+    snip = f"snippet(notes_fts, 2, '[', ']', '…', {SNIPPET_TOKENS})"
+    sql = (
+        f"SELECT {_COLUMNS}, {snip} FROM notes_fts f JOIN notes n ON n.path = f.path "
+        f"WHERE notes_fts MATCH ?{where} ORDER BY bm25(notes_fts), n.created_ts DESC "
+        "LIMIT ? OFFSET ?"
+    )
+    rows = conn.execute(sql, [match, *args, q.limit, q.offset]).fetchall()
+    return [_hit(r, r[13]) for r in rows]
 
 
 def _search(conn: sqlite3.Connection, q: SearchQuery) -> list[Hit]:
     limit = max(MIN_LIMIT, min(q.limit, MAX_LIMIT))
     where, args = _where(q)
+    bounded = replace(q, limit=limit)
     if q.query.strip():
-        match = match_expression(q.query)
-        if not match:
-            return []
-        sql = (
-            f"SELECT {_COLUMNS} FROM notes_fts f JOIN notes n ON n.path = f.path "
-            f"WHERE notes_fts MATCH ?{where} ORDER BY bm25(notes_fts), n.created_ts DESC LIMIT ?"
-        )
-        rows = conn.execute(sql, [match, *args, limit]).fetchall()
-    else:
-        sql = (
-            f"SELECT {_COLUMNS} FROM notes n WHERE 1=1{where} "
-            "ORDER BY n.created_ts DESC, n.path LIMIT ?"
-        )
-        rows = conn.execute(sql, [*args, limit]).fetchall()
-    return [_hit(r) for r in rows]
+        return _search_fts(conn, bounded, where, args)
+    return _search_plain(conn, bounded, where, args)
+
+
+def search_status(value: str) -> str | None:
+    """A status filter value -> the SearchQuery status; `any` means no status clause."""
+    if value == ANY_STATUS:
+        return None
+    if value not in STATUSES:
+        allowed = ", ".join((*STATUSES, ANY_STATUS))
+        raise BifrostError(f"status must be one of {allowed}", code="BRAIN_INVALID_STATUS")
+    return value
+
+
+def _day(text: str) -> date:
+    try:
+        if not _DAY_RE.fullmatch(text):
+            raise ValueError(text)
+        return date.fromisoformat(text)
+    except ValueError as e:
+        raise BifrostError("dates must be YYYY-MM-DD", code="BRAIN_INVALID_DATE") from e
+
+
+def _local_midnight(day: date) -> float:
+    return datetime.combine(day, time.min).astimezone().timestamp()
+
+
+def day_bounds(since: str | None, until: str | None) -> tuple[float | None, float | None]:
+    """Local days as epoch bounds: `since` from its midnight (inclusive), `until` through its
+    last moment (the next midnight is the exclusive bound)."""
+    first = None if since is None else _day(since)
+    last = None if until is None else _day(until)
+    if first is not None and last is not None and first > last:
+        raise BifrostError("since is after until", code="BRAIN_INVALID_DATE")
+    lo = None if first is None else _local_midnight(first)
+    hi = None if last is None else _local_midnight(last + timedelta(days=1))
+    return lo, hi
 
 
 def search(vault: Path, q: SearchQuery, now_ts: float) -> list[Hit]:
+    if q.offset < 0:
+        raise BifrostError("offset must be >= 0", code="BRAIN_INVALID_INPUT")
     return _read(vault, now_ts, lambda c: _search(c, q))
 
 

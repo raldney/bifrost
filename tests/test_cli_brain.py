@@ -859,3 +859,49 @@ def test_log_empty_stdin_with_title_still_writes_nothing(
     _stdin(monkeypatch, b"\n")
     assert code_raised("log", "-", "--title", "Has a title") == "BRAIN_INVALID_INPUT"
     assert notes(ready, "inbox") == []
+
+
+# ---------------------------------------------------------------- brain-10: filters and paging
+
+
+def _tagged_note(vault: Path, rel: str, nid: str, tags: list[str], created: str) -> None:
+    title = nid
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "project": "alpha", "kind": "decision", "status": "active",
+        "date": created[:10], "created": created, "author": "ag", "tags": list(tags),
+    }  # fmt: skip
+    path = vault / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"{brain.dump_frontmatter(meta)}\n# {title}\n\ncorpo cache\n", encoding="utf-8")
+
+
+def test_search_tag_and_date_filters_combine(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _tagged_note(ready, "projects/alpha/a.md", "a0000001", ["cache"], "2026-12-10T10:00:00")
+    _tagged_note(ready, "projects/alpha/b.md", "b0000002", ["other"], "2026-12-10T10:00:00")
+    _tagged_note(ready, "projects/alpha/c.md", "c0000003", ["cache"], "2025-01-01T10:00:00")
+    run(capsys, "reindex")
+    args = ["search", "cache", "--project", "alpha", "--json", "--tag", "cache"]
+    _, out, _ = run(capsys, *args, "--since", "2026-12-01", "--until", "2026-12-31")
+    assert [h["id"] for h in json.loads(out)] == ["a0000001"]
+
+
+def test_search_invalid_date_status_and_offset_fail_with_codes(ready: Path) -> None:
+    assert code_raised("search", "x", "--all", "--since", "2026-02-30") == "BRAIN_INVALID_DATE"
+    assert code_raised("search", "x", "--all", "--until", "ontem") == "BRAIN_INVALID_DATE"
+    assert code_raised("search", "x", "--all", "--status", "bogus") == "BRAIN_INVALID_STATUS"
+    assert code_raised("search", "x", "--all", "--offset", "-1") == "BRAIN_INVALID_INPUT"
+
+
+def test_search_offset_pages_and_json_carries_snippet(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for i in range(3):
+        run(capsys, "log", "-k", "note", "--project", "alpha", f"needle number {i}")
+    _, out, _ = run(capsys, "search", "needle", "--all", "--json", "--limit", "2")
+    first = json.loads(out)
+    _, out, _ = run(capsys, "search", "needle", "--all", "--json", "--limit", "2", "--offset", "2")
+    second = json.loads(out)
+    assert len(first) == 2 and len(second) == 1 and "snippet" in first[0]
+    assert {h["id"] for h in first}.isdisjoint({h["id"] for h in second})
