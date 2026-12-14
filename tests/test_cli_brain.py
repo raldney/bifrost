@@ -14,6 +14,7 @@ import pytest
 
 from bifrost import brain, brain_cli, brain_git, cli
 from bifrost.errors import BifrostError
+from tests.conftest import git
 from tests.test_brain import make_repo, write_user_config
 
 
@@ -490,3 +491,129 @@ def test_log_outside_a_repo_uses_local_clock_with_offset(
     assert created.endswith("-03:00")
     assert meta["date"] == created[:10]
     assert rel.name.startswith(created[:10])
+
+
+# ------------------------------------------------ supersede / archive / triage (brain-7)
+
+
+@pytest.fixture
+def in_repo(ready: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """`ready` plus the cwd inside a git repository named alpha."""
+    repo = make_repo(tmp_path / "alpha")
+    monkeypatch.chdir(repo)
+    return repo
+
+
+def _journal(repo: Path, title: str) -> brain.NoteResult:
+    draft = brain.NoteDraft(kind="decision", title=title, body="corpo", author="ag")
+    return brain.journal_note(repo, draft, now=datetime(2026, 12, 14, 10, 0, 0))
+
+
+def _inbox(vault: Path, nid: str, created: str, title: str = "ideia") -> str:
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "aliases": [title], "project": "inbox", "kind": "note",
+        "status": "active", "date": created[:10], "created": created, "author": "ag",
+        "source": "cli", "tags": [],
+    }  # fmt: skip
+    rel = f"inbox/{created[:10]}-{nid}.md"
+    (vault / rel).parent.mkdir(exist_ok=True)
+    (vault / rel).write_text(f"{brain.dump_frontmatter(meta)}\n# {title}\n\ncorpo\n", "utf-8")
+    return rel
+
+
+def test_supersede_cli_writes_a_replacement_and_hides_the_old_note(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = _journal(in_repo, "cache v1")
+    new = _journal(in_repo, "cache v2")
+    code, out, _ = run(capsys, "supersede", old.note_id, "--by", new.note_id)
+    assert code == 0 and ".md (" in out
+    _, found, _ = run(capsys, "search", "cache", "--project", "alpha", "--json")
+    assert old.note_id not in [h["id"] for h in json.loads(found)]
+    _, every, _ = run(capsys, "search", "cache v1", "--project", "alpha", "--all-status", "--json")
+    assert {h["id"]: h["status"] for h in json.loads(every)}[old.note_id] == "superseded"
+
+
+def test_supersede_cli_unknown_ids_are_named_and_write_nothing(in_repo: Path, ready: Path) -> None:
+    new = _journal(in_repo, "cache v2")
+    before = sorted(ready.rglob("*.md"))
+    assert code_raised("supersede", "zzzz0000", "--by", new.note_id) == "BRAIN_NOTE_NOT_FOUND"
+    assert code_raised("supersede", new.note_id, "--by", "zzzz0000") == "BRAIN_NOTE_NOT_FOUND"
+    assert sorted(ready.rglob("*.md")) == before
+
+
+def test_archive_cli_hides_the_note_and_all_status_names_it_archived(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = _journal(in_repo, "cache velha")
+    code, _, _ = run(capsys, "archive", old.note_id, "--reason", "saiu de uso")
+    assert code == 0
+    _, found, _ = run(capsys, "search", "cache", "--project", "alpha", "--json")
+    assert old.note_id not in [h["id"] for h in json.loads(found)]
+    _, every, _ = run(capsys, "search", "cache", "--project", "alpha", "--all-status", "--json")
+    assert {h["id"]: h["status"] for h in json.loads(every)}[old.note_id] == "archived"
+
+
+def test_archive_cli_reason_is_optional_and_unknown_id_is_named(
+    in_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = _journal(in_repo, "cache velha")
+    assert run(capsys, "archive", old.note_id)[0] == 0
+    assert code_raised("archive", "zzzz0000") == "BRAIN_NOTE_NOT_FOUND"
+
+
+def test_triage_without_args_lists_the_inbox_oldest_first(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _inbox(ready, "aaaa1111", "2026-11-20T10:00:00")
+    _inbox(ready, "bbbb2222", "2026-11-10T09:00:00")
+    code, out, _ = run(capsys, "triage")
+    assert code == 0
+    assert [line.split()[0] for line in out.splitlines()] == ["bbbb2222", "aaaa1111"]
+
+
+def test_triage_without_args_on_an_empty_inbox_says_so(
+    ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, _ = run(capsys, "triage")
+    assert code == 0 and out.strip() == "inbox is empty"
+
+
+def test_triage_moves_the_note_with_kind_and_tags(
+    in_repo: Path, ready: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _journal(in_repo, "semente")
+    rel = _inbox(ready, "aaaa1111", "2026-11-10T09:00:00")
+    code, out, _ = run(
+        capsys, "triage", "--note", "aaaa1111", "--project", "alpha",
+        "--kind", "p", "--tags", " cache, ttl ,",
+    )  # fmt: skip
+    assert code == 0
+    new = Path(out.split()[0])
+    assert new == Path("projects/alpha") / Path(rel).name
+    meta, _ = brain.parse_frontmatter((ready / new).read_text("utf-8"))
+    assert (meta["kind"], meta["tags"]) == ("pitfall", ["cache", "ttl"])
+    assert git(ready, "log", "-1", "--format=%s") == "journal(alpha): triage pitfall - ideia"
+
+
+@pytest.mark.parametrize(
+    ("argv", "code"),
+    [
+        (["triage", "--note", "aaaa1111"], "BRAIN_INVALID_INPUT"),
+        (["triage", "--project", "alpha"], "BRAIN_INVALID_INPUT"),
+        (["triage", "--note", "zzzz0000", "--project", "alpha"], "BRAIN_NOTE_NOT_FOUND"),
+        (["triage", "--note", "aaaa1111", "--project", "nao-existe"], "BRAIN_PROJECT_NOT_FOUND"),
+        (
+            ["triage", "--note", "aaaa1111", "--project", "alpha", "--kind", "x"],
+            "BRAIN_INVALID_KIND",
+        ),
+    ],
+)
+def test_triage_cli_errors_are_named(
+    in_repo: Path, ready: Path, argv: list[str], code: str
+) -> None:
+    _journal(in_repo, "semente")
+    _inbox(ready, "aaaa1111", "2026-11-10T09:00:00")
+    before = sorted(ready.rglob("*.md"))
+    assert code_raised(*argv) == code
+    assert sorted(ready.rglob("*.md")) == before

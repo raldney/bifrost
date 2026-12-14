@@ -364,3 +364,80 @@ def test_every_git_call_is_hardened(vault: Path, monkeypatch: pytest.MonkeyPatch
             assert flag in cmd
     commit_cmd = next(c for c, _ in calls if "commit" in c)
     assert "--only" in commit_cmd and "--no-verify" in commit_cmd
+
+
+# ---------------------------------------------------------------- rename-aware commit (brain-7)
+
+
+OLD = "inbox/2026-11-25-ideia-aaaa1111.md"
+NEW = "projects/x/2026-11-25-ideia-aaaa1111.md"
+
+
+def _tracked_inbox(vault: Path) -> None:
+    (vault / OLD).parent.mkdir(parents=True, exist_ok=True)
+    (vault / OLD).write_text("inbox\n")
+    git(vault, "add", OLD)
+    git(vault, "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "-m", "inbox note")
+
+
+def _notes(vault: Path) -> list[str]:
+    return [f for f in git(vault, "ls-files").splitlines() if f != ".gitignore"]
+
+
+def _move(vault: Path) -> None:
+    (vault / NEW).parent.mkdir(parents=True, exist_ok=True)
+    (vault / NEW).write_text("moved\n")
+    (vault / OLD).unlink()
+
+
+def test_rename_commit_records_the_move_in_one_commit(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage decision - t", OLD, NEW) is True
+    assert commits(vault)[0] == "journal(x): triage decision - t"
+    changed = git(vault, "show", "--name-status", "--format=", "HEAD").split()
+    assert sorted(changed) == sorted(["D", OLD, "A", NEW])
+    assert _notes(vault) == [NEW]
+    assert staged(vault) == []
+
+
+def test_rename_commit_leaves_unrelated_staged_work_alone(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    other = new_file(vault, "human-draft.md")
+    git(vault, "add", other)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is True
+    assert staged(vault) == [other]
+
+
+def test_rename_refused_when_target_is_already_staged(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    git(vault, "add", NEW)
+    before = commits(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is False
+    assert commits(vault) == before
+    assert staged(vault) == [NEW]
+
+
+def test_rename_commit_failure_unstages_both_paths_and_commits_nothing(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    before = commits(vault)
+    seen = _inject(monkeypatch, "fail")
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is False
+    assert any("reset" in c for c in seen)
+    assert commits(vault) == before
+    assert _notes(vault) == [OLD]
+    assert staged(vault) == []
+
+
+def test_rename_of_an_untracked_inbox_note_commits_only_the_new_file(vault: Path) -> None:
+    (vault / OLD).parent.mkdir(parents=True, exist_ok=True)
+    (vault / OLD).write_text("never committed\n")
+    _move(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is True
+    assert git(vault, "show", "--name-status", "--format=", "HEAD").split() == ["A", NEW]
+    assert _notes(vault) == [NEW]

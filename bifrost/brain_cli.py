@@ -71,6 +71,21 @@ def register(sub: Any) -> None:
     digest.add_argument("--days", type=int, default=DIGEST_DAYS)
     digest.add_argument("--project")
     cmds.add_parser("reindex", help="forces a full reindex and prints the counts")
+    supersede = cmds.add_parser(
+        "supersede", help="writes a new note that replaces an older one (the old file is untouched)"
+    )
+    supersede.add_argument("note_id", help="the note being replaced")
+    supersede.add_argument("--by", required=True, metavar="NEW_ID", help="existing active note")
+    archive = cmds.add_parser(
+        "archive", help="writes a note that archives another (hidden by default)"
+    )
+    archive.add_argument("note_id")
+    archive.add_argument("--reason", help="why it is archived")
+    triage = cmds.add_parser("triage", help="lists the inbox, or moves one note into a project")
+    triage.add_argument("--note", help="inbox note id to move")
+    triage.add_argument("--project", help="target project slug")
+    triage.add_argument("--kind", help="decision, pitfall, meeting or note (default: keep)")
+    triage.add_argument("--tags", help="comma-separated tags (default: keep)")
 
 
 # ------------------------------------------------------------------ vault and project
@@ -297,12 +312,68 @@ def _reindex(_args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ supersede, archive, triage
+
+
+def _author() -> str:
+    return os.environ.get("USER") or "human"
+
+
+def _report_retirement(result: brain.NoteResult) -> int:
+    if result.commit_warning:
+        sys.stderr.write(f"warning: {result.commit_warning}\n")
+    _out(f"{result.path.as_posix()} ({result.note_id})")
+    return 0
+
+
+def _supersede(args: argparse.Namespace) -> int:
+    result = brain.supersede_note(Path.cwd(), args.note_id, args.by, author=_author())
+    return _report_retirement(result)
+
+
+def _archive(args: argparse.Namespace) -> int:
+    result = brain.archive_note(
+        Path.cwd(), args.note_id, reason=args.reason or "", author=_author()
+    )
+    return _report_retirement(result)
+
+
+def _tags(text: str) -> tuple[str, ...]:
+    return tuple(t.strip() for t in text.split(",") if t.strip())
+
+
+def _triage_list(vault: Path) -> int:
+    notes = brain.list_inbox(vault)
+    if not notes:
+        _out("inbox is empty")
+    for note in notes:
+        _out(f"{note.id}  {note.created}  {note.title}  {note.path}")
+    return 0
+
+
+def _triage(args: argparse.Namespace) -> int:
+    cfg, vault = _config()
+    if args.note is None and args.project is None:
+        return _triage_list(vault)
+    if args.note is None or args.project is None:
+        raise _err("BRAIN_INVALID_INPUT", "triage needs both --note and --project")
+    kind = _kind(args.kind) if args.kind else None
+    tags = _tags(args.tags) if args.tags is not None else None
+    opts = brain.TriageOptions(kind=kind, tags=tags, auto_commit=cfg.auto_commit)
+    moved = brain.triage_inbox_note(vault, args.note, args.project, opts)
+    _out(f"{moved} ({args.note})")
+    return 0
+
+
 _HANDLERS = {
     "init": _init,
     "log": _log,
     "search": _search,
     "digest": _digest,
     "reindex": _reindex,
+    "supersede": _supersede,
+    "archive": _archive,
+    "triage": _triage,
 }
 
 
