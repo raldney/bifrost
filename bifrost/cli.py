@@ -259,6 +259,10 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return core.grant_round(con, args.phase, args.n, config=config_module.load(repo))
         case "abandon":
             return core.abandon(con, args.phase, args.reason)
+        case "mark-merged":
+            return core.mark_merged_by_owner(
+                con, repo, args.phase, args.sha, fetch=not args.no_fetch
+            )
         case "reassign":
             return core.reassign(con, args.phase, args.agent)
         case "stats":
@@ -365,9 +369,7 @@ def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -
     if args.pr_action == "mark-merged":
         return pr.mark_pr_merged(con, args.phase, sha=args.sha or "")
     cfg = config_module.load(repo)
-    f, r = owner.merge_gate(
-        con, args.phase, user_ok=args.user_ok or not cfg.merge.pr_require_owner
-    )
+    f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok or not cfg.merge.pr_require_owner)
     if cfg.merge.pr_require_owner:
         owner.confirm_merge(
             con,
@@ -459,7 +461,16 @@ def _execute(args: argparse.Namespace) -> Any:  # noqa: C901
                 return (_plan_command if args.command == "plan" else _memory_command)(
                     con, repo, args
                 )
-            case "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "pr" | "state":
+            case (
+                "grant-round"
+                | "abandon"
+                | "mark-merged"
+                | "reassign"
+                | "stats"
+                | "merge"
+                | "pr"
+                | "state"
+            ):
                 return _extras(con, repo, args)
             case "seed":
                 phases = core.seed_phases(json.loads(Path(args.file).read_text()))
@@ -750,6 +761,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     abandon_cmd.add_argument("phase")
     abandon_cmd.add_argument("--reason", required=True, help="why the phase leaves the plan")
+    mark_cmd = sub.add_parser(
+        "mark-merged",
+        help="records a phase whose work reached the base outside the flow (MERGED)",
+    )
+    mark_cmd.add_argument("phase")
+    mark_cmd.add_argument("--sha", required=True, help="commit on the phase's base branch")
+    mark_cmd.add_argument(
+        "--no-fetch", action="store_true", help="verify against the local refs, without fetching"
+    )
     reassign_cmd = sub.add_parser(
         "reassign", help="hands a phase's claim to another agent (keeps branch, worktree, commits)"
     )

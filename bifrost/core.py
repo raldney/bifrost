@@ -1303,6 +1303,28 @@ def mark_merged(  # noqa: PLR0913
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
 
 
+_MARKABLE = ("OPEN", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED", "APPROVED")
+
+
+def mark_merged_by_owner(
+    con: sqlite3.Connection, repo: Path, phase_id: str, sha: str, *, fetch: bool = True
+) -> dict[str, Any]:
+    """`bifrost mark-merged`: the owner records a phase whose work reached the base outside the
+    flow (no claim, review or `bifrost merge`). The SHA must be an ancestor of the phase's base.
+    Refused for a merged or dropped phase and while someone works on it (IN_PROGRESS,
+    IN_REVIEW)."""
+    if _phase(con, phase_id)["merged_sha"]:
+        raise BifrostError(f"phase '{phase_id}' is already merged", code="PHASE_ALREADY_MERGED")
+    st = phase_status(con, phase_id)
+    if st not in _MARKABLE:
+        raise BifrostError(
+            f"phase '{phase_id}' is {st}; only {', '.join(_MARKABLE)} can be marked merged",
+            code="PHASE_STATUS_INVALID",
+        )
+    mark_merged(con, repo, phase_id, sha.strip(), fetch=fetch)
+    return {"phase": phase_id, "merged_sha": sha.strip()}
+
+
 def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
     """One row per phase (JSON serializable) for human reading or a voluntary commit. Never read
     back: the database is the only source of truth."""
