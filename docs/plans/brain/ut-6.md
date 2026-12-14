@@ -17,6 +17,7 @@ touches = [
   "tests/test_brain.py",
   "tests/test_brain_index.py",
   "tests/test_cli_brain.py",
+  "tests/test_server.py",
 ]
 created_at = 2026-12-14
 updated_at = 2026-12-14

@@ -261,7 +261,9 @@ def test_journal_supersedes_marks_the_old_note(benv):
     first = tool("journal", jr(title="Old way")).structured_content
     tool("journal", jr(title="New way", supersedes=first["id"]))
     hits = tool("recall", {"query": "way"}).structured_content["hits"]
-    assert {h["title"]: h["status"] for h in hits} == {"Old way": "superseded", "New way": "active"}
+    assert {h["title"]: h["status"] for h in hits} == {"New way": "active"}
+    old = tool("recall", {"note_id": first["id"]}).structured_content["note"]
+    assert old["status"] == "superseded"
 
 
 def test_journal_invalid_kind_reaches_client_with_code(benv):
