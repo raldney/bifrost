@@ -1099,3 +1099,14 @@ def test_triage_refused_commit_rolls_the_move_back(
     assert code_of(exc) == "BRAIN_GIT_FAILED"
     assert (ready_app / rel).read_bytes() == original
     assert not (ready_app / "projects" / "app" / Path(rel).name).exists()
+
+
+def test_triage_accepts_a_long_cli_note_when_given_the_cli_limit(ready_app: Path) -> None:
+    rel = put_inbox(ready_app, "bbbb2222", "2026-11-10T09:00:00")
+    path = ready_app / rel
+    path.write_text(path.read_text("utf-8") + "linha longa\n" * 2000, "utf-8")  # ~24 KiB
+    commit_vault(ready_app)
+    with pytest.raises(BifrostError):
+        brain.triage_inbox_note(ready_app, "bbbb2222", "app", brain.TriageOptions())
+    opts = brain.TriageOptions(max_body_bytes=64 * 1024)
+    assert brain.triage_inbox_note(ready_app, "bbbb2222", "app", opts).startswith("projects/app/")

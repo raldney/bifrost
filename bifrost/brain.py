@@ -708,6 +708,7 @@ class TriageOptions:
     kind: str | None = None
     tags: tuple[str, ...] | None = None
     auto_commit: bool = True
+    max_body_bytes: int = MAX_BODY_BYTES  # the CLI passes its larger capture limit
 
 
 def _tag_list(value: Value) -> list[str]:
@@ -724,7 +725,8 @@ def _triaged_text(note: _InboxFile, project: str, opts: TriageOptions) -> str:
             title=str(note.props.get("title") or ""),
             body=note.body,
             tags=tuple(new_tags),
-        )
+        ),
+        max_body_bytes=opts.max_body_bytes,
     )
     meta: dict[str, Value] = {**note.props, "project": project, "kind": new_kind, "tags": new_tags}
     return f"{dump_frontmatter(meta)}[[{project}]]\n{note.body}"

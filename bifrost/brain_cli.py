@@ -427,7 +427,9 @@ def _triage(args: argparse.Namespace) -> int:
         raise _err("BRAIN_INVALID_INPUT", "triage needs both --note and --project")
     kind = _kind(args.kind) if args.kind else None
     tags = _tags(args.tags) if args.tags is not None else None
-    opts = brain.TriageOptions(kind=kind, tags=tags, auto_commit=cfg.auto_commit)
+    opts = brain.TriageOptions(
+        kind=kind, tags=tags, auto_commit=cfg.auto_commit, max_body_bytes=CLI_MAX_BODY_BYTES
+    )
     moved = brain.triage_inbox_note(vault, args.note, args.project, opts)
     _out(f"{moved} ({args.note})")
     return 0
