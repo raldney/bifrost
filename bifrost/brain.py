@@ -14,7 +14,7 @@ import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -371,7 +371,7 @@ def _note_meta(draft: NoteDraft, project: str, note_id: str, now: datetime) -> d
         "kind": draft.kind,
         "status": "active",
         "date": now.date().isoformat(),
-        "created": now.replace(microsecond=0, tzinfo=None).isoformat(),
+        "created": now.replace(microsecond=0).isoformat(),
         "author": draft.author,
         "phase": draft.phase,
         "branch": draft.branch,
@@ -399,7 +399,7 @@ def write_note(vault: Path, project: str, draft: NoteDraft, *, now: datetime | N
     if not SLUG_RE.fullmatch(project):
         raise _err("BRAIN_INVALID_INPUT", "invalid project slug")
     check_draft(draft)
-    when = now or datetime.now()
+    when = now or datetime.now().astimezone()
     note_id = uuid.uuid4().hex[:8]
     rel = (
         Path("projects")
@@ -523,7 +523,7 @@ def journal_note(repo: Path, draft: NoteDraft, *, now: datetime | None = None) -
     cfg, ref, vault = _open_vault(repo)
     check_draft(draft)
     _brain_dir(vault)
-    when = now or datetime.now(UTC)
+    when = now or datetime.now().astimezone()
     with brain_git.vault_lock(vault):
         bind_project(vault, ref, cfg)
         gate = _precheck(vault, ref.slug, draft, _epoch(when))
