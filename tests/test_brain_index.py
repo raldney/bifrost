@@ -8,6 +8,7 @@ import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1153,3 +1154,140 @@ def test_restore_drill_rebuilds_the_same_counts_from_markdown_only(
     assert before.indexed == after.indexed == 3
     assert db_rows(restored, "SELECT count(*) FROM notes") == before_rows == [(3,)]
     assert db_rows(restored, "SELECT count(*) FROM notes_fts") == [(3,)]
+
+
+# ── brain-10: tag / date / status filters, snippets, offset ───────────────────────────
+
+
+def put_note(vault: Path, rel: str, title: str, nid: str, **over: Any) -> None:
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "project": "alpha", "kind": "decision", "status": "active",
+        "date": "2026-11-25", "created": "2026-11-25T20:00:00", "author": "agent-a", "tags": [],
+    }  # fmt: skip
+    body = str(over.pop("body", "corpo"))
+    meta.update({k: list(v) if isinstance(v, tuple) else v for k, v in over.items()})
+    meta["date"] = str(meta["created"])[:10]
+    put(vault, rel, f"{brain.dump_frontmatter(meta)}\n# {title}\n\n{body}\n")
+
+
+def hits_of(vault: Path, q: SearchQuery) -> list[brain_index.Hit]:
+    return brain_index.search(vault, q, T0_TS)
+
+
+def test_tag_filter_matches_the_exact_tag(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "uma", nid="a0000001", tags=("cache",))
+    put_note(vault, "projects/alpha/b.md", "duas", nid="b0000002", tags=("cachex",))
+    put_note(vault, "projects/alpha/c.md", "tres", nid="c0000003", tags=("x", "cache"))
+    put_note(vault, "projects/alpha/d.md", "quatro", nid="d0000004")
+    q = SearchQuery(project="alpha", tag="cache")
+    assert sorted(h.path for h in hits_of(vault, q)) == [
+        "projects/alpha/a.md",
+        "projects/alpha/c.md",
+    ]
+
+
+def test_since_is_inclusive_and_until_is_exclusive(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "uma", nid="a0000001")  # created == T0
+    since_in = SearchQuery(project="alpha", since=T0_TS)
+    since_out = SearchQuery(project="alpha", since=T0_TS + 1)
+    until_in = SearchQuery(project="alpha", until=T0_TS + 1)
+    until_out = SearchQuery(project="alpha", until=T0_TS)
+    assert [h.id for h in hits_of(vault, since_in)] == ["a0000001"]
+    assert hits_of(vault, since_out) == []
+    assert [h.id for h in hits_of(vault, until_in)] == ["a0000001"]
+    assert hits_of(vault, until_out) == []
+
+
+def test_tag_status_and_date_combine(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "ativa", nid="a0000001", tags=("cache",))
+    put_note(
+        vault, "projects/alpha/b.md", "velha", nid="b0000002", tags=("cache",),
+        status="superseded",
+    )  # fmt: skip
+    put_note(
+        vault, "projects/alpha/c.md", "antiga", nid="c0000003", tags=("cache",),
+        created="2026-01-01T10:00:00",
+    )  # fmt: skip
+    combined = SearchQuery(project="alpha", tag="cache", since=T0_TS - 86400)
+    assert [h.id for h in hits_of(vault, combined)] == ["a0000001"]
+    superseded = SearchQuery(project="alpha", tag="cache", status="superseded")
+    assert [h.id for h in hits_of(vault, superseded)] == ["b0000002"]
+
+
+def test_fts_snippet_wraps_the_matched_term(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "escolha", nid="a0000001", body="Use the CACHE here")
+    got = hits_of(vault, SearchQuery("cache", "alpha"))
+    assert [h.snippet for h in got] == ["Use the [CACHE] here"]
+
+
+def test_snippet_without_query_is_the_start_of_the_body(vault: Path) -> None:
+    long_body = "palavra " * 60
+    put_note(vault, "projects/alpha/a.md", "longa", nid="a0000001", body=long_body)
+    (hit,) = hits_of(vault, SearchQuery(project="alpha"))
+    assert len(hit.body) > brain_index.SNIPPET_CHARS
+    assert hit.snippet == hit.body[: brain_index.SNIPPET_CHARS]
+
+
+def test_offset_pages_past_the_first_window(vault: Path) -> None:
+    for i in range(25):
+        put_note(
+            vault, f"projects/alpha/n{i:02d}.md", f"nota {i}", nid=f"{i:08x}",
+            created=f"2026-11-25T20:{i:02d}:00",
+        )  # fmt: skip
+    first = hits_of(vault, SearchQuery(project="alpha", limit=20))
+    second = hits_of(vault, SearchQuery(project="alpha", limit=20, offset=20))
+    assert len(first) == 20 and len(second) == 5
+    assert {h.id for h in first}.isdisjoint({h.id for h in second})
+
+
+def test_filtered_recall_never_returns_another_projects_notes_or_snippets(
+    world: tuple[Path, Path, Path],
+) -> None:
+    _vault, alpha, beta = world
+    brain.journal_note(beta, draft("segredo beta", "segredo da beta", tags=("cache",)), now=T0)
+    mine = brain.journal_note(
+        alpha, draft("cache alpha", "cache da alpha", tags=("cache",)), now=T0
+    )
+    later = T0 + timedelta(seconds=10)
+    leaked = brain.recall(alpha, brain.RecallQuery("segredo", tag="cache", status="any"), now=later)
+    assert leaked.hits == ()
+    got = brain.recall(alpha, brain.RecallQuery("cache", tag="cache"), now=later)
+    assert [h.id for h in got.hits] == [mine.note_id]
+    assert all("segredo" not in h.snippet for h in got.hits)
+
+
+def test_invalid_filters_fail_closed_with_a_named_code(world: tuple[Path, Path, Path]) -> None:
+    _vault, alpha, _ = world
+    brain.journal_note(alpha, draft("cache um", tags=("cache",)), now=T0)
+    cases = [
+        (brain.RecallQuery("cache", since="2026-13-01"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", until="25/11/2026"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", since="2026-12-01", until="2026-11-01"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", status="deleted"), "BRAIN_INVALID_STATUS"),
+        (brain.RecallQuery("cache", offset=-1), "BRAIN_INVALID_INPUT"),
+    ]
+    for query, code in cases:
+        with pytest.raises(BifrostError) as exc:
+            brain.recall(alpha, query, now=T0 + timedelta(seconds=10))
+        assert code_of(exc) == code
+
+
+def test_local_day_bounds_are_inclusive_on_both_ends(world: tuple[Path, Path, Path]) -> None:
+    _, alpha, _ = world
+    brain.journal_note(alpha, draft("cache dia", tags=("cache",)), now=T0)
+    day = T0.replace(tzinfo=UTC).astimezone().date().isoformat()
+    after = (T0.replace(tzinfo=UTC).astimezone().date() + timedelta(days=1)).isoformat()
+    later = T0 + timedelta(seconds=10)
+    same_day = brain.recall(alpha, brain.RecallQuery("cache", since=day, until=day), now=later)
+    assert [h.title for h in same_day.hits] == ["cache dia"]
+    next_day = brain.recall(alpha, brain.RecallQuery("cache", since=after), now=later)
+    assert next_day.hits == ()
+
+
+def test_status_any_lists_every_status(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, _ = world
+    put_note(vault, "projects/alpha/old.md", "cache velha", nid="old00001", status="superseded")
+    later = T0 + timedelta(seconds=10)
+    assert brain.recall(alpha, brain.RecallQuery("cache"), now=later).hits == ()
+    got = brain.recall(alpha, brain.RecallQuery("cache", status="any"), now=later)
+    assert [h.id for h in got.hits] == ["old00001"]

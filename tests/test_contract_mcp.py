@@ -350,10 +350,15 @@ def test_journal_and_recall_input_schemas_are_exact(repo, tmp_path):
     assert list(journal["properties"]) == ["kind", "title", "body", "tags", "supersedes"]
     assert journal["required"] == ["kind", "title", "body"]
     recall = tools["recall"].input_schema
-    assert list(recall["properties"]) == ["query", "kind", "all_projects", "note_id", "limit"]
+    assert list(recall["properties"]) == [
+        "query", "kind", "all_projects", "note_id", "limit",
+        "tag", "since", "until", "status", "offset",
+    ]  # fmt: skip
     assert recall.get("required", []) == []
     assert recall["properties"]["all_projects"]["default"] is False
     assert recall["properties"]["limit"]["default"] == 5
+    assert recall["properties"]["status"]["default"] == "active"
+    assert recall["properties"]["offset"]["default"] == 0
 
 
 @pytest.fixture

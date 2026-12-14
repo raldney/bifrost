@@ -79,6 +79,11 @@ def register(sub: Any) -> None:
     search.add_argument(
         "--all-status", action="store_true", help="include superseded and other non-active notes"
     )
+    search.add_argument("--status", help="active (default), superseded, archived or any")
+    search.add_argument("--tag", help="only notes carrying this exact tag")
+    search.add_argument("--since", help="local day YYYY-MM-DD, inclusive")
+    search.add_argument("--until", help="local day YYYY-MM-DD, inclusive")
+    search.add_argument("--offset", type=int, default=0, help="skip this many hits")
     search.add_argument("--limit", type=int, default=SEARCH_LIMIT)
     search.add_argument("--json", action="store_true")
     digest = cmds.add_parser("digest", help="chronological Markdown summary of recent notes")
@@ -329,15 +334,25 @@ def _search(args: argparse.Namespace) -> int:
     project = None if args.all else args.project or _repo_project(cfg)
     if project is None and not args.all:
         raise _err("BRAIN_PROJECT_REQUIRED", "outside a git repository pass --project or --all")
-    status = None if args.all_status else brain_index.ACTIVE_STATUS
-    query = brain_index.SearchQuery(args.query, project, kind, args.limit, status)
+    status = _status_arg(args)
+    since, until = brain_index.day_bounds(args.since, args.until)
+    query = brain_index.SearchQuery(
+        args.query, project, kind, args.limit, status, args.tag, since, until, args.offset
+    )  # fmt: skip
     hits = brain_index.search(vault, query, time.time())
     if args.json:
         _out(json.dumps([dataclasses.asdict(h) for h in hits], ensure_ascii=False, indent=2))
     else:
         for hit in hits:
             _out(_hit_line(hit))
+            _out(f"    {hit.snippet}")
     return 0
+
+
+def _status_arg(args: argparse.Namespace) -> str | None:
+    if args.all_status:
+        return brain_index.search_status(brain_index.ANY_STATUS)
+    return brain_index.search_status(args.status or brain_index.ACTIVE_STATUS)
 
 
 # ------------------------------------------------------------------ digest

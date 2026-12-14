@@ -237,7 +237,7 @@ def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
 
     run_session(repo, tmp_path / "s.db", "g1", runbook)
     hit = ["author", "body", "created", "created_ts", "date", "id", "kind", "path", "project",
-           "status", "supersedes_id", "tags", "title"]  # fmt: skip
+           "snippet", "status", "supersedes_id", "tags", "title"]  # fmt: skip
     envelope = ["cross_project", "hits", "note", "security_notice", "untrusted"]
     assert _sorted(obtained) == _sorted(
         {

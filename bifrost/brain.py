@@ -813,6 +813,11 @@ class RecallQuery:
     all_projects: bool = False
     note_id: str | None = None
     limit: int = 5
+    tag: str | None = None
+    since: str | None = None  # local day, YYYY-MM-DD, inclusive
+    until: str | None = None  # local day, YYYY-MM-DD, inclusive
+    status: str = "active"  # `any` lists every status
+    offset: int = 0
 
 
 @dataclass(frozen=True)
@@ -841,6 +846,8 @@ def recall(
     q = q or RecallQuery()
     if q.kind is not None and q.kind not in KINDS:
         raise _err("BRAIN_INVALID_KIND", f"kind must be one of {', '.join(KINDS)}")
+    status = brain_index.search_status(q.status)
+    lo, hi = brain_index.day_bounds(q.since, q.until)
     cfg, ref, vault = _open_vault(repo)
     project = _scope(cfg, ref, q.all_projects)
     ts = _epoch(now)
@@ -849,7 +856,9 @@ def recall(
         if note is None:
             raise _err("BRAIN_NOTE_NOT_FOUND", "note not found")
         return RecallResult(note=note, cross_project=q.all_projects)
-    query = brain_index.SearchQuery(q.query, project, q.kind, q.limit)
+    query = brain_index.SearchQuery(
+        q.query, project, q.kind, q.limit, status, q.tag, lo, hi, q.offset
+    )  # fmt: skip
     return RecallResult(tuple(brain_index.search(vault, query, ts)), None, q.all_projects)
 
 
