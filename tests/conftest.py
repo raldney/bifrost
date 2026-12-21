@@ -97,6 +97,7 @@ async def settle_workers(app: Any, pilot: Any) -> None:
         await pilot.pause()
         if all(worker.is_finished for worker in app.workers):
             return
+    raise AssertionError("workers did not settle after 20 rounds")
 
 
 # ── TUI fixtures: a seeded project and the notices (their modules skip without Textual)

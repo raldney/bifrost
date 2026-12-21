@@ -287,7 +287,7 @@ def merge_preview(
     return Preview(effect, _cli_line(db, repo, "merge", phase))
 
 
-def pr_preview(  # noqa: PLR0913
+def pr_preview(
     db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
 ) -> Preview:
     head = str(review["head_sha"])[:8]

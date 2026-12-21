@@ -457,11 +457,7 @@ class _Board:
         ]
 
     def pr_open_blockers(self, phase_id: str) -> list[str]:
-        return [
-            i
-            for i in self.waits_on.get(phase_id, [])
-            if self.status[i] == "PR_OPEN"
-        ]
+        return [i for i in self.waits_on.get(phase_id, []) if self.status[i] == "PR_OPEN"]
 
 
 def _board(con: sqlite3.Connection, now: float) -> _Board:
@@ -1359,7 +1355,7 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
 # ── administration: merge already done, export and seed ─────────────────────────────────────────
 
 
-def mark_merged(  # noqa: PLR0913
+def mark_merged(
     con: sqlite3.Connection,
     repo: Path,
     phase_id: str,

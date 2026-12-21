@@ -91,9 +91,7 @@ def _default_body(f: sqlite3.Row, r: sqlite3.Row) -> str:
     return "\n".join(parts)
 
 
-def _create_pr(  # noqa: PLR0913
-    repo: Path, *, base: str, branch: str, title: str, body: str, draft: bool
-) -> str:
+def _create_pr(repo: Path, *, base: str, branch: str, title: str, body: str, draft: bool) -> str:
     args = ["pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body]
     if draft:
         args.append("--draft")
@@ -107,7 +105,7 @@ def _create_pr(  # noqa: PLR0913
     return lines[-1]
 
 
-def open_pr(  # noqa: PLR0913
+def open_pr(
     con: sqlite3.Connection,
     repo: Path,
     cfg: Config,
@@ -236,9 +234,7 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
     }
 
 
-def mark_pr_merged(
-    con: sqlite3.Connection, phase_id: str, *, sha: str = ""
-) -> dict[str, Any]:
+def mark_pr_merged(con: sqlite3.Connection, phase_id: str, *, sha: str = "") -> dict[str, Any]:
     """Manual fallback when a PR was squash/rebase-merged without `gh pr sync`."""
     f = core._phase(con, phase_id)
     st = core.phase_status(con, phase_id)

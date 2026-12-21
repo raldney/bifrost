@@ -202,6 +202,10 @@ def _default_state_root() -> Path:
     return core.state_root()
 
 
+def _legacy_state_root() -> Path:
+    return Path.home() / ".local" / "state" / "bifrost"
+
+
 def _default_registry() -> Path:
     return Path.home() / ".config" / "bifrost" / "projects.toml"
 
@@ -212,17 +216,27 @@ def _default_registry() -> Path:
 def discover(state_root: Path | None = None, registry: Path | None = None) -> list[Project]:
     """Every project: each folder with a `state.db`, plus each registry entry (with or without a
     database). Sorted by id."""
-    root = _default_state_root() if state_root is None else state_root
+    if state_root is None:
+        root = _default_state_root()
+        legacy = _legacy_state_root()
+        roots = (root,) if root == legacy else (root, legacy)
+    else:
+        roots = (state_root,)
     entries = _read_registry(_default_registry() if registry is None else registry)
     ids = set(entries)
-    if root.is_dir():
-        ids |= {d.name for d in root.iterdir() if (d / "state.db").is_file()}
-    return [_project(root, pid, entries.get(pid)) for pid in sorted(ids)]
+    for base in roots:
+        if base.is_dir():
+            ids |= {d.name for d in base.iterdir() if (d / "state.db").is_file()}
+    return [_project(roots, pid, entries.get(pid)) for pid in sorted(ids)]
 
 
-def _project(root: Path, pid: str, registered: Path | None) -> Project:
-    db = root / pid / "state.db"
-    has_db = db.is_file()
+def _project(roots: tuple[Path, ...], pid: str, registered: Path | None) -> Project:
+    db = next(
+        (base / pid / "state.db" for base in roots if (base / pid / "state.db").is_file()), None
+    )
+    has_db = db is not None
+    if db is None:
+        db = roots[0] / pid / "state.db"
     repo = _existing(registered)
     if repo is None and has_db:
         repo = _recover_repo(db)

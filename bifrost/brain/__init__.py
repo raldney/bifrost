@@ -506,7 +506,7 @@ def _with_supersedes(conn: sqlite3.Connection, project: str, draft: NoteDraft) -
 
 
 def _with_archives(conn: sqlite3.Connection, project: str, draft: NoteDraft) -> NoteDraft:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     if not draft.archives_id:
         return draft
@@ -569,7 +569,7 @@ def journal_note(
 
 def _retire_target(repo: Path, note_id: str, now: datetime | None) -> tuple[Path, ProjectRef, Hit]:
     """The vault, project and index row of an existing note of the current project (B-01)."""
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     _, ref, vault = _open_vault(repo)
     hit = brain_index.get_note(vault, note_id, ref.slug, _epoch(now))
@@ -600,7 +600,7 @@ def supersede_note(
     _, _, replacement = _retire_target(repo, by_id, now)
     if replacement.id == old.id:
         raise _err("BRAIN_INVALID_INPUT", "a note cannot supersede itself")
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     if replacement.status != brain_index.ACTIVE_STATUS:
         raise _err("BRAIN_INVALID_INPUT", "the replacement must be an active note")
@@ -669,7 +669,7 @@ def _read_inbox(vault: Path, path: Path) -> _InboxFile:
 
 
 def _created_epoch(created: Value) -> float:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     try:
         return brain_index.epoch(datetime.fromisoformat(str(created)))
@@ -773,7 +773,7 @@ def _move_note(
 
 
 def _refresh_index(vault: Path) -> None:
-    from bifrost import brain_index
+    from bifrost.brain import index as brain_index
 
     with contextlib.suppress(BifrostError, sqlite3.Error):
         brain_index.reindex(vault, _epoch(None))

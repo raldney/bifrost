@@ -176,7 +176,9 @@ class BifrostApp(WritesMixin):
                     yield Static("", id="dash-state", classes="state")
                     yield Static("", id="dash-kpis")
                     with Vertical(id="dash-fronts"):
-                        yield Static("FRONTS · REMAINING", id="dash-fronts-heading", classes="heading")
+                        yield Static(
+                            "FRONTS · REMAINING", id="dash-fronts-heading", classes="heading"
+                        )
                         yield DataTable(id="dash-fronts-table", cursor_type="row")
                     with Horizontal(id="dash-body"):
                         with Vertical(id="dash-left"):
@@ -378,6 +380,9 @@ class BifrostApp(WritesMixin):
         if group == "tabs":
             for key in DATA_KEYS:
                 self._set_state(key, f"error: {message}", error=True)
+        elif group == "docs":
+            self._docs_loading = False
+            self._set_state("docs", f"error: {message}", error=True)
         elif group == "write":
             self._write_failed(message)
         else:

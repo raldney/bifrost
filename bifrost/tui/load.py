@@ -208,9 +208,10 @@ def read_docs(project: overview.Project, phase_id: str | None = None) -> DocsRea
         revealed = (
             None if phase_id is None else overview.document_for_phase(project, docs, phase_id)
         )
-    except (BifrostError, OSError) as exc:
+        globs = _globs_text(project.repo)
+    except (BifrostError, OSError, ValueError) as exc:
         return DocsRead(error=str(exc))
-    return DocsRead(tuple(docs), _globs_text(project.repo), None, revealed)
+    return DocsRead(tuple(docs), globs, None, revealed)
 
 
 def _globs_text(repo: Path) -> str:

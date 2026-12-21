@@ -54,7 +54,9 @@ class TablesMixin(AppBase):
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
         self._table("#brain-table").add_columns("KIND", "TITLE")
-        self._table("#dash-fronts-table").add_columns("FRONT", "PROGRESS", "LEFT", "WIP", "BLK", "OPEN")
+        self._table("#dash-fronts-table").add_columns(
+            "FRONT", "PROGRESS", "LEFT", "WIP", "BLK", "OPEN"
+        )
         self._table("#dash-attn-table").add_columns("KIND", "ID", "DETAIL")
         self._table("#dash-stats-table").add_columns("AGENT", "ON", "MRG", "RET/P", "BLK")
         self._table("#dash-projects-table").add_columns(
