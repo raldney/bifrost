@@ -21,7 +21,7 @@ updated_at = 2026-11-25
 
 # Unit brain-2: SQLite standalone FTS5 index, incremental reindex, supersedes and rate limiting
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` (D5, D6) first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` (D5, D6) first.
 
 ## Scope
 Build the rebuildable SQLite + standalone contentful FTS5 search index (`bifrost/brain_index.py`)

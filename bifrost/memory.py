@@ -137,7 +137,8 @@ def _title_line(title: str) -> str:
 def _recent_journal(repo: Path) -> list[str]:
     """`## Recent journal` lines, or nothing. Best effort: an unconfigured, missing, locked or
     unreadable vault must never fail or slow `prime`, so every vault problem yields no section."""
-    from bifrost import brain, brain_config
+    from bifrost import brain
+    from bifrost.brain import config as brain_config
 
     try:
         limit = brain_config.load_config().recent_in_prime

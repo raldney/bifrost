@@ -20,6 +20,7 @@ from textual.pilot import Pilot
 
 from bifrost.tui import themes
 from bifrost.tui.app import BifrostApp
+from tests.conftest import settle_workers
 
 FIXED_NOW = 1_800_000_000.0  # 2027-01-15 08:00:00 UTC
 ALPHA = "alpha-1a2b3c4d"
@@ -60,8 +61,7 @@ def seeded_app(world: dict[str, Path], tmp_path: Path, appearance: themes.Appear
 
 
 async def settle(pilot: Pilot[Any]) -> None:
-    await pilot.app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(pilot.app, pilot)
 
 
 def run_before(pilot: Pilot[Any]) -> Any:

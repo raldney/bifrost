@@ -20,7 +20,7 @@ from bifrost import cli, core, owner
 from bifrost.tui import actions, dialogs, themes
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.themes import NORDIC
-from tests.conftest import commit_file, git, phase
+from tests.conftest import commit_file, git, phase, settle_workers
 
 PID = "merge-9f8e7d6c"
 DB_NAME = "state.db"
@@ -133,8 +133,7 @@ async def until(pilot: Pilot[None], condition: Callable[[], bool], timeout: floa
 
 
 async def settle(app: BifrostApp, pilot: Pilot[None]) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 async def finished(app: BifrostApp, pilot: Pilot[None]) -> None:

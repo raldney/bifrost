@@ -11,7 +11,7 @@ Use this guide when planning phases, writing unit specs, and syncing the queue.
 - **Use `**` for subtrees**: `*` does not cross `/`. Write `src/api/**`, not `src/api/*`, if subdirectories are included.
 - **Concrete verification**: Every unit must end with the exact test/lint/typecheck commands that prove it works.
 - **Avoid aging anchors**: Do not cite `file.py:123` line numbers or commit SHAs in docs — cite symbol names (`bifrost docs check` warns on stale line anchors and SHAs).
-- **Common rules (`_comum.md`)**: Place shared repo rules (test commands, style, git hygiene) in `_comum.md` inside the units folder; `plan sync` automatically points every phase's instructions to it.
+- **Common rules (`_common.md`)**: Place shared repo rules (test commands, style, git hygiene) in `_common.md` inside the units folder; `plan sync` automatically points every phase's instructions to it.
 
 ## 2. Validating & Syncing
 

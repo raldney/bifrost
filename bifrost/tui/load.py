@@ -17,8 +17,11 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from bifrost import brain, brain_config, brain_git, brain_index, overview
+from bifrost import brain, overview
 from bifrost import config as config_module
+from bifrost.brain import config as brain_config
+from bifrost.brain import git as brain_git
+from bifrost.brain import index as brain_index
 from bifrost.errors import BifrostError
 from bifrost.tui import dash, themes
 from bifrost.tui import format as fmt

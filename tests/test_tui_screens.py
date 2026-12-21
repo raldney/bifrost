@@ -25,6 +25,7 @@ from bifrost.tui import themes
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.screens import PhaseScreen
 from bifrost.tui.themes import NEUTRAL, NORDIC, Appearance
+from tests.conftest import settle_workers
 
 ALPHA = "alpha-1a2b3c4d"
 BETA = "beta-5e6f7a8b"
@@ -166,10 +167,7 @@ def make_app(
 
 
 async def settle(app: App[None], pilot: Any) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 def text_of(app: App[None], selector: str) -> str:

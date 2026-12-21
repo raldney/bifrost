@@ -18,6 +18,7 @@ from bifrost.tui.actions import REPO_UNKNOWN
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.screens import PhaseScreen
 from bifrost.tui.themes import NEUTRAL, NORDIC, Appearance
+from tests.conftest import settle_workers
 
 PROJECT = "alpha-1a2b3c4d"
 UNIT_PATH = "docs/plans/unidades/ut-1.md"
@@ -83,8 +84,7 @@ def make_app(
 
 
 async def settle(app: BifrostApp, pilot: Any) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 async def open_docs(app: BifrostApp, pilot: Any) -> None:

@@ -51,7 +51,7 @@ def ask_terminal(text: str) -> bool:
     return input(text).strip().lower() in ACCEPTED
 
 
-def require_owner(  # noqa: PLR0913
+def require_owner(
     con: sqlite3.Connection,
     review_id: int,
     *,
@@ -92,7 +92,7 @@ def merge_gate(
     return f, r
 
 
-def confirm_merge(  # noqa: PLR0913
+def confirm_merge(
     con: sqlite3.Connection,
     repo: Path,
     phase_id: str,

@@ -65,6 +65,7 @@ def test_launch_gets_the_flag_theme_and_project(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, launches: list[Launch]
 ):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_STATE_HOME")
     project = tmp_path / ".local" / "state" / "bifrost" / "alpha-1a2b3c4d"
     project.mkdir(parents=True)
     (project / "state.db").touch()

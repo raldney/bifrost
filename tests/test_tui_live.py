@@ -19,6 +19,7 @@ from bifrost import core, overview
 from bifrost.tui import load, themes
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.themes import NEUTRAL, NORDIC
+from tests.conftest import settle_workers
 
 ALPHA = "alpha-1a2b3c4d"
 BETA = "beta-5e6f7a8b"
@@ -75,8 +76,7 @@ def run(scenario: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
 
 
 async def settle(app: BifrostApp, pilot: Pilot[None]) -> None:
-    await app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(app, pilot)
 
 
 async def wait_until(pilot: Pilot[None], predicate: Callable[[], bool], steps: int = 250) -> bool:

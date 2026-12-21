@@ -23,7 +23,7 @@ from bifrost.tui import norse, themes
 from bifrost.tui.app import BifrostApp
 from bifrost.tui.bridge import Bridge
 from bifrost.tui.themes import NEUTRAL, NORDIC
-from tests.conftest import commit_file
+from tests.conftest import commit_file, settle_workers
 
 ALPHA = "alpha-1a2b3c4d"
 TABS = ("queue", "reviews", "agents", "memory", "events")
@@ -60,8 +60,7 @@ def run(scenario: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
 
 
 async def settle(pilot: Pilot[Any]) -> None:
-    await pilot.app.workers.wait_for_complete()
-    await pilot.pause()
+    await settle_workers(pilot.app, pilot)
 
 
 def screen_text(app: BifrostApp) -> str:

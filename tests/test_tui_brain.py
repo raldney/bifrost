@@ -10,7 +10,8 @@ pytest.importorskip("textual")
 
 from textual.widgets import DataTable, Input, MarkdownViewer, Static, TabbedContent
 
-from bifrost import brain, brain_config, overview
+from bifrost import brain, overview
+from bifrost.brain import config as brain_config
 from bifrost.tui import load, themes
 from bifrost.tui.app import BifrostApp
 from tests.test_brain import make_repo, write_user_config

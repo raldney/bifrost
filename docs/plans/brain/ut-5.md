@@ -21,7 +21,7 @@ updated_at = 2026-11-25
 
 # Unit brain-5: Second Brain documentation, Obsidian setup guide and full verification
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` first.
 
 ## Scope
 Document the Second Brain feature in `README.md` and a dedicated Obsidian setup guide, update

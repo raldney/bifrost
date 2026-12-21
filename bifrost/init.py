@@ -55,6 +55,10 @@ _DESCRIPTIONS: dict[str, str] = {
         "string or a list): `plans_glob`, `units_glob`, `specs_glob`, `decisions_glob`, "
         "`runbooks_glob`, and `path_roots` (roots whose cited paths must exist)."
     ),
+    "phase_env": (
+        "Extra environment variables `start_phase` returns to the agent, besides BIFROST_AGENT: "
+        "a table of NAME = value, where {agent} becomes the agent's id. Absent = none."
+    ),
     "sync": (
         "Native backup/sync of the state database: `destination` (`s3://bucket/prefix` or "
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "
@@ -62,6 +66,7 @@ _DESCRIPTIONS: dict[str, str] = {
     ),
 }
 _EXAMPLES = {
+    "phase_env": '{ APP_KEY_PREFIX = "dev-{agent}" }',
     "integration_script": "tools/integrate.sh",
     "review_gate": '{ commands = ["ruff check {files}"], cwd = ".", timeout_s = 300 }',
     "sync": '{ destination = "dir:/mnt/backup/bifrost", interval = 60, keep = 30 }',
@@ -77,7 +82,7 @@ _EXAMPLES = {
     ),
 }
 _RAW = frozenset(
-    {"review_gate", "merge", "sync", "docs"}
+    {"review_gate", "merge", "sync", "docs", "phase_env"}
 )  # TOML tables: the example is already TOML text
 
 

@@ -172,7 +172,7 @@ def test_rejected_push_retries_after_fetching_remote_integrate(built, repo, tmp_
 
 def test_doctor_repair_end_to_end_via_cli(built, repo, capsys):
     con, db, _, _, _ = built
-    con.execute("DROP INDEX idx_reviews_um_aberto")
+    con.execute("DROP INDEX idx_reviews_one_open")
     for t in (1, 2):
         con.execute(
             "INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,"

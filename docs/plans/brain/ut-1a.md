@@ -22,7 +22,7 @@ updated_at = 2026-11-25
 
 # Unit brain-1a: Trusted config, project binding, YAML codec, guards and atomic writer
 
-Read `docs/plans/brain/_comum.md` and `docs/plans/second-brain.md` (D2, D3, D5) first.
+Read `docs/plans/brain/_common.md` and `docs/plans/second-brain.md` (D2, D3, D5) first.
 
 ## Scope
 Deliver the foundational configuration, vault initialization, Obsidian-compatible YAML frontmatter
