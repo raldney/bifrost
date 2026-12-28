@@ -124,6 +124,16 @@ def test_mcp_claim_and_wait_follow_the_repository(con, repo, tmp_path):
     _refused(refused, "REVIEWER_SAME_FAMILY", "are both 'claude'")
 
 
+def test_mcp_status_says_whether_a_phase_is_stalled(repo, tmp_path):
+    db = tmp_path / "s.db"
+    own = core.open_db(db)
+    apart(own, "a")
+    start(own, repo, now=time.time())
+    own.close()
+    (row_,) = _call(repo, db, "c1", "status", {}).structured_content["phases"]
+    assert (row_["idle_minutes"], row_["stalled"]) == (0, False)
+
+
 # ── slots ────────────────────────────────────────────────────────────────────────────────────
 
 ENV = {"PORT": "{slot+3000}", "DB": "app_{phase}_{slot}", "WHO": "{agent}"}
@@ -151,7 +161,7 @@ def test_a_finished_phase_frees_its_slot(con, repo, column):
     assert slot_of(con, "b") == 1
 
 
-def test_a_returned_phase_keeps_its_slot_and_so_does_a_takeover(con, repo):
+def test_a_returned_phase_keeps_its_slot(con, repo):
     apart(con, "a", "b")
     review = ask(con, repo, "g1", "a")
     core.claim_review(con, "c1", review, T0)
@@ -159,18 +169,29 @@ def test_a_returned_phase_keeps_its_slot_and_so_does_a_takeover(con, repo):
     core.submit_review(con, repo, "c1", review, "changes_requested", findings=[finding], now=T0)
     start(con, repo, "g2", "b")
     assert (slot_of(con, "a"), slot_of(con, "b")) == (1, 2)
+
+
+def test_a_takeover_keeps_the_slot_even_when_a_lower_one_is_free(con, repo):
+    apart(con, "a", "b")
+    start(con, repo, "g1", "a")
+    start(con, repo, "g2", "b")
+    con.execute("UPDATE phases SET merged_sha='x' WHERE id='a'")
     start(con, repo, "g3", "b", now=T0 + 2 * core.PHASE_LEASE_S)
     assert slot_of(con, "b") == 2
 
 
-def test_two_connections_starting_at_once_get_different_slots(con, repo, tmp_path):
+def test_two_connections_starting_at_once_get_different_slots(con, repo, tmp_path, monkeypatch):
+    """Only the claim races here: two real `git worktree add` can fail on git's own locks."""
     apart(con, "a", "b")
     db = tmp_path / "estado" / "state.db"
+    monkeypatch.setattr(core, "_prepare_worktree", lambda *_: (repo, True, None))
+    together = threading.Barrier(2)
     errors: list[BaseException] = []
 
     def run(agent: str, phase_id: str) -> None:
         own = core.open_db(db)
         try:
+            together.wait(timeout=10)
             start(own, repo, agent, phase_id)
         except BaseException as e:  # reported by the assert below
             errors.append(e)
@@ -189,11 +210,10 @@ def test_two_connections_starting_at_once_get_different_slots(con, repo, tmp_pat
 
 def test_a_git_failure_puts_the_slot_back(con, repo):
     apart(con, "a")
-    start(con, repo, "g1", "a")
-    con.execute("UPDATE phases SET slot=7, branch='bad..name'")
+    con.execute("UPDATE phases SET branch='bad..name'")
     with pytest.raises(BifrostError):
-        start(con, repo, "g2", "a", now=T0 + 2 * core.PHASE_LEASE_S)
-    assert slot_of(con, "a") == 7
+        start(con, repo)
+    assert slot_of(con, "a") is None
 
 
 def test_the_checks_run_with_the_environment_of_the_phase(con, repo):
