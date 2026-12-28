@@ -24,10 +24,14 @@ def read_path(repo: Path) -> Path:
     return legacy if not (repo / FILE).exists() and legacy.exists() else repo / FILE
 
 
+# the worktree path and the slot belong to this machine, not to the plan
+_LOCAL = ("worktree", "slot")
+
+
 def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     for r in con.execute("SELECT * FROM phases ORDER BY id"):
-        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k != "worktree"}})  # noqa: SIM118
+        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k not in _LOCAL}})  # noqa: SIM118
     output += [
         {"t": "edge", **dict(r)}
         for r in con.execute("SELECT * FROM edges ORDER BY from_id, to_id, relation")
@@ -66,7 +70,7 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     with core.transaction(con):
         for order in ("phase", "edge", "review"):
             for d in (x for x in lines if x["t"] == order):
-                d = {k: v for k, v in d.items() if k != "t"}
+                d = {k: v for k, v in d.items() if k not in ("t", "slot")}
                 if _insert(
                     con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
                 ):
