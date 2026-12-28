@@ -33,6 +33,7 @@ from bifrost import (
 )
 from bifrost import init as init_module
 from bifrost.brain import cli as brain_cli
+from bifrost.config import Config
 from bifrost.log import log
 from bifrost.tui import themes as tui_themes
 
@@ -115,8 +116,8 @@ def _follow(con: sqlite3.Connection, args: argparse.Namespace) -> None:
 def _wait(
     con: sqlite3.Connection,
     args: argparse.Namespace,
-    cfg: config_module.Config | None,
-    review_cfg: config_module.Config | None = None,
+    cfg: Config | None,
+    review_cfg: Config | None = None,
 ) -> Any:
     """Blocks until there is what the caller waits for and prints the finding (exit 0), or until
     time runs out (exit 2). Meant to run in the background: when it ends, whoever launched it is
@@ -275,7 +276,7 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
         case "stats":
             return _stats(con)
         case "merge":
-            return _merge_command(con, repo, args)
+            return _merge(con, repo, args)
         case "pr":
             return _pr_command(con, repo, args)
         case _:
@@ -283,6 +284,24 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
 
 
 def _stats(con: sqlite3.Connection) -> Any:
+    _agent_stats(con)
+    held = core.blocking(con)
+    if held["phases"]:
+        print("\nholding the queue (phase, status, agent, minutes since started -> waiting):")
+    for b in held["phases"]:
+        minutes = "-" if b["minutes"] is None else str(b["minutes"])
+        print(
+            f"  {b['phase']:14} {b['status']:18} {b['agent'] or '-':12} {minutes:>6}"
+            f"  -> {', '.join(b['blocks'])}"
+        )
+    if held["paths"]:
+        print("\ncontended paths (path: the phases that want it):")
+    for path in held["paths"]:
+        print(f"  {path['path']}: {', '.join(path['phases'])}")
+    return None
+
+
+def _agent_stats(con: sqlite3.Connection) -> None:
     s = core.stats(con)
     header = (
         f"{'agent':14} {'phases':>5} {'merged':>6} {'reviews':>7} {'returned':>8} {'ret/phase':>9}"
@@ -296,7 +315,131 @@ def _stats(con: sqlite3.Connection) -> Any:
             f"{a['returns_per_phase']:>9}  "
             f"{x['BLOCKER']:>7} {x['MAJOR']:>5} {x['MINOR']:>5}"
         )
-    return None
+
+
+def _merge(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost merge`: one phase, or with `--queue` every approved one. An argument that would be
+    ignored is refused."""
+    if args.queue:
+        return _merge_queue(con, repo, args)
+    if args.batch:
+        raise core.BifrostError("--batch needs --queue")
+    if not args.phase:
+        raise core.BifrostError("merge needs a phase, or --queue for every approved one")
+    return _merge_command(con, repo, args)
+
+
+def _check_queue(cfg: Config, args: argparse.Namespace) -> None:
+    """What `--queue` cannot be combined with."""
+    if args.phase:
+        raise core.BifrostError("give a phase or --queue, not both")
+    if args.message:
+        raise core.BifrostError("--message is for one phase: --queue writes each phase's own")
+    if args.script or cfg.integration_script is not None:
+        raise core.BifrostError("--queue works with the native merge only (no integration script)")
+    if cfg.merge.strategy == "pr":
+        raise core.BifrostError(
+            'this repository uses [merge] strategy = "pr"; run `bifrost pr open PHASE` instead',
+            code="MERGE_STRATEGY_IS_PR",
+        )
+
+
+def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost merge --queue`: every APPROVED phase, parents first, after ONE answer from the
+    owner. Without `--batch` each phase goes through the whole native merge and the first failure
+    stops the queue, keeping what was merged; a failing `[merge].after` hook is not such a
+    failure (the phase is merged by then), so it is listed in `failed` and the queue goes on.
+    With `--batch` see `merge.merge_batch`. A phase that cannot be offered (critical without
+    `--user-ok`, head moved, parent left out) is skipped and listed."""
+    cfg = config_module.load(repo)
+    _check_queue(cfg, args)
+    ready, skipped = _mergeable(con, repo, user_ok=args.user_ok)
+    if not ready:
+        return {"merged": [], "returned": [], "skipped": skipped, "failed": []}
+    if not _interactive_terminal():
+        code = "MERGE_NEEDS_OWNER"
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
+    order = ", ".join(phase for phase, _ in ready)
+    question = f"Authorize the merge of {len(ready)} approved phase(s), in this order: {order}? "
+    if not owner.ask_terminal(question + "[y/N]: "):
+        raise core.BifrostError("not confirmed; nothing was stored")
+    if args.batch:
+        for phase, review in ready:
+            owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
+        result = merge.merge_batch(con, repo, cfg, [phase for phase, _ in ready])
+        log(f"merge --queue --batch: merged {result['merged'] or 'nothing'}")
+        return {**result, "skipped": skipped + result["skipped"]}
+    return {**_merge_in_turn(con, repo, cfg, ready), "skipped": skipped}
+
+
+def _merge_in_turn(
+    con: sqlite3.Connection, repo: Path, cfg: Config, ready: list[tuple[str, int]]
+) -> dict[str, Any]:
+    """`--queue` without `--batch`: one native merge after the other."""
+    merged: list[str] = []
+    failed: list[dict[str, str]] = []
+    for phase, review in ready:
+        owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
+        try:
+            merge.merge_phase(con, repo, cfg, phase)
+        except core.BifrostError as e:
+            if e.code != "MERGE_HOOK_FAILED":  # that one is raised after the merge and the push
+                left = [p for p, _ in ready if p not in merged and p != phase]
+                raise core.BifrostError(
+                    f"the queue stopped at {phase}: {e}\nmerged before it: {merged or 'none'}; "
+                    f"not tried: {left or 'none'}",
+                    code=e.code,
+                ) from e
+            log(f"merge --queue: {phase} merged, but a hook after it failed: {e}")
+            failed.append({"phase": phase, "code": e.code, "reason": str(e)})
+        else:
+            log(f"merge --queue: {phase} merged")
+        merged.append(phase)
+    return {"merged": merged, "returned": [], "failed": failed}
+
+
+def _mergeable(
+    con: sqlite3.Connection, repo: Path, *, user_ok: bool
+) -> tuple[list[tuple[str, int]], list[dict[str, str]]]:
+    """The approved phases that pass the pre-flight, as (phase, approved review), parents first,
+    and the ones that do not, with the reason."""
+    ready: list[tuple[str, int]] = []
+    skipped: list[dict[str, str]] = []
+    for phase in _parents_first(con, core.status(con)["phases"]):
+        together = frozenset(p for p, _ in ready)
+        try:
+            _, r = owner.merge_gate(con, phase, user_ok=user_ok)
+            f, _ = merge.prepare(con, repo, phase, together=together)
+            merge.check_parent(con, f, r, together=together)
+        except core.BifrostError as e:
+            skipped.append({"phase": phase, "reason": str(e)})
+            continue
+        ready.append((phase, r["id"]))
+    return ready, skipped
+
+
+def _parents_first(con: sqlite3.Connection, phases: list[dict[str, Any]]) -> list[str]:
+    """The APPROVED phases in queue order, except that a phase stacked on another approved one
+    comes after it (its branch carries the parent's commits)."""
+    approved = [f["id"] for f in phases if f["status"] == "APPROVED"]
+    parent = {
+        r["id"]: r["stacked_on"]
+        for r in con.execute("SELECT id, stacked_on FROM phases WHERE stacked_on IS NOT NULL")
+    }
+    ordered: list[str] = []
+    seen: set[str] = set()  # also what ends a `stacked_on` cycle a legacy database may hold
+
+    def place(phase: str) -> None:
+        if phase in seen:
+            return
+        seen.add(phase)
+        if parent.get(phase) in approved:
+            place(parent[phase])
+        ordered.append(phase)
+
+    for phase in approved:
+        place(phase)
+    return ordered
 
 
 def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -585,7 +728,7 @@ def _manage(args: argparse.Namespace) -> int:
 
 
 def _sync_destination(
-    repo: Path, cfg: config_module.Config
+    repo: Path, cfg: Config
 ) -> tuple[config_module.SyncCfg, sync.Destination]:
     if cfg.sync is None:
         raise core.BifrostError(
@@ -800,7 +943,16 @@ def build_parser() -> argparse.ArgumentParser:
         "merge",
         help="merges the APPROVED phase (native; `integration_script`/--script = legacy script)",
     )
-    merge_cmd.add_argument("phase")
+    merge_cmd.add_argument("phase", nargs="?")
+    merge_cmd.add_argument(
+        "--queue", action="store_true",
+        help="every APPROVED phase, parents first, after one confirmation; stops at a failure",
+    )  # fmt: skip
+    merge_cmd.add_argument(
+        "--batch", action="store_true",
+        help="with --queue: merge them together, run [merge].checks once on the combined result "
+        "and push once; the phase that breaks it is found by bisection and returned to its author",
+    )  # fmt: skip
     merge_cmd.add_argument(
         "--script",
         help="LEGACY integration script (replaces the native merge; also `integration_script`)",
