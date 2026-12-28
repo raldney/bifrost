@@ -24,8 +24,8 @@ def read_path(repo: Path) -> Path:
     return legacy if not (repo / FILE).exists() and legacy.exists() else repo / FILE
 
 
-# the worktree path and the slot belong to this machine, not to the plan
-_LOCAL = ("worktree", "slot")
+# the worktree path, the slot and the claiming session belong to this machine, not to the plan
+_LOCAL = ("worktree", "slot", "claimed_session")
 
 
 def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -70,7 +70,7 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     with core.transaction(con):
         for order in ("phase", "edge", "review"):
             for d in (x for x in lines if x["t"] == order):
-                d = {k: v for k, v in d.items() if k not in ("t", "slot")}
+                d = {k: v for k, v in d.items() if k not in ("t", "slot", "claimed_session")}
                 if _insert(
                     con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
                 ):

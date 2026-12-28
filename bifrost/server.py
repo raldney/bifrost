@@ -22,6 +22,7 @@ import functools
 import json
 import os
 import subprocess
+import threading
 import time
 from collections.abc import AsyncGenerator, Generator, Sized
 from contextlib import asynccontextmanager, contextmanager
@@ -71,7 +72,9 @@ def _state() -> Generator[tuple[Connection, Path, str]]:
             )
         path = Path(repo).resolve()
         con = core.open_db(os.environ.get("BIFROST_DB") or core.state_path(path))
-        core.agent_touch(con, agent)  # calling a tool is also a sign of life
+        if _presence is not None:
+            agent, session = _presence.beat(con)
+            core.agent_touch(con, session)  # calling a tool is also a sign of life
         yield con, path, agent
     except core.BifrostError as e:
         raise ToolError(_with_code(e.code, str(e))) from e
@@ -91,12 +94,38 @@ def _read_state() -> Generator[tuple[Connection, Path, str]]:
         raise ResourceError(str(e)) from e
 
 
-async def _heartbeats(db_path: str | Path, session: str, interval_s: float) -> None:
+class Presence:
+    """The session this server holds. A session closed for silence is replaced, never reopened;
+    the lock keeps a heartbeat and a tool that wake together from opening two."""
+
+    def __init__(self, agent: str, session: str, *, client: str | None) -> None:
+        self.agent = agent
+        self.session = session
+        self.client = client
+        self._lock = threading.Lock()
+
+    def beat(self, con: Connection) -> tuple[str, str]:
+        with self._lock:
+            self.agent, self.session = core.agent_wake(
+                con, self.agent, self.session, pid=os.getpid(), cwd=os.getcwd(), client=self.client
+            )
+            os.environ["BIFROST_AGENT"] = self.agent  # whoami and all tools use this name
+            return self.agent, self.session
+
+
+_presence: Presence | None = None
+
+
+def _session() -> str | None:
+    return _presence.session if _presence is not None else None
+
+
+async def _heartbeats(db_path: str | Path, presence: Presence, interval_s: float) -> None:
     con = core.open_db(db_path)
     try:
         while True:
             await anyio.sleep(interval_s)
-            core.agent_heartbeat(con, session)
+            core.agent_heartbeat(con, presence.beat(con)[1])
     finally:
         con.close()
 
@@ -136,17 +165,20 @@ async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
     else:  # a family (`claude-1`): this session takes the lowest free number of the family
         agent, session = core.agent_connect_slot(con, base, pid=pid, cwd=cwd, client=client)
         os.environ["BIFROST_AGENT"] = agent  # whoami, heartbeats and all tools use this name
+    global _presence
+    _presence = Presence(agent, session, client=client)
     interval = float(env.read("BIFROST_HEARTBEAT_S", "BIFROST_BATIMENTO_S", "20") or "20")
     pusher = _start_sync(Path(repo).resolve(), db_path)
     try:
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_heartbeats, db_path, session, interval)
+            tg.start_soon(_heartbeats, db_path, _presence, interval)
             try:
                 yield
             finally:
                 tg.cancel_scope.cancel()
     finally:
-        core.agent_disconnect(con, session)
+        core.agent_disconnect(con, _presence.session)  # the current one, after any wake
+        _presence = None
         con.close()
         if pusher is not None:  # one last push with the disconnect event, if anything is pending
             with anyio.CancelScope(shield=True):
@@ -404,14 +436,15 @@ def _register_implementer(server: MCPServer) -> None:
         """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase
         (dependencies merged, no lane or file contention, within the agent limit)."""
         with _state() as (con, repo, agent):
-            return core.ready_work(con, agent, config=config.load(repo))
+            return core.ready_work(con, agent, config=config.load(repo), session=_session())
 
     @server.tool(annotations=_annotate(open_world=True))  # fetch of the base
     def start_phase(phase_id: str) -> dict[str, Any]:
         """Claims the phase and creates the worktree from its base. Returns branch, worktree, scope
         (`touches`), instructions and the isolation environment variables."""
         with _state() as (con, repo, agent):
-            return core.start_phase(con, repo, agent, phase_id, config=config.load(repo))
+            cfg = config.load(repo)
+            return core.start_phase(con, repo, agent, phase_id, config=cfg, session=_session())
 
     @server.tool(annotations=_WRITES)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
@@ -420,13 +453,15 @@ def _register_implementer(server: MCPServer) -> None:
         you are working on)."""
         with _state() as (con, repo, agent):
             where = Path(cwd) if cwd else core.review_cwd(con, Path(repo), agent)
-            return core.request_review(con, where, agent, summary, tests, config=config.load(repo))
+            return core.request_review(
+                con, where, agent, summary, tests, config=config.load(repo), session=_session()
+            )
 
     @server.tool(annotations=_RENEWS)
     def inbox() -> Messages:
         """Verdicts not yet acknowledged. Reading does not remove them; only `ack` does."""
         with _state() as (con, _repo, agent):
-            return {"messages": core.inbox(con, agent)}
+            return {"messages": core.inbox(con, agent, session=_session())}
 
     @server.tool(annotations=_annotate(idempotent=True))
     def ack(review_id: int) -> Confirmation:

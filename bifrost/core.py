@@ -202,9 +202,18 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN stacked_on TEXT")
     if "slot" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
+    _migrate_sessions(con, columns)
     _drop_legacy_indexes(con)
     _index_one_open(con)
     repair_stacked_bases(con)
+
+
+def _migrate_sessions(con: sqlite3.Connection, phase_columns: set[str]) -> None:
+    """The session that holds a claim, and when a session's process started."""
+    if "claimed_session" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN claimed_session TEXT")
+    if "pid_start" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
+        con.execute("ALTER TABLE agents ADD COLUMN pid_start TEXT")
 
 
 def repair_stacked_bases(con: sqlite3.Connection) -> None:
@@ -640,12 +649,22 @@ def _ineligible_reason(board: _Board, phase: sqlite3.Row, limit: int) -> str | N
     return None
 
 
-def _renew(con: sqlite3.Connection, agent: str, now: float) -> None:
-    """Every call from the agent renews the claim on its phases that are still standing."""
+def _renew(con: sqlite3.Connection, agent: str, session: str | None, now: float) -> None:
+    """A call renews the claims of its own session that have not expired; a claim nobody's session
+    holds (after `reassign`, or from before sessions) is bound to it first. A caller without a
+    session renews only those. The caller holds the transaction."""
+    live = " AND started=1 AND merged_sha IS NULL AND lease_until>=?"
+    if session is not None:
+        if not _is_open(con, session):
+            return
+        con.execute(
+            "UPDATE phases SET claimed_session=? WHERE claimed_by=? AND claimed_session IS NULL"
+            + live,
+            (session, agent, now),
+        )
     con.execute(
-        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL"
-        " AND lease_until>=?",
-        (now + PHASE_LEASE_S, agent, now),
+        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND claimed_session IS ?" + live,
+        (now + PHASE_LEASE_S, agent, session, now),
     )
 
 
@@ -681,6 +700,7 @@ def ready_work(
     *,
     renew: bool = True,
     config: Config | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """The agent's queue: P1 fix what the reviewer sent back; P2 start an unblocked phase (all
     dependencies MERGED, no lane or file contention). P2 brings at most one phase per lane and only
@@ -688,8 +708,10 @@ def ready_work(
     waits from outside must not keep another agent's phases alive)."""
     now = _now(now)
     limit = _cfg(config).max_agents
+    reap_dead(con, now)  # whatever `renew` says: a dead session holds nothing
     if renew:
-        _renew(con, agent, now)
+        with transaction(con):
+            _renew(con, agent, session, now)
     p1: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}
@@ -736,12 +758,14 @@ def start_phase(
     now: float | None = None,
     fetch: bool = True,
     config: Config | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
     (not from the repository's default branch). Returns the agent's isolation variables."""
     now = _now(now)
     cfg = _cfg(config)
     limit = cfg.max_agents
+    reap_dead(con, now)
     with transaction(con):
         f = _phase(con, phase_id)
         st = phase_status(con, phase_id, now)
@@ -756,34 +780,47 @@ def start_phase(
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
         previous = (
             f["started"], f["claimed_by"], f["lease_until"], f["worktree"],
-            f["stacked_on"], f["slot"],
+            f["stacked_on"], f["slot"], f["claimed_session"],
         )  # fmt: skip
         handover = _handover(con, f, agent)
         slot = _free_slot(con, f)
         unmerged = _stack_candidates(con, phase_id, now)
         stacked_on = unmerged[0] if len(unmerged) == 1 else f["stacked_on"]
         con.execute(
-            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, stacked_on=?, slot=?"
-            " WHERE id=?",
-            (agent, now + PHASE_LEASE_S, stacked_on, slot, phase_id),
+            "UPDATE phases SET started=1, claimed_by=?, claimed_session=?, lease_until=?,"
+            " stacked_on=?, slot=? WHERE id=?",
+            (agent, session, now + PHASE_LEASE_S, stacked_on, slot, phase_id),
         )
         f = _phase(con, phase_id)
         parent = live_parent(con, f)
+    # guarded by the session: a claim that changed hands meanwhile is left as its holder has it
+    mine = (phase_id, agent, session)
+    guard = " WHERE id=? AND claimed_by=? AND claimed_session IS ?"
     try:
         destination, reused, warning = _prepare_worktree(repo, f, fetch, parent)
     except BaseException:
         # git failed after the claim was stored: put the phase back as it was, so the lane and the
         # agent slot are not stuck until the claim expires
-        con.execute(
-            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?,"
-            " stacked_on=?, slot=? WHERE id=? AND claimed_by=?",
-            (*previous, phase_id, agent),
-        )
+        with transaction(con):
+            con.execute(
+                "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?,"
+                " stacked_on=?, slot=?, claimed_session=?" + guard,
+                (*previous, *mine),
+            )
         raise
-    con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destination), phase_id))
-    _event(
-        con, "phase_started", agent, phase_id, now, branch=f["branch"], stacked_on=f["stacked_on"]
-    )
+    with transaction(con):
+        stored = con.execute(
+            "UPDATE phases SET worktree=?" + guard, (str(destination), *mine)
+        ).rowcount
+        if not stored:
+            raise BifrostError(
+                f"phase '{phase_id}' changed hands while its worktree was being prepared",
+                code="CLAIM_LOST",
+            )
+        _event(
+            con, "phase_started", agent, phase_id, now,
+            branch=f["branch"], stacked_on=f["stacked_on"],
+        )  # fmt: skip
     output: dict[str, Any] = {
         "phase": phase_id,
         "branch": f["branch"],
@@ -1137,6 +1174,58 @@ def _write_request(
     return int(review_id or 0)
 
 
+def _claimant_may_ask(
+    con: sqlite3.Connection, f: sqlite3.Row, session: str | None, st: str
+) -> bool:
+    """The claim is the caller's session's, or nobody's; a phase sent back also goes to a successor
+    of an ended session, under the same name."""
+    held = f["claimed_session"]
+    if held is None or held == session:
+        return True
+    return st == "CHANGES_REQUESTED" and not _is_open(con, held)
+
+
+def _claim_snapshot(con: sqlite3.Connection, phase_id: str, now: float) -> tuple[Any, ...]:
+    """What must not change while the gate runs: the claim, the state and the head under review."""
+    f = _phase(con, phase_id)
+    r = _last_review(con, phase_id)
+    review = (r["id"], r["head_sha"], r["verdict"]) if r else None
+    return f["claimed_by"], f["claimed_session"], phase_status(con, phase_id, now), review
+
+
+def _require_clean(cwd: Path) -> None:
+    dirty = _git(cwd, "status", "--porcelain").stdout.strip()
+    if dirty:
+        raise BifrostError(
+            "there are uncommitted files; commit to the branch before the review:\n" + dirty
+        )
+
+
+def _claim_for(
+    con: sqlite3.Connection, f: sqlite3.Row, agent: str, session: str | None, now: float
+) -> tuple[Any, ...]:
+    """Refuses a claim held by another session; returns what to compare before writing."""
+    claim = _claim_snapshot(con, f["id"], now)
+    if not _claimant_may_ask(con, f, session, claim[2]):
+        raise BifrostError(
+            f"phase '{f['id']}' is reserved by another session of {agent}; if it is ABANDONED, "
+            "resume it with start_phase, else ask the owner to `bifrost reassign` it",
+            code="PHASE_RESERVED_BY_OTHER_AGENT",
+        )
+    return claim
+
+
+def _claim_unchanged(
+    con: sqlite3.Connection, phase_id: str, claim: tuple[Any, ...], now: float
+) -> None:
+    if _claim_snapshot(con, phase_id, now) != claim:
+        raise BifrostError(
+            f"the claim on '{phase_id}' changed while the checks ran (holder, state or "
+            "reviewed head); nothing was stored",
+            code="CLAIM_CHANGED",
+        )
+
+
 def request_review(
     con: sqlite3.Connection,
     cwd: Path,
@@ -1146,10 +1235,12 @@ def request_review(
     *,
     now: float | None = None,
     config: Config | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses:
     dirty tree, zero commits over the base, protected or integration branch, files outside
-    `touches`."""
+    `touches`, a claim held by another session."""
+    fixed = now
     now = _now(now)
     cfg = _cfg(config)
     if not summary.strip() or not tests.strip():
@@ -1177,6 +1268,7 @@ def request_review(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
             code="PHASE_RESERVED_BY_OTHER_AGENT",
         )
+    claim = _claim_for(con, f, agent, session, now)
     returned = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
         " AND COALESCE(claimed_by, '')<>?",
@@ -1189,11 +1281,7 @@ def request_review(
             f"report to the owner; they can allow one more with `bifrost grant-round {f['id']}`",
             code="RETURN_LIMIT_REACHED",
         )
-    dirty = _git(cwd, "status", "--porcelain").stdout.strip()
-    if dirty:
-        raise BifrostError(
-            "there are uncommitted files; commit to the branch before the review:\n" + dirty
-        )
+    _require_clean(cwd)
     # a stacked phase is compared against its parent's branch: the reviewer sees its own work only
     ref = _compare_ref(cwd, f, live_parent(con, f))
     # one commit for everything the review says, even if HEAD moves while the checks run
@@ -1216,8 +1304,12 @@ def request_review(
     data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat, level,
             json.dumps(evidence) if evidence else None)  # fmt: skip
     with transaction(con):
+        now = _now(fixed)  # the gate takes minutes
+        _claim_unchanged(con, f["id"], claim, now)
         review_id = _write_request(con, f, agent, data, now)
-        _renew(con, agent, now)
+        if session is not None:
+            con.execute("UPDATE phases SET claimed_session=? WHERE id=?", (session, f["id"]))
+        _renew(con, agent, session, now)
         _event(con, "review_requested", agent, f["id"], now, review=review_id, commits=commits)
     result: dict[str, Any] = {
         "review": review_id, "phase": f["id"], "head_sha": head, "commits": commits,
@@ -1591,14 +1683,20 @@ def _returned_now(con: sqlite3.Connection, phase_id: str, now: float) -> None:
 
 
 def inbox(
-    con: sqlite3.Connection, agent: str, now: float | None = None, *, renew: bool = True
+    con: sqlite3.Connection,
+    agent: str,
+    now: float | None = None,
+    *,
+    renew: bool = True,
+    session: str | None = None,
 ) -> list[dict[str, Any]]:
     """Verdicts not yet read. Reading does not remove them: only `ack` does (the message does not
     vanish if the session drops midway). `renew=False` reads without touching the agent's claim
     (whoever waits from outside, like `bifrost wait`, must not keep another agent's phases
     alive)."""
     if renew:
-        _renew(con, agent, _now(now))
+        with transaction(con):
+            _renew(con, agent, session, _now(now))
     lines = con.execute(
         "SELECT * FROM reviews WHERE implemented_by=? AND verdict IS NOT NULL AND acked=0"
         " ORDER BY id",
@@ -1829,7 +1927,8 @@ def reassign(
                 f"phase '{phase_id}' is already with {name}", code="PHASE_ALREADY_WITH_AGENT"
             )
         con.execute(
-            "UPDATE phases SET claimed_by=?, lease_until=?, started=1 WHERE id=?",
+            "UPDATE phases SET claimed_by=?, claimed_session=NULL, lease_until=?, started=1"
+            " WHERE id=?",
             (name, now + PHASE_LEASE_S, phase_id),
         )
         _event(con, "phase_reassigned", "owner", phase_id, now, previous=f["claimed_by"], to=name)
@@ -2062,10 +2161,11 @@ def _insert_session(
 ) -> str:
     """Inserts the session and its event. The caller must already hold the write lock."""
     session = uuid.uuid4().hex[:12]
+    stat = _proc_stat(pid)
     con.execute(
-        "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (session, agent, pid, cwd, client, now, now),
+        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, started_at, last_seen)"
+        " VALUES (?,?,?,?,?,?,?,?)",
+        (session, agent, pid, stat[1] if stat else None, cwd, client, now, now),
     )
     _event(con, "agent_connected", agent, session, now, pid=pid, client=client)
     return session
@@ -2101,56 +2201,121 @@ def agent_connect_slot(
     the write lock: two concurrent connections never get the same name."""
     now = _now(now)
     with transaction(con):
-        busy: set[int] = set()
-        for r in con.execute("SELECT * FROM agents WHERE ended_at IS NULL").fetchall():
-            if not _in_slot(r["agent"], base):
-                continue
-            if _lost(r, now, SESSION_EXPIRED_S, verify_pid=True):
-                _close_lost(con, r, now)
-                continue
-            busy.add(int(r["agent"].rsplit("-", 1)[1]))
-        n = 1
-        while n in busy:
-            n += 1
-        name = f"{base}-{n}"
+        name = _free_name(base, _busy_names(con, base, now))
         session = _insert_session(con, name, pid=pid, cwd=cwd, client=client, now=now)
     return name, session
+
+
+def _busy_names(con: sqlite3.Connection, base: str, now: float) -> set[str]:
+    """Names of the family held by a session still there; the lost ones are closed on the way.
+    The caller must hold the write lock."""
+    busy: set[str] = set()
+    for r in con.execute("SELECT * FROM agents WHERE ended_at IS NULL").fetchall():
+        if not _in_slot(r["agent"], base):
+            continue
+        if _lost(r, now, SESSION_EXPIRED_S, verify_pid=True):
+            _close_lost(con, r, now)
+        else:
+            busy.add(r["agent"])
+    return busy
+
+
+def _free_name(base: str, busy: set[str]) -> str:
+    n = 1
+    while f"{base}-{n}" in busy:
+        n += 1
+    return f"{base}-{n}"
+
+
+def agent_wake(
+    con: sqlite3.Connection,
+    agent: str,
+    session: str,
+    *,
+    pid: int,
+    cwd: str | None = None,
+    client: str | None = None,
+    now: float | None = None,
+) -> tuple[str, str]:
+    """`(name, session id)` for a live process that holds `session`. While that session is open,
+    the same pair. Once closed (it went silent), it is never reopened: a new session is opened,
+    under the same name when nobody took it, and the unexpired claims of the old one move to it."""
+    if _is_open(con, session):
+        return agent, session
+    now = _now(now)
+    with transaction(con):
+        base = agent_family(agent)
+        name = agent
+        if base is not None and agent in (busy := _busy_names(con, base, now)):
+            name = _free_name(base, busy)
+        new = _insert_session(con, name, pid=pid, cwd=cwd, client=client, now=now)
+        con.execute(
+            "UPDATE phases SET claimed_session=?, claimed_by=? WHERE claimed_session=?"
+            " AND started=1 AND merged_sha IS NULL AND lease_until>=?",
+            (new, name, session, now),
+        )
+    return name, new
+
+
+def _is_open(con: sqlite3.Connection, session: str) -> bool:
+    row = con.execute("SELECT 1 FROM agents WHERE session=? AND ended_at IS NULL", (session,))
+    return row.fetchone() is not None
 
 
 def agent_heartbeat(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
     """Session heartbeat. While the agent's MCP server keeps beating, the phases it claimed stay
     its own: someone who spends more than 30 min implementing, without calling any tool, cannot be
-    taken as gone. If the session drops, the heartbeats stop and the claim expires."""
+    taken as gone. A closed session renews nothing, and no expired claim comes back."""
     now = _now(now)
-    r = con.execute(
-        "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (session,)
-    ).fetchone()
-    if r is None:
-        return
-    con.execute("UPDATE agents SET last_seen=? WHERE session=?", (now, session))
+    with transaction(con):
+        if not _is_open(con, session):
+            return
+        con.execute("UPDATE agents SET last_seen=? WHERE session=?", (now, session))
+        con.execute(
+            "UPDATE phases SET lease_until=? WHERE claimed_session=? AND started=1"
+            " AND merged_sha IS NULL AND lease_until>=?",
+            (now + PHASE_LEASE_S, session, now),
+        )
+
+
+def agent_touch(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
+    """Every tool call also counts as a sign of life from the session."""
     con.execute(
-        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL",
-        (now + PHASE_LEASE_S, r["agent"]),
+        "UPDATE agents SET last_seen=? WHERE session=? AND ended_at IS NULL", (_now(now), session)
     )
 
 
-def agent_touch(con: sqlite3.Connection, agent: str, now: float | None = None) -> None:
-    """Every tool call also counts as a sign of life from the agent."""
-    con.execute(
-        "UPDATE agents SET last_seen=? WHERE agent=? AND ended_at IS NULL", (_now(now), agent)
-    )
+def _expire_claims(con: sqlite3.Connection, session: str, now: float) -> None:
+    """The session is gone for good: its phases in progress become ABANDONED at once. Phases in
+    review, sent back or approved do not depend on the lease. The caller holds the write lock."""
+    held = con.execute(
+        "SELECT id FROM phases WHERE claimed_session=? AND lease_until>=?", (session, now)
+    ).fetchall()
+    for r in held:
+        if phase_status(con, r["id"], now) == "IN_PROGRESS":
+            con.execute("UPDATE phases SET lease_until=? WHERE id=?", (now - 1, r["id"]))
 
 
 def agent_disconnect(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
     now = _now(now)
     with transaction(con):
-        r = con.execute(
-            "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (session,)
-        ).fetchone()
+        r = con.execute("SELECT agent, ended_at FROM agents WHERE session=?", (session,)).fetchone()
         if r is None:
             return
-        con.execute("UPDATE agents SET ended_at=? WHERE session=?", (now, session))
-        _event(con, "agent_disconnected", r["agent"], session, now)
+        if r["ended_at"] is None:
+            con.execute("UPDATE agents SET ended_at=? WHERE session=?", (now, session))
+            _event(con, "agent_disconnected", r["agent"], session, now)
+        _expire_claims(con, session, now)  # also of a session already closed for silence
+
+
+def _proc_stat(pid: int) -> tuple[str, str] | None:
+    """(state, start time) of the process, or None where there is no readable `/proc`."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(")", 1)[1].split()  # the command name may hold spaces
+        return fields[0], fields[19]
+    except OSError, IndexError:
+        return None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2163,18 +2328,55 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _dead(r: sqlite3.Row) -> bool:
+    """The process is gone: no such pid, a zombie, or the pid now belongs to another process.
+    Without `/proc` a reused pid cannot be told apart."""
+    if not _pid_alive(r["pid"]):
+        return True
+    stat = _proc_stat(r["pid"])
+    if stat is None:
+        return False
+    return stat[0] in ("Z", "X") or bool(r["pid_start"] and r["pid_start"] != stat[1])
+
+
+def reap_dead(con: sqlite3.Connection, now: float | None = None) -> None:
+    """Closes the sessions whose process died and frees their phases, also those of a session
+    already closed for silence. Takes the write lock only when there is something to do."""
+    now = _now(now)
+    rows = con.execute(
+        "SELECT * FROM agents WHERE ended_at IS NULL OR session IN (SELECT claimed_session"
+        " FROM phases WHERE claimed_session IS NOT NULL AND merged_sha IS NULL"
+        " AND lease_until>=?)",
+        (now,),
+    ).fetchall()
+    for r in rows:
+        if not _dead(r):
+            continue
+        with transaction(con):
+            if r["ended_at"] is None:
+                _close_lost(con, r, now)
+            else:
+                _expire_claims(con, r["session"], now)
+
+
 def _lost(r: sqlite3.Row, now: float, expired_s: float, verify_pid: bool) -> bool:
     """No heartbeat for `expired_s`, or the process is gone."""
-    return r["last_seen"] < now - expired_s or (verify_pid and not _pid_alive(r["pid"]))
+    return r["last_seen"] < now - expired_s or (verify_pid and _dead(r))
 
 
-def _close_lost(con: sqlite3.Connection, r: sqlite3.Row, now: float) -> None:
-    """Closes a lost session as of its last sign of life. The caller must hold the write lock."""
-    con.execute(
+def _close_lost(
+    con: sqlite3.Connection, r: sqlite3.Row, now: float, *, verify_pid: bool = True
+) -> None:
+    """Closes a lost session as of its last sign of life; if its process died, frees its phases
+    too (a silent live one keeps its lease). The caller must hold the write lock."""
+    closed = con.execute(
         "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
         (r["last_seen"], r["session"]),
-    )
-    _event(con, "agent_lost", r["agent"], r["session"], now, pid=r["pid"])
+    ).rowcount
+    if closed:
+        _event(con, "agent_lost", r["agent"], r["session"], now, pid=r["pid"])
+    if verify_pid and _dead(r):
+        _expire_claims(con, r["session"], now)
 
 
 def agents_online(
@@ -2194,7 +2396,7 @@ def agents_online(
     for r in open_rows:
         if _lost(r, now, expired_s, verify_pid):
             with transaction(con):
-                _close_lost(con, r, now)
+                _close_lost(con, r, now, verify_pid=verify_pid)
             continue
         online.append(
             {"agent": r["agent"], "session": r["session"], "pid": r["pid"], "cwd": r["cwd"],
