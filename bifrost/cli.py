@@ -333,6 +333,8 @@ def _check_queue(cfg: Config, args: argparse.Namespace) -> None:
     """What `--queue` cannot be combined with."""
     if args.phase:
         raise core.BifrostError("give a phase or --queue, not both")
+    if args.message:
+        raise core.BifrostError("--message is for one phase: --queue writes each phase's own")
     if args.script or cfg.integration_script is not None:
         raise core.BifrostError("--queue works with the native merge only (no integration script)")
     if cfg.merge.strategy == "pr":

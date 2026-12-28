@@ -200,7 +200,12 @@ def test_merge_queue_merges_nothing_on_a_no(two_approved, repo, answers, monkeyp
 
 @pytest.mark.parametrize(
     ("args", "wanted"),
-    [((), "--queue"), (("a", "--queue"), "not both"), (("a", "--batch"), "--batch needs --queue")],
+    [
+        ((), "--queue"),
+        (("a", "--queue"), "not both"),
+        (("a", "--batch"), "--batch needs --queue"),
+        (("--queue", "--message", "m"), "--message"),
+    ],
 )
 def test_merge_refuses_an_argument_it_would_ignore(
     two_approved, repo, answers, capsys, args, wanted
@@ -493,3 +498,86 @@ def test_blocking_lists_who_holds_the_queue_and_the_contended_paths(con, repo, t
     text = capsys.readouterr().out
     assert "holding the queue" in text and "-> b, c" in text and "src/api/**: a, b" in text
     assert core.stats(con) == before == {}
+
+
+# ── who may merge, and how ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("extra", [(), ("--batch",)])
+def test_merge_queue_needs_a_terminal(two_approved, repo, monkeypatch, capsys, extra):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    before = git(repo, "rev-parse", "origin/integ")
+    assert queue(repo, two_approved, "--queue", *extra) == 1
+    assert "terminal" in capsys.readouterr().err
+    assert read(two_approved) == ["APPROVED", "APPROVED"]
+    assert git(repo, "rev-parse", "origin/integ") == before
+
+
+@pytest.mark.parametrize("by", ["flag", "config"])
+def test_merge_queue_never_goes_round_the_project_script(
+    two_approved, repo, answers, capsys, by
+):
+    args = ["--queue"]
+    if by == "flag":
+        args += ["--script", "merge.sh"]
+    else:
+        (repo / ".bifrost").mkdir(exist_ok=True)
+        (repo / ".bifrost" / "config.toml").write_text('integration_script = "merge.sh"\n')
+    assert queue(repo, two_approved, *args) == 1
+    assert "native merge only" in capsys.readouterr().err
+    assert not answers and read(two_approved) == ["APPROVED", "APPROVED"]
+
+
+def test_batch_refuses_a_child_of_a_parent_that_only_has_a_pr(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    phase(con, "b", blocked_by=("a",), touches=("b.txt",))
+    approved(con, repo, "a")
+    head = con.execute("SELECT head_sha FROM reviews WHERE phase_id='a'").fetchone()[0]
+    con.execute("UPDATE phases SET pr_url='u', pr_sha=? WHERE id='a'", (head,))
+    approved(con, repo, "b")
+    integration(repo)
+    with pytest.raises(BifrostError) as e:
+        merge_batch(con, repo, Config(), ["b"])
+    assert e.value.code == "MERGE_PARENT_PENDING"
+
+
+def test_merge_queue_batch_records_one_confirmation_per_phase(two_approved, repo, answers):
+    assert queue(repo, two_approved, "--queue", "--batch") == 0
+    assert len(answers) == 1
+    con = core.open_db(two_approved)
+    confirmed = con.execute("SELECT ref FROM events WHERE kind='merge_confirmed' ORDER BY ref")
+    assert [r[0] for r in confirmed] == ["a", "b"]
+    con.close()
+
+
+def test_blocking_does_not_count_the_files_of_a_pr_open_phase(con, repo):
+    phase(con, "a", touches=("a.txt",))
+    phase(con, "b", touches=("a.txt",))
+    assert core.blocking(con, T0)["paths"] == [{"path": "a.txt", "phases": ["a", "b"]}]
+    approved(con, repo, "a")
+    head = con.execute("SELECT head_sha FROM reviews WHERE phase_id='a'").fetchone()[0]
+    con.execute("UPDATE phases SET pr_url='u', pr_sha=? WHERE id='a'", (head,))
+    assert core.phase_status(con, "a") == "PR_OPEN"
+    assert core.blocking(con, T0)["paths"] == []
+
+
+def test_a_base_that_stops_does_not_stop_the_other_base(con, repo, tmp_path):
+    other = tmp_path / "main-checkout"
+    integration(repo)
+    git(repo, "worktree", "add", "-q", str(other), "main")
+    phase(con, "a", touches=("a.txt",))
+    core.upsert_phase(
+        con, "m", plan="t", phase="m", slug="m", title="m", instructions="x",
+        base_branch="main", touches=("m.txt",),
+    )  # fmt: skip
+    approved(con, repo, "a")
+    approved(con, repo, "m", config=Config(max_agents=5))
+    (other / "stray.txt").write_text("dirty")
+    cfg = Config(merge=MergeCfg(worktrees={"main": str(other)}))
+    r = merge_batch(con, repo, cfg, ["a", "m"])
+    assert r["merged"] == ["a"]
+    assert [(x["phase"], x["base"], x["code"]) for x in r["failed"]] == [
+        ("m", "main", "MERGE_DIRTY")
+    ]
+    assert statuses(con, "am") == ["MERGED", "APPROVED"]
