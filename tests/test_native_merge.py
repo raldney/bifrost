@@ -68,7 +68,8 @@ def test_native_merge_integrates_into_phase_base_marks_merged_and_runs_hooks(bui
     assert len(git(repo, "log", "-1", "--format=%P", "origin/staging").split()) == 2  # --no-ff
     assert core.phase_status(con, "cancel-1.1") == "MERGED"
     assert con.execute("SELECT merged_sha FROM phases").fetchone()[0] == head
-    assert mark.read_text() == str(wt.resolve())  # checks run in the PHASE's worktree
+    # the checks run on the merged result, in the integration checkout
+    assert mark.read_text() == str(integration_checkout.resolve())
     # the hook gets the new variable name and the old one (hooks written before the rename)
     assert after.read_text() == f"cancel-1.1|cancel-1.1|{BRANCH}|staging|{review}"
 

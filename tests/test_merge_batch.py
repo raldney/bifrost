@@ -38,6 +38,15 @@ def approved(con, repo, phase_id, content="x\n", **kw):
     return wt
 
 
+PASSING = f"{sys.executable} -c pass"
+
+
+def with_check(repo):
+    """The CLI reads the config from disk; `--batch` needs a check there."""
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(f"[merge]\nchecks = [{json.dumps(PASSING)}]\n")
+
+
 def integration(repo):
     """The repository is its own integration checkout: on `integ`, worktrees ignored."""
     (repo / ".git" / "info" / "exclude").write_text(".claude/\n.bifrost/\n")
@@ -57,8 +66,7 @@ def statuses(con, ids="abc"):
 
 def checks(tmp_path, body=None):
     """`[merge].checks` = a script run in the integration checkout."""
-    if body is None:
-        return Config()
+    body = body or "raise SystemExit(0)\n"  # --batch needs a check
     script = tmp_path / "check.py"
     script.write_text(body)
     return Config(merge=MergeCfg(checks=(f"{sys.executable} {script}",)))
@@ -258,6 +266,7 @@ def test_the_queue_puts_parents_first_and_survives_a_cycle(repo, tmp_path, answe
         approved(con, repo, name, config=Config(max_agents=5))
     con.close()
     integration(repo)
+    with_check(repo)
     capsys.readouterr()
     assert queue(repo, db, "--queue", "--batch") == 0
     result = json.loads(capsys.readouterr().out)
@@ -377,22 +386,24 @@ def test_a_failing_after_hook_does_not_leave_the_rest_approved(con, repo, tmp_pa
     three_approved(con, repo)
     script = tmp_path / "after.py"
     script.write_text("import os, sys\nsys.exit(1 if os.environ['BIFROST_PHASE'] == 'a' else 0)\n")
-    cfg = Config(merge=MergeCfg(after=(f"{sys.executable} {script}",)))
+    cfg = Config(merge=MergeCfg(checks=(PASSING,), after=(f"{sys.executable} {script}",)))
     r = merge_batch(con, repo, cfg, list("abc"))
     assert r["merged"] == ["a", "b", "c"]
     assert [(x["phase"], x["code"]) for x in r["failed"]] == [("a", "MERGE_HOOK_FAILED")]
     assert statuses(con) == ["MERGED"] * 3
 
 
-def refused_push(_checkout, _base):
-    raise BifrostError("push refused", code="MERGE_PUSH_FAILED")
+def refuse_push(repo):
+    hook = repo.parent / "origem.git" / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
 
 
 def test_a_batch_that_stops_after_returning_a_phase_still_says_so(
     con, repo, tmp_path, monkeypatch
 ):
     three_approved(con, repo, ("x\n", "QUEBRA\n", "x\n"))
-    monkeypatch.setattr(merge, "_push", refused_push)
+    refuse_push(repo)
     r = merge_batch(con, repo, checks(tmp_path, QUEBRA), list("abc"))
     assert [x["phase"] for x in r["returned"]] == ["b"] and r["merged"] == []
     assert [(x["phase"], x["code"]) for x in r["failed"]] == [
@@ -402,7 +413,7 @@ def test_a_batch_that_stops_after_returning_a_phase_still_says_so(
 
 def test_a_batch_that_fails_before_anything_happened_raises(con, repo, tmp_path, monkeypatch):
     three_approved(con, repo)
-    monkeypatch.setattr(merge, "_push", refused_push)
+    refuse_push(repo)
     with pytest.raises(BifrostError) as e:
         merge_batch(con, repo, checks(tmp_path), list("abc"))
     assert e.value.code == "MERGE_PUSH_FAILED"
@@ -543,6 +554,7 @@ def test_batch_refuses_a_child_of_a_parent_that_only_has_a_pr(con, repo):
 
 
 def test_merge_queue_batch_records_one_confirmation_per_phase(two_approved, repo, answers):
+    with_check(repo)
     assert queue(repo, two_approved, "--queue", "--batch") == 0
     assert len(answers) == 1
     con = core.open_db(two_approved)
@@ -574,7 +586,7 @@ def test_a_base_that_stops_does_not_stop_the_other_base(con, repo, tmp_path):
     approved(con, repo, "a")
     approved(con, repo, "m", config=Config(max_agents=5))
     (other / "stray.txt").write_text("dirty")
-    cfg = Config(merge=MergeCfg(worktrees={"main": str(other)}))
+    cfg = Config(merge=MergeCfg(checks=(PASSING,), worktrees={"main": str(other)}))
     r = merge_batch(con, repo, cfg, ["a", "m"])
     assert r["merged"] == ["a"]
     assert [(x["phase"], x["base"], x["code"]) for x in r["failed"]] == [

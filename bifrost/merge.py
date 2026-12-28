@@ -1,27 +1,35 @@
 # pyright: reportPrivateUsage=false
 """Native merge of an APPROVED phase (`bifrost merge PHASE`), with no project script.
 
-Order: the phase branch's HEAD must be the approved review's `head_sha`; `[merge].checks` run in
-the phase's worktree; `git merge --no-ff` of that exact sha into the PHASE's `base_branch` (the one
-in the database) in the integration checkout (`[merge].worktree`, or `repo`); push with 3 attempts;
-the phase is marked MERGED only after git proves the sha is an ancestor of the remote base; then
-`[merge].after` hooks run. The owner's confirmation (TTY + typing the id) is the caller's job.
+Order: the phase branch's HEAD must be the approved review's `head_sha`; in the integration
+checkout (`[merge].worktree`, or `repo`), brought up to date with `origin`, `git merge --no-ff` of
+that exact sha into the PHASE's `base_branch` (the one in the database); `[merge].checks` run on
+the MERGED result; push; the phase is marked MERGED only after git proves the sha is an ancestor
+of the remote base; then `[merge].after` hooks run. A refused push undoes the merge, updates the
+base and does it all again, `PUSH_ATTEMPTS` times at most, so what is pushed has always passed.
+The owner's confirmation (TTY + typing the id) is the caller's job.
+
+`checks`, `after` and `cwd` are read from the base commit (`policy.py`), so neither the phase nor
+an uncommitted edit chooses them. A check that fails on the merged result, while the base alone
+passes, hands the phase back to its author; one that could not run blames nobody.
 
 `merge_batch` (`bifrost merge --queue --batch`) merges several approved phases locally, runs
-`[merge].checks` ONCE on the combined result, in the integration checkout, and pushes once. Phases
-that pass alone can break each other; this is where that shows. When the combined result fails,
-the first phase whose arrival breaks it is found by bisection, left out and handed back to its
-author, and the rest is tried again.
+`[merge].checks` ONCE on the combined result, and pushes once. Phases that pass alone can break
+each other; this is where that shows. When the combined result fails, the first phase whose
+arrival breaks it is found by bisection, left out and handed back to its author, and the rest is
+tried again.
 """
 
 import os
 import shlex
 import sqlite3
 import subprocess
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from bifrost import core, env
+from bifrost import core, env, policy, procs
 from bifrost.config import Config
 from bifrost.errors import BifrostError
 from bifrost.log import log
@@ -29,17 +37,30 @@ from bifrost.log import log
 PUSH_ATTEMPTS = 3
 TIMEOUT_CMD_S = 1800
 
+# `_checks` is for `pr.py`: a PR tests the phase's branch, in its worktree
+__all__ = ["_checks", "check_parent", "merge_batch", "merge_phase", "prepare"]
+
+
+def _execute(cmd: str, cwd: Path, environment: dict[str, str] | None = None) -> procs.Result:
+    try:
+        args = shlex.split(cmd)
+    except ValueError as e:
+        return procs.Result("not_started", None, 0.0, "", f"ValueError: {e}")
+    return procs.run(args, cwd=cwd, timeout=TIMEOUT_CMD_S, env=environment)
+
+
+def _completed(cmd: str, res: procs.Result) -> subprocess.CompletedProcess[str]:
+    """What `_failure` reads; a command that did not finish is exit 127 with the reason."""
+    if res.ended != "finished" or res.exit_code is None:
+        why = res.error or f"timed out after {TIMEOUT_CMD_S} s"
+        return subprocess.CompletedProcess(cmd, 127, res.output, why)
+    return subprocess.CompletedProcess(cmd, res.exit_code, res.output, "")
+
 
 def _run_command(
     cmd: str, cwd: Path, environment: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(
-            shlex.split(cmd), cwd=cwd, capture_output=True, text=True, check=False,
-            timeout=TIMEOUT_CMD_S, env=environment,
-        )  # fmt: skip
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return subprocess.CompletedProcess(cmd, 127, "", f"{type(e).__name__}: {e}")
+    return _completed(cmd, _execute(cmd, cwd, environment))
 
 
 def _failure(code: str, cmd: str, r: subprocess.CompletedProcess[str], cwd: Path) -> BifrostError:
@@ -163,54 +184,178 @@ def merge_phase(
 ) -> dict[str, Any]:
     f, r = prepare(con, repo, phase_id)
     check_parent(con, f, r)
-    base, sha, branch = f["base_branch"], r["head_sha"], f["branch"]
-    _checks(repo, cfg, branch)
-    integration_checkout = _integration(repo, cfg, base)
-    git = core._git
-    msg = message or f"merge: {f['phase']} {f['title']} ({branch} -> {base})"
-    git(integration_checkout, "fetch", "-q", "origin", base, check=False)
-    git(integration_checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
-    m = git(integration_checkout, "merge", "--no-ff", "-q", "-m", msg, sha, check=False)
-    if m.returncode != 0:
-        unmerged = git(
-            integration_checkout, "diff", "--name-only", "--diff-filter=U", "-z", check=False
-        ).stdout
-        conflicting = [a for a in unmerged.split("\0") if a]
-        git(integration_checkout, "merge", "--abort", check=False)
-        returned = ""
-        if conflicting:  # a real conflict, not another failure: the author can fix it
-            review = core.return_for_conflict(con, phase_id, r["id"], conflicting)
-            returned = (
-                f"\nthe phase went back to {r['implemented_by']} as review {review} "
-                "(changes_requested)"
-            )
-        raise BifrostError(
-            f"merge of {sha[:8]} into {base} failed (conflict?); the merge was aborted:\n"
-            + (m.stdout + m.stderr).strip()
-            + returned,
-            code="MERGE_CONFLICT",
-        )
-    _push(integration_checkout, base)
-    _mark_merged(con, integration_checkout, f, r)
-    _after_hooks(cfg, integration_checkout, f, r)
+    base, sha = f["base_branch"], r["head_sha"]
+    checkout = _integration(repo, cfg, base)
+    msg = message or _message(f)
+
+    def build(start: str, gate: Config, _source: str) -> bool:
+        _merge_one(con, checkout, f, r, msg)
+        if (failure := _combined_failure(checkout, gate)) is not None:
+            _refuse_merged(con, checkout, gate, start, (f, r), failure)
+        return True
+
+    gate = _deliver(checkout, base, cfg, build)
+    _mark_merged(con, checkout, f, r)
+    _after_hooks(gate, checkout, f, r)
     return {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
 
 
-def _push(integration_checkout: Path, base: str) -> None:
+def _returned(r: sqlite3.Row, review: int) -> str:
+    return (
+        f"\nthe phase went back to {r['implemented_by']} as review {review} (changes_requested)"
+    )
+
+
+def _merge_one(
+    con: sqlite3.Connection, checkout: Path, f: sqlite3.Row, r: sqlite3.Row, message: str
+) -> None:
+    git = core._git
+    sha = r["head_sha"]
+    m = git(checkout, "merge", "--no-ff", "-q", "-m", message, sha, check=False)
+    if m.returncode == 0:
+        return
+    unmerged = git(checkout, "diff", "--name-only", "--diff-filter=U", "-z", check=False).stdout
+    conflicting = [a for a in unmerged.split("\0") if a]
+    git(checkout, "merge", "--abort", check=False)
+    returned = ""
+    if conflicting:  # a real conflict, not another failure: the author can fix it
+        review = core.return_for_conflict(con, f["id"], r["id"], conflicting)
+        returned = _returned(r, review)
+    raise BifrostError(
+        f"merge of {sha[:8]} into {f['base_branch']} failed (conflict?); the merge was aborted:\n"
+        + (m.stdout + m.stderr).strip()
+        + returned,
+        code="MERGE_CONFLICT",
+    )
+
+
+def _return_failing(
+    con: sqlite3.Connection,
+    item: tuple[sqlite3.Row, sqlite3.Row],
+    failure: tuple[str, subprocess.CompletedProcess[str]],
+    merged_with: str,
+) -> int:
+    """Hands the phase whose arrival breaks `[merge].checks` back to its author."""
+    f, r = item
+    cmd, res = failure
+    base = f["base_branch"]
+    tail = "\n".join((res.stdout + res.stderr).strip().splitlines()[-15:])
+    finding = {
+        "file": "(merge)", "line": 0, "severity": "BLOCKER",
+        "problem": f"`{cmd}` fails once this phase is merged {merged_with}",
+        "expected": f"merge origin/{base} into the branch, fix, commit and request review again",
+    }  # fmt: skip
+    return core.return_to_author(
+        con, f["id"], r["id"], [finding],
+        f"$ {cmd}  (exit {res.returncode})\n{tail}", reason="batch_check_failed",
+    )  # fmt: skip
+
+
+def _refuse_merged(
+    con: sqlite3.Connection,
+    checkout: Path,
+    cfg: Config,
+    start: str,
+    item: tuple[sqlite3.Row, sqlite3.Row],
+    failure: tuple[str, subprocess.CompletedProcess[str]],
+) -> None:
+    """One phase merged and the checks failed: whose fault it is depends on the base alone."""
+    f, r = item
+    _back_to(checkout, start)
+    cwd = checkout / cfg.merge.cwd
+    if (broken := _combined_failure(checkout, cfg)) is not None:
+        error = _failure("MERGE_CHECK_FAILED", broken[0], broken[1], cwd)
+        raise BifrostError(
+            f"the base {f['base_branch']} fails the checks by itself; no phase was returned:\n"
+            f"{error}",
+            code=error.code,
+        )
+    review = _return_failing(con, item, failure, f"into {f['base_branch']}")
+    error = _failure("MERGE_CHECK_FAILED", failure[0], failure[1], cwd)
+    raise BifrostError(f"{error}{_returned(r, review)}", code=error.code)
+
+
+def _gate(cfg: Config, checkout: Path, base: str) -> tuple[Config, str]:
+    """`cfg` with `checks`, `cwd` and `after` as the base commit has them, and where that was
+    read. A base with no config file leaves `cfg`, the one of the main checkout."""
+    found = policy.read(checkout, base)
+    name = ".bifrost/config.toml"
+    if found.source == "checkout":
+        return cfg, name
+    theirs = found.config.merge
+    mine = replace(cfg.merge, checks=theirs.checks, cwd=theirs.cwd, after=theirs.after)
+    return replace(cfg, merge=mine), f"{found.ref}:{name}"
+
+
+def _update(checkout: Path, base: str) -> str:
+    """Fetches and fast-forwards the checkout's base; returns where it is."""
+    git = core._git
+    git(checkout, "fetch", "-q", "origin", base, check=False)
+    git(checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
+    return git(checkout, "rev-parse", "HEAD").stdout.strip()
+
+
+def _undo(checkout: Path, start: str, stopped: BaseException) -> None:
+    """Cleans up after `stopped` (Ctrl-C included): the merges made so far are local and
+    unchecked, and the next merge would push them along with its own. The caller re-raises."""
+    core._git(checkout, "merge", "--abort", check=False)
+    if isinstance(stopped, BifrostError) and stopped.code == "MERGE_DIRTY":
+        return  # `_back_to` already did what it could, and the message says what is left
+    try:
+        _back_to(checkout, start)
+    except BifrostError as left:
+        # the checkout could not simply be reset (it has changes): what `left` says about
+        # merges still local must reach the owner along with what stopped the merge
+        log(f"merge: {left}")
+        if isinstance(stopped, BifrostError):
+            raise BifrostError(f"{stopped}\n\n{left}", code=stopped.code) from stopped
+
+
+def _deliver(
+    checkout: Path, base: str, cfg: Config, build: Callable[[str, Config, str], bool]
+) -> Config:
+    """Builds and pushes a result of `base`. `build(start, gate, source)` leaves it merged and
+    checked in the checkout and says whether there is anything to push. A refused push goes back
+    to `start`, takes the new `origin/<base>` and builds again. Returns the config of the base the
+    pushed result was built on, whose `after` hooks apply."""
     git = core._git
     error = ""
-    for _ in range(PUSH_ATTEMPTS):
-        p = git(integration_checkout, "push", "-q", "origin", base, check=False)
-        if p.returncode == 0:
-            return
-        error = (p.stderr or p.stdout).strip()
-        git(integration_checkout, "fetch", "-q", "origin", base, check=False)
-        git(integration_checkout, "merge", "--no-edit", "-q", f"origin/{base}", check=False)
+    for attempt in range(PUSH_ATTEMPTS):
+        start = _update(checkout, base)
+        remote = f"refs/remotes/origin/{base}"
+        if attempt and git(checkout, "merge-base", "--is-ancestor", remote, "HEAD",
+                           check=False).returncode != 0:  # fmt: skip
+            raise BifrostError(
+                f"push of {base} was refused ({error}) and {checkout} cannot fast-forward to "
+                f"origin/{base}: nothing was pushed; bring that checkout up to date and run again",
+                code="MERGE_PUSH_FAILED",
+            )
+        try:
+            gate, source = _gate(cfg, checkout, base)
+            if not build(start, gate, source):
+                _back_to(checkout, start)
+                return gate
+            if _changed(checkout):  # what was checked is not what would be pushed
+                _back_to(checkout, start)  # raises MERGE_DIRTY, keeping the changes
+            error = _push(checkout, base)
+        except BaseException as stopped:
+            _undo(checkout, start, stopped)
+            raise
+        if not error:
+            return gate
+        _back_to(checkout, start)
+    _update(checkout, base)
     raise BifrostError(
-        f"push of {base} failed {PUSH_ATTEMPTS} times: {error}\nthe merge commit is local in "
-        f"{integration_checkout}; push it by hand and run `bifrost merge` again",
+        f"push of {base} failed {PUSH_ATTEMPTS} times: {error}\nnothing was pushed and the merge "
+        f"was undone in {checkout}; run `bifrost merge` again",
         code="MERGE_PUSH_FAILED",
     )
+
+
+def _push(integration_checkout: Path, base: str) -> str:
+    """Pushes the base; "" when origin took it, else what git said."""
+    p = core._git(integration_checkout, "push", "-q", "origin", base, check=False)
+    return "" if p.returncode == 0 else (p.stderr or p.stdout).strip() or "push refused"
 
 
 def _mark_merged(
@@ -315,12 +460,28 @@ def _pile(checkout: Path, start: str, items: list[Item]) -> list[tuple[Item, lis
 def _combined_failure(
     checkout: Path, cfg: Config
 ) -> tuple[str, subprocess.CompletedProcess[str]] | None:
-    """The first `[merge].checks` command that fails on what the checkout holds now, or None."""
+    """The first `[merge].checks` command that fails on what the checkout holds now, or None.
+    Refuses with MERGE_CHECK_ERROR one that could not run (no verdict on any phase), and with
+    MERGE_DIRTY commits made meanwhile (they were not checked, and are nobody's to reset)."""
+    git = core._git
+    head = git(checkout, "rev-parse", "HEAD").stdout.strip()
+    cwd = checkout / cfg.merge.cwd
+    failure = None
     for cmd in cfg.merge.checks:
-        res = _run_command(cmd, checkout / cfg.merge.cwd)
+        ran = _execute(cmd, cwd)
+        res = _completed(cmd, ran)
+        if ran.ended != "finished":
+            raise _failure("MERGE_CHECK_ERROR", cmd, res, cwd)
         if res.returncode != 0:
-            return cmd, res
-    return None
+            failure = cmd, res
+            break
+    if git(checkout, "rev-parse", "HEAD").stdout.strip() != head:
+        raise BifrostError(
+            f"commits appeared in {checkout} while the checks ran; nothing was pushed or undone. "
+            f"The merges under test end at {head[:8]}",
+            code="MERGE_DIRTY",
+        )
+    return failure
 
 
 def _culprit(checkout: Path, cfg: Config, start: str, items: list[Item]) -> Item:
@@ -361,38 +522,26 @@ def _batch_base(
     """The batch of one base branch. What happens is added to `result` as it happens, so an
     error raised halfway leaves there what was already returned to an author."""
     checkout = _integration(repo, cfg, base)
-    git = core._git
-    git(checkout, "fetch", "-q", "origin", base, check=False)
-    git(checkout, "merge", "--ff-only", "-q", f"origin/{base}", check=False)
-    start = git(checkout, "rev-parse", "HEAD").stdout.strip()
-    try:
-        items = _settle(con, cfg, checkout, start, items, result["returned"], result["skipped"])
-    except BaseException as stopped:
-        # interrupted (Ctrl-C during the checks) or failed: the merges piled so far are local
-        # and unchecked, and the next merge would push them along with its own
-        git(checkout, "merge", "--abort", check=False)
-        if isinstance(stopped, BifrostError) and stopped.code == "MERGE_DIRTY":
-            raise  # `_back_to` already did what it could, and its message says what is left
-        try:
-            _back_to(checkout, start)
-        except BifrostError as left:
-            # the checkout could not simply be reset (it has changes): what `left` says about
-            # merges still local must reach the owner along with what stopped the batch
-            log(f"merge --batch: {left}")
-            if isinstance(stopped, BifrostError):
-                raise BifrostError(f"{stopped}\n\n{left}", code=stopped.code) from stopped
-        raise
-    if not items:
-        _back_to(checkout, start)
-        return
-    _push(checkout, base)
+
+    def build(start: str, gate: Config, source: str) -> bool:
+        nonlocal items  # a phase returned on one attempt stays out of the next
+        if not gate.merge.checks:
+            raise BifrostError(
+                f"--batch needs [merge].checks, and {source} sets none: nothing would test the "
+                "combined result. Set it in the base, or merge the phases one by one",
+                code="MERGE_NO_CHECKS",
+            )
+        items = _settle(con, gate, checkout, start, items, result["returned"], result["skipped"])
+        return bool(items)
+
+    gate = _deliver(checkout, base, cfg, build)
     # everything is in the remote base now: one phase's failure must not leave the others
     # APPROVED, so each is settled on its own and what went wrong is reported, not raised
     for f, r in items:
         try:
             _mark_merged(con, checkout, f, r)
             result["merged"].append(f["id"])
-            _after_hooks(cfg, checkout, f, r)
+            _after_hooks(gate, checkout, f, r)
         except BifrostError as e:
             result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
 
@@ -408,7 +557,6 @@ def _settle(
 ) -> list[Item]:
     """Leaves in the checkout the largest set of `items` that merges and passes the checks
     together, and returns it; what left is added to `returned` and `skipped`."""
-    base = items[0][0]["base_branch"]
     base_checked = False
     while items:
         conflicts = _pile(checkout, start, items)
@@ -429,18 +577,8 @@ def _settle(
                 raise _failure("MERGE_CHECK_FAILED", broken[0], broken[1], checkout / cfg.merge.cwd)
             base_checked = True
         f, r = _culprit(checkout, cfg, start, items)
-        cmd, res = failure
-        tail = "\n".join((res.stdout + res.stderr).strip().splitlines()[-15:])
-        finding = {
-            "file": "(merge)", "line": 0, "severity": "BLOCKER",
-            "problem": f"`{cmd}` fails once this phase is merged with the others approved",
-            "expected": f"merge origin/{base} into the branch after the others land, fix, commit "
-            "and request review again",
-        }  # fmt: skip
-        review = core.return_to_author(
-            con, f["id"], r["id"], [finding],
-            f"$ {cmd}  (exit {res.returncode})\n{tail}", reason="batch_check_failed",
-        )  # fmt: skip
+        cmd, _ = failure
+        review = _return_failing(con, (f, r), failure, "with the others approved")
         returned.append({"phase": f["id"], "reason": f"`{cmd}` failed", "review": review})
         items = _without(items, f["id"], skipped)
     return items
