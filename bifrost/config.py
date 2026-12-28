@@ -535,11 +535,15 @@ def _normalize(raw: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str
     return output, found
 
 
-def _read_toml(file: Path) -> dict[str, Any]:
+def _parse_toml(text: str, source: str) -> dict[str, Any]:
     try:
-        return tomllib.loads(file.read_text(encoding="utf-8"))
+        return tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        raise BifrostError(f"{file}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+
+
+def _read_toml(file: Path) -> dict[str, Any]:
+    return _parse_toml(file.read_text(encoding="utf-8"), str(file))
 
 
 def legacy_keys(repo: Path) -> list[tuple[str, str]]:
@@ -569,19 +573,24 @@ def load(repo: Path) -> Config:
     file = repo / FILE
     if not file.is_file():
         return Config()
-    raw = _read_toml(file)
+    return parse(file.read_text(encoding="utf-8"), str(file))
+
+
+def parse(text: str, source: str) -> Config:
+    """The config written in `text`; `source` says where it was read, in the error messages."""
+    raw = _parse_toml(text, source)
     try:
         raw, _ = _normalize(raw)
     except ValueError as e:
-        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: {e}", code="CONFIG_INVALID") from e
     unknown_keys = sorted(set(raw) - set(_READERS))
     if unknown_keys:
         raise BifrostError(
-            f"{file}: unknown key '{unknown_keys[0]}' (valid keys: {', '.join(_READERS)})",
+            f"{source}: unknown key '{unknown_keys[0]}' (valid keys: {', '.join(_READERS)})",
             code="CONFIG_INVALID",
         )
     try:
         values = {k: _READERS[k](k, v) for k, v in raw.items()}
     except ValueError as e:
-        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: {e}", code="CONFIG_INVALID") from e
     return Config(**values)
