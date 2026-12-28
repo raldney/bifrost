@@ -57,7 +57,7 @@ stale hints) to a separate follow-up PR.
 | F3 | `{slot}` and `{phase}` in `[phase_env]`, `stalled` | The runner, phase/role isolation, run token correlation |
 | F4 | `verify`, unit `checks`, evidence stored on the review, deleted-test detection, size limits | Client timeout spike, inter-process lock, policy from base, total deadline, gate error apart from failure |
 | F5 | `merge --queue` and `--queue --batch`: combined result tested, bisection, conflict return | The gaps listed in F5 |
-| F6 | What holds the queue (`core.blocking`), in `bifrost stats` | Flow times and rounds per plan (`core.flow_stats`) |
+| F6 | What holds the queue (`core.blocking`), in `bifrost stats` | Flow times and rounds per plan (`flow.flow_stats`) |
 
 Current state and the comparison below describe `main`, without that branch.
 
@@ -91,7 +91,7 @@ Measured in our own database:
 - **A former author can review.** `aud-p3` was reviewed by `claude-1`, a name that had implemented an earlier round.
 
 ## Decisions taken
-1. **Truth before automation.** The runner (F3) is not built until F1 and F2 are merged. On today's queue it would
+1. **Truth before automation.** The runner (F3) is not built until F1, F2 and F4 are merged. On today's queue it would
    spend tokens redoing 48 phases.
 2. **The owner merges.** No automatic merge, for any phase.
 3. **No LLM inside bifrost.** The runner starts configured commands and reads exit codes and the database.
@@ -100,8 +100,8 @@ Measured in our own database:
    one, it is written in the configured command.
 6. **`APPROVED` keeps counting towards `max_agents`.** It is the work-in-progress brake: when the owner does not merge,
    the runner stops starting phases.
-7. **Phase ids are `factory-0` to `factory-6`.** F0 to F6 are labels of this document only; `bifrost-fix-units` uses the
-   same labels for its own units.
+7. **Phase ids are `factory-<n>`, plus a letter when a unit is split** (`factory-0a`, `factory-0b`). F0 to F6 are labels
+   of this document only; `bifrost-fix-units` uses the same labels for its own units. The split is in "Execution".
 8. **`bifrost-fix-units` is a sibling plan**, not a unit of this one.
 9. **A dead session frees its phase at once**, with no grace period: `start_phase` refuses `IN_PROGRESS`, so a grace
    period would block the very client that wants to resume.
@@ -145,8 +145,49 @@ Measured in our own database:
 | F2 | `bifrost reconcile`, and an event for every merge | F1 |
 | F3 | `bifrost run`: the runner (with phase isolation and run-token tracking) | F1, F2, F4 |
 | F4 | Client timeout spike + what the review gate still lacks | F0 |
-| F5 | Merge gaps closed: nothing untested reaches the base | F2 |
+| F5 | Merge gaps closed: nothing untested reaches the base | F0, and F4's process helper and base policy |
 | F6 | Flow numbers in `bifrost stats` | F2 |
+
+### Execution
+The units live in `docs/plans/factory/`, one file per phase. Two phases that touch the same file never run together
+(`core._overlaps`, whatever their lane), and most of this plan changes `bifrost/core.py`. So the `core.py` work is one
+chain, and everything that fits in a new module left it: the process helper, the base policy, the evidence scanners, the
+git proof, the flow numbers and the runner's parts. F5 does not wait for F2: it touches `merge.py`, and F2 adds the
+`phase_merged` event there afterwards.
+
+`APPROVED` phases keep their slot (decision 6), so the queue only moves as fast as the owner merges.
+
+<!-- bifrost:queue:start -->
+| State | UT | Title | Lane | Depends on | Unit |
+|---|---|---|---|---|---|
+| ⏳ queued | 0a | Port the review gate: verify, unit checks, evidence, size limits | core | - | `docs/plans/factory/ut-0a.md` |
+| 🔒 waits for 0a | 0b | Port reviewer family, slot env, handover and stalled | core | 0a | `docs/plans/factory/ut-0b.md` |
+| 🔒 waits for 0b | 0c | One stacking model: base_branch is always the root base | core | 0b | `docs/plans/factory/ut-0c.md` |
+| 🔒 waits for 0c | 0d | Port merge --queue and --batch, conflict return and blocking | core | 0c | `docs/plans/factory/ut-0d.md` |
+| 🔒 waits for 0b | 0e | Show evidence and status notes in the phase detail | - | 0b | `docs/plans/factory/ut-0e.md` |
+| 🔒 waits for 0d | 1a | Claims belong to the session that took them | core | 0d | `docs/plans/factory/ut-1a.md` |
+| 🔒 waits for 1a | 1b | Reviewer identity: any round, explicit family, reassigned inbox | core | 1a | `docs/plans/factory/ut-1b.md` |
+| ⏳ queued | 2a | Git proof that a phase is already on its base | - | - | `docs/plans/factory/ut-2a.md` |
+| 🔒 waits for 4e, 5b | 2b | One phase_merged event from every merge path | core | 4e, 5b | `docs/plans/factory/ut-2b.md` |
+| 🔒 waits for 2a, 2b | 2c | Reconcile engine: classify, then record what git proves | - | 2a, 2b | `docs/plans/factory/ut-2c.md` |
+| 🔒 waits for 2c, 4f | 2d | bifrost reconcile and the queue-versus-git check in doctor | - | 2c, 4f | `docs/plans/factory/ut-2d.md` |
+| 🔒 waits for 1b, 2d, 4f | 3a | The [factory] table in the user config | - | 1b, 2d, 4f | `docs/plans/factory/ut-3a.md` |
+| 🔒 waits for 1b, 2d, 4f | 3b | The server enforces the phase, role and run token of a run | core | 1b, 2d, 4f | `docs/plans/factory/ut-3b.md` |
+| 🔒 waits for 1b, 2d, 4f | 3c | What the runner would start next, and why not the rest | - | 1b, 2d, 4f | `docs/plans/factory/ut-3c.md` |
+| 🔒 waits for 3a, 3b, 3c | 3d | bifrost run: start, watch and stop the configured clients | - | 3a, 3b, 3c | `docs/plans/factory/ut-3d.md` |
+| ⏳ queued | 4a | Measure MCP timeouts and environment passing per client | - | - | `docs/plans/factory/ut-4a.md` |
+| ⏳ queued | 4b | Shared helper that runs a command and leaves no orphan | - | - | `docs/plans/factory/ut-4b.md` |
+| 🔒 waits for 0b | 4c | Read the policy from the base commit | - | 0b | `docs/plans/factory/ut-4c.md` |
+| ⏳ queued | 4d | Detect skipped tests and loosened checks in a diff | - | - | `docs/plans/factory/ut-4d.md` |
+| 🔒 waits for 1b, 4a, 4b, 4c, 4d | 4e | Gate with a deadline, one run at a time, errors apart from failures | core | 1b, 4a, 4b, 4c, 4d | `docs/plans/factory/ut-4e.md` |
+| 🔒 waits for 4a, 4e | 4f | connect and doctor set and check the client timeout | - | 4a, 4e | `docs/plans/factory/ut-4f.md` |
+| 🔒 waits for 0d, 4b, 4c | 5a | Test what will be pushed, not the phase alone | - | 0d, 4b, 4c | `docs/plans/factory/ut-5a.md` |
+| 🔒 waits for 5a | 5b | Merge exactly what the owner confirmed | - | 5a | `docs/plans/factory/ut-5b.md` |
+| 🔒 waits for 2b | 6 | Flow numbers per plan in bifrost stats | - | 2b | `docs/plans/factory/ut-6.md` |
+| 🔒 waits for 0e, 2d, 4f, 5b, 6 | 7 | Documentation of what F0 to F6 changed | - | 0e, 2d, 4f, 5b, 6 | `docs/plans/factory/ut-7.md` |
+
+_0 of 25 units merged._
+<!-- bifrost:queue:end -->
 
 ### F0: selective integration and unified stacking
 - Port only the factory slices of `origin/feat/pdr3392/communityIdeas`:
@@ -159,6 +200,11 @@ Measured in our own database:
   or `PR_OPEN` dependency; update `merge._without` and `request_review`/`list_pending` (`compare_with`) to read the
   single `stacked_on` column. Preserve compatibility when opening a `main` database whose legacy `stacked_on` row had
   `base_branch` overwritten to its parent's branch.
+- **Readers of the overwritten base.** `pr.open_pr` passes `phases.base_branch` to `gh pr create --base`, and today that
+  is the parent's branch only because `start_phase` overwrote it. With decision 17 a stacked PR would open against the
+  root base and show the parent's commits. `pr.py`, the `pr open` preview and the `BIFROST_BASE_BRANCH` of its hooks take
+  the PR base from `stacked_on` while the parent is `PR_OPEN`. `pr sync` must not record a phase as merged when its PR
+  was merged into the parent's branch and not into the root base.
 - `review_other_family` and the size limits stay off by default.
 - Tests to add: a database from `main` with `pr_url` and legacy `stacked_on` opens and migrates cleanly; a phase stacked
   on a `PR_OPEN` dependency and one declared with `stack_on` on an `APPROVED` parent both preserve root `base_branch`,
@@ -180,6 +226,10 @@ Measured in our own database:
   the freed slot name **cannot** touch or submit reviews for that `IN_PROGRESS` phase (its `claimed_session` differs).
 - A new session with a reused name does not inherit the claim. It resumes an `ABANDONED` phase with `start_phase`, which
   keeps the branch, the worktree and the commits.
+- **A live process that wakes up** (the laptop resumes) finds its session closed. It never reopens it: the server opens a
+  new session and, in the same transaction, moves to it the unexpired claims whose `claimed_session` is its old session
+  id, which only that process holds. If the slot name was taken meanwhile, it gets the next free one and `claimed_by`
+  follows. A claim whose lease ran out is not moved: the phase is `ABANDONED` and is resumed with `start_phase`.
 - **`start_phase` atomicity:** both the rollback on `_prepare_worktree` failure and the final `SET worktree=?` run inside
   `transaction(con)` guarded by `claimed_session=?`, not `claimed_by=?`.
 - `request_review` needs the same agent name and one of these; anything else is refused:
@@ -207,7 +257,8 @@ Measured in our own database:
   for more than 30 minutes keeps its phase; (e) `reassign`, then `inbox`, `ack` and `request_review` by the new holder
   clears the old round's verdict from `inbox`; (f) the claim changes hands while the gate runs: the review is not
   written; (g) `review_other_family` blocks non-numeric agent IDs of the same family and fails closed when family is
-  unknown; (h) an older database is migrated.
+  unknown; (h) an older database is migrated; (i) a session closed for silence wakes up inside the lease and keeps its
+  phase under a new session, and after the lease it does not.
 
 ### F2: reconcile
 - `bifrost reconcile` lists the phases whose work is already on their own base; `--apply` records them after the owner
@@ -265,7 +316,11 @@ Measured in our own database:
     the runner generates a unique `BIFROST_RUN_TOKEN` per run; `server.py` records it on the `agents` row. The runner
     verifies the registered `agent` id via that token (not PID) and kills the process group if it differs.
   - This needs client registrations that honour `BIFROST_AGENT` from the environment (e.g. `${BIFROST_AGENT:-claude-1}`,
-    already used in `extrator-calculos`); check `codex`, `agy`, `gemini` and `opencode` during the F4/F3 client spike.
+    already used in `extrator-calculos`). `bifrost connect` writes a fixed `BIFROST_AGENT`, and a client may not pass its
+    own environment to an MCP server. The F4 spike checks, per client, that `BIFROST_AGENT`, `BIFROST_FAMILY`,
+    `BIFROST_ONLY_PHASE`, `BIFROST_ROLE` and `BIFROST_RUN_TOKEN` reach `bifrost-server`.
+  - **Fail closed:** the boundary above only exists if those variables arrive. When no session registers the run token
+    within a start deadline, the runner kills the process group and stops, as a client failure.
 - **Queue and excluded states.** Pending reviews first, then phases sent back (`CHANGES_REQUESTED`), then `ABANDONED`
   owned by the runner, then `OPEN`. One process at a time in v1.
   - Always skipped and listed for the owner: `BLOCKED`, `PR_OPEN`, phases at the return limit (`RETURN_LIMIT_REACHED`),
@@ -307,7 +362,8 @@ code, duration and output stored on the review, deleted-test detection, and size
   - a concurrent `request_review` for the same phase fails fast (`REVIEW_GATE_BUSY`) or waits without starting a second
     gate;
   - a repeated `request_review` for the **same `(phase_id, head_sha)`** after the first completed returns the existing
-    open review idempotently instead of re-running the gate.
+    open review idempotently instead of re-running the gate. Only a review with no verdict counts; the new `summary` and
+    `tests` replace the stored ones, as today.
 - `timeout_s` applies to each command. The gate (`commands`, `verify` and unit `checks`) gains a total deadline. Each
   command runs via a shared process-group helper (`start_new_session=True`, group killed on timeout) reused by F5.
 - **Policy from the base.** `[review_gate]`, `critical_paths` and `empty_touches` are read from `origin/<base>` (the
@@ -339,6 +395,8 @@ reproduced; each one starts with a red test.
 - **A single-phase merge without `--batch` tests the phase's branch, not the merged result.** Reuse the same post-merge
   check path (merge locally -> run `[merge].checks` -> push -> mark merged) when `[merge].checks` is configured, while
   still allowing single-phase `bifrost merge <phase>` on repositories that have not configured `[merge].checks` yet.
+  The checks then run in the integration checkout, not in the phase's worktree, so that checkout needs the project's
+  dependencies installed.
 - **Policy from the base & process-group timeouts.** Read `[merge].checks` and `[merge].after` from `origin/<base>` (same
   rule as F4) so uncommitted edits in the main checkout cannot alter merge checks, and use F4's shared process-group
   subprocess helper in `_run_command` so timed-out test runners leave no orphan children.
@@ -349,14 +407,14 @@ reproduced; each one starts with a red test.
 - **The merge uses what the owner confirmed — without creating post-push DB divergence.** Pass `(phase, review_id, head_sha)`
   from the confirmation prompt into the merge, and guard with a per-repo merge lock. Re-verify that each phase is still
   `APPROVED` with that exact `review_id` and `head_sha` **before `git merge`** and **immediately before `git push`**.
-  Once `git push` succeeds, always record `merged_sha` in SQLite (attaching a warning event if anything shifted during
-  push) so git and the database never diverge.
+  Once `git push` succeeds, always record `merged_sha` in SQLite (adding a `warning` to the `review_decided` event if
+  anything shifted during the push) so git and the database never diverge.
 - A check that could not run (missing binary, timed out) stops the batch as a gate error (`MERGE_CHECK_ERROR`) and
   returns no phase to its author.
 
 ### F6: flow numbers
 - `core.blocking`, from F0, already shows what holds the queue and stays as it is.
-- A new `core.flow_stats`. `core.stats` keeps its exact shape: the panel's `overview.agent_stats` reads every key of it
+- A new `flow.flow_stats`, in its own module. `core.stats` keeps its exact shape: the panel's `overview.agent_stats` reads every key of it
   as an agent.
 - Per plan (`phases.plan`): time from start to first review, rounds per phase, time from approval to merge, phases per
   week, and returns by size of the first review.
@@ -388,7 +446,7 @@ reproduced; each one starts with a red test.
 - [ ] **F3:** `--dry-run` lists pending reviews, returned phases and `ready_work` phases in run order (plus skipped items
   and reasons); a client that exits 0 without progress stops after `max_attempts`, cannot touch another phase, and no
   process outlives the runner; one low-risk phase goes from `OPEN` to `APPROVED` with no human message in between.
-- [ ] **F6:** `bifrost stats` reports per-plan flow metrics via `core.flow_stats` while `core.stats` keeps its exact
+- [ ] **F6:** `bifrost stats` reports per-plan flow metrics via `flow.flow_stats` while `core.stats` keeps its exact
   contract for `overview.agent_stats`.
 
 ## Risks, rollout and open decisions

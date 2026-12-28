@@ -27,7 +27,7 @@ cwd = "."
 
 [docs]
 plans_glob = ["docs/plans/*.md"]
-units_glob = ["docs/plans/brain/ut-*.md", "docs/plans/unidades/ut-*.md"]
+units_glob = ["docs/plans/brain/ut-*.md", "docs/plans/factory/ut-*.md", "docs/plans/unidades/ut-*.md"]
 specs_glob = ["docs/specs/*/SPEC-*.md"]
 decisions_glob = ["docs/decisions/*.md"]
 runbooks_glob = ["docs/runbooks/*.md"]
