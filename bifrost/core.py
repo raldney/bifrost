@@ -803,7 +803,7 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
         )
 
 
-def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
+def _check_size(cwd: Path, ref: str, head: str, files: list[str], cfg: Config) -> None:
     """Refuses a review above `max_changed_files` or `max_changed_lines`: a diff nobody can read
     gets approved without being read. The way out is to split the phase."""
     if cfg.max_changed_files and len(files) > cfg.max_changed_files:
@@ -816,7 +816,7 @@ def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
         return
     lines = 0
     # -M: a moved file is not rewritten lines, whatever `diff.renames` says on this machine
-    for row in _git(cwd, "diff", "-M", "--numstat", f"{ref}...HEAD").stdout.splitlines():
+    for row in _git(cwd, "diff", "-M", "--numstat", f"{ref}...{head}").stdout.splitlines():
         added, removed, *_ = row.split("\t")
         lines += sum(int(n) for n in (added, removed) if n.isdigit())  # "-" marks a binary file
     if lines > cfg.max_changed_lines:
@@ -862,7 +862,7 @@ def _run_checks(
     return seen
 
 
-def _removed_tests(cwd: Path, ref: str, globs: tuple[str, ...]) -> list[str]:
+def _removed_tests(cwd: Path, ref: str, head: str, globs: tuple[str, ...]) -> list[str]:
     """The test files the branch took away: deleted, or renamed to a path that is no test. One
     moved or renamed to another test path is still there, so it is not listed."""
 
@@ -871,7 +871,7 @@ def _removed_tests(cwd: Path, ref: str, globs: tuple[str, ...]) -> list[str]:
 
     fields = iter(
         _git(
-            cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...HEAD"
+            cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...{head}"
         ).stdout.split("\0")
     )  # fmt: skip
     removed: list[str] = []
@@ -885,7 +885,7 @@ def _removed_tests(cwd: Path, ref: str, globs: tuple[str, ...]) -> list[str]:
     return removed
 
 
-def _evidence(cwd: Path, ref: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any]:
+def _evidence(cwd: Path, ref: str, head: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any]:
     """What bifrost itself saw of this request, kept with the review: the checks it ran
     (`[review_gate].verify`, then the phase's own `checks`) and the test files the branch took
     away. A deleted test makes the suite pass just like a fixed bug does, so the reviewer is
@@ -898,7 +898,7 @@ def _evidence(cwd: Path, ref: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any
         env = {"BIFROST_AGENT": agent, **cfg.phase_environment(agent)}
         base = (cwd / gate.cwd).resolve()
         evidence["checks"] = _run_checks(base, commands, gate.timeout_s, env)
-    removed = _removed_tests(cwd, ref, gate.tests_glob)
+    removed = _removed_tests(cwd, ref, head, gate.tests_glob)
     if removed:
         evidence["removed_tests"] = removed
     return evidence
@@ -1006,22 +1006,22 @@ def request_review(
             "there are uncommitted files; commit to the branch before the review:\n" + dirty
         )
     ref = _base_ref(cwd, f["base_branch"])
-    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
+    # one commit for everything the review says, even if HEAD moves while the checks run
+    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
+    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..{head}").stdout.strip())
     if commits == 0:
         raise BifrostError(f"0 commits in {ref}..HEAD: nothing to review")
-    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
+    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...{head}").stdout
     files = [
         a for a in output.split("\0") if a
     ]  # -z: no quoting and no splitting on spaces/accents
     _check_scope(f, files, cfg)
-    _check_size(cwd, ref, files, cfg)
-    # read before anything runs: the evidence belongs to this commit, not to a later one
-    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
+    _check_size(cwd, ref, head, files, cfg)
     if cfg.review_gate is not None:
         _run_gate(cwd, files, cfg.review_gate)
-    evidence = _evidence(cwd, ref, f, cfg)
+    evidence = _evidence(cwd, ref, head, f, cfg)
     critical = f["critical"] or any(cfg.is_critical(a) for a in files)
-    stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
+    stat = _git(cwd, "diff", "--shortstat", f"{ref}...{head}").stdout.strip()
     level = _CRITICAL if critical else "normal"
     data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat, level,
             json.dumps(evidence) if evidence else None)  # fmt: skip

@@ -326,3 +326,19 @@ def test_list_pending_reads_a_database_nothing_migrated(tmp_path, repo):
     con.row_factory = sqlite3.Row
     assert [r["evidence"] for r in core.list_pending(con, T0)] == [{}]
     con.close()
+
+
+def test_a_commit_made_by_a_check_changes_nothing_the_review_says(con, repo):
+    """Files, stat and removed tests describe the commit the review records."""
+    with_tests_on_base(repo, "tests/test_old.py")
+    phase(con, "a")
+    wt = started(con, repo)
+    git(wt, "rm", "-q", "tests/test_old.py")
+    git(wt, "commit", "-q", "-m", "drop")
+    before = git(wt, "rev-parse", "HEAD")
+    restore = "git revert -q --no-edit HEAD"
+    result = ask(con, wt, review_gate=verify(restore))
+    assert git(wt, "rev-parse", "HEAD") != before
+    assert result["head_sha"] == before
+    assert result["evidence"]["removed_tests"] == ["tests/test_old.py"]
+    assert "8 deletions" in core.list_pending(con, T0)[0]["stat"]

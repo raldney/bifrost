@@ -578,3 +578,14 @@ def test_log_redacts_the_new_recall_arguments(benv):
     for sentinel in (TAG_S, DAY_S):
         assert sentinel.lower() not in text.lower()
     assert "recall(" in text
+
+
+def test_the_admin_upsert_writes_the_checks_of_the_phase(repo, tmp_path):
+    db = tmp_path / "s.db"
+
+    async def runbook(s):
+        return await s.call_tool("upsert_phase", phase("a", checks=["true"]))
+
+    assert not run_session(repo, db, "c1", runbook, admin=True).is_error
+    row = core.open_db(db).execute("SELECT checks FROM phases WHERE id='a'").fetchone()
+    assert row["checks"] == '["true"]'
