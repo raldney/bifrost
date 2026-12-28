@@ -63,6 +63,8 @@ _VERDICT_COLUMNS = frozenset({"id", "phase_id", "verdict", "implemented_by", "fi
 _DETAIL_REVIEW_COLUMNS = frozenset(
     {"id", "verdict", "implemented_by", "summary", "findings", "phase_id"}
 )
+# What `core.status` reads that a database written by an older version may lack.
+_STATUS_COLUMNS = {"phases": {"pr_url"}, "events": {"kind", "ref", "ts"}}
 
 
 @dataclass(frozen=True)
@@ -167,6 +169,7 @@ class LastReview:
     implemented_by: str
     summary: str
     findings: tuple[Finding, ...]
+    evidence: tuple[str, ...] = ()  # what the gate saw: one line per check run or test removed
 
 
 @dataclass(frozen=True)
@@ -187,6 +190,7 @@ class PhaseDetail:
     plan_path: str | None = None  # where the unit came from (`plan sync`), as written
     pr_url: str | None = None
     stacked_on: str | None = None
+    notes: tuple[str, ...] = ()  # what `bifrost status` adds for the phase, one line each
 
 
 @dataclass(frozen=True)
@@ -645,6 +649,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         last = _last_review(con, phase_id)
         plan_path = _plan_path(con, phase_id)
         pr_url, stacked_on = _pr_meta(con, phase_id)
+        notes = _stalled_note(con, project, card, now)
     finally:
         con.close()
     return PhaseDetail(
@@ -653,8 +658,26 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
         instructions=card["instructions"], last_review=last, plan_path=plan_path,
-        pr_url=pr_url, stacked_on=stacked_on,
+        pr_url=pr_url, stacked_on=stacked_on, notes=notes,
     )  # fmt: skip
+
+
+def _stalled_note(
+    con: sqlite3.Connection, project: Project, card: Mapping[str, Any], now: float | None
+) -> tuple[str, ...]:
+    """The `stalled` flag of `core.status` as a line. Only a phase in progress can be stalled, and
+    only the repository says when it last got a commit."""
+    if card["status"] != "IN_PROGRESS" or project.repo is None:
+        return ()
+    if not all(_has(con, table, columns) for table, columns in _STATUS_COLUMNS.items()):
+        return ()
+    cfg = config_module.load_or_default(project.repo)
+    rows = core.status(con, now, repo=project.repo, config=cfg)["phases"]
+    return tuple(
+        f"stalled: {row['idle_minutes']} min with no commit"
+        for row in rows
+        if row["id"] == card["id"] and row.get("stalled")
+    )
 
 
 def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
@@ -683,8 +706,9 @@ def _pr_meta(con: sqlite3.Connection, phase_id: str) -> tuple[str | None, str | 
 def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
     if not _has(con, "reviews", _DETAIL_REVIEW_COLUMNS):
         return None
+    evidence = "evidence" if _has(con, "reviews", {"evidence"}) else "NULL AS evidence"
     r = con.execute(
-        "SELECT id, verdict, implemented_by, summary, findings FROM reviews"
+        f"SELECT id, verdict, implemented_by, summary, findings, {evidence} FROM reviews"
         " WHERE phase_id=? ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
@@ -693,7 +717,27 @@ def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
     return LastReview(
         review=r["id"], verdict=r["verdict"], implemented_by=r["implemented_by"],
         summary=str(r["summary"] or ""), findings=_findings(r["findings"]),
+        evidence=_evidence(r["evidence"]),
     )  # fmt: skip
+
+
+def _evidence(raw: str | None) -> tuple[str, ...]:
+    """The review's evidence as lines: each check the gate ran, then each test file the branch
+    removed. Evidence that cannot be read gives no line: it must not hide the rest of the phase."""
+    try:
+        decoded: object = json.loads(raw or "{}")
+    except ValueError:
+        return ()
+    if not _is_table(decoded):
+        return ()
+    checks, removed = decoded.get("checks"), decoded.get("removed_tests")
+    lines = [
+        f"check exit {check.get('exit_code')} ({check.get('seconds')}s): {check.get('command')}"
+        for check in (checks if _is_list(checks) else [])
+        if _is_table(check)
+    ]
+    lines += [f"removed test: {path}" for path in (removed if _is_list(removed) else [])]
+    return tuple(" ".join(line.split()) for line in lines)
 
 
 def _findings(raw: str | None) -> tuple[Finding, ...]:
