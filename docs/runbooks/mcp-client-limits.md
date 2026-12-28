@@ -22,7 +22,7 @@ runner (F3) and for `connect`/`doctor` (factory-4f).
 | `codex` | 0.179.0 | 300 s | `mcp_servers.<name>.tool_timeout_sec` (s, per server) | returned | not measured |
 | `agy` | 1.6.4 | 180 s | `mcpServers.<name>.timeoutSeconds` (s, per server) | returned | not measured |
 | `gemini` | 0.66.0 | not measured (source: 600 s) | `mcpServers.<name>.timeout` (ms, per server; not measured) | not measured | not measured |
-| `opencode` | 2.6.7 | not measured | not measured | not measured | not measured |
+| `opencode` | 2.6.7 | not reached: 660 s survived | `mcp.servers.<name>.timeout.execution` (ms, per server) | returned | not measured |
 
 Which of the five variables of F3 reach the server when they are only in the client's process environment:
 
@@ -46,8 +46,8 @@ Which of the five variables of F3 reach the server when they are only in the cli
      another source for its default agent (not measured).
    - `gemini`: `"$BIFROST_RUN_TOKEN"` expands (measured). A fallback syntax was not measured.
    - `opencode`: `"{env:BIFROST_ROLE}"` expands (measured).
-   - `agy`: **no expansion**: `"${BIFROST_AGENT}"` arrives as that literal text. Write no `BIFROST_AGENT` entry and
-     let it be inherited.
+   - `agy`: `"${VAR}"` and `"${VAR:-fallback}"` both arrive as literal text; other syntaxes were not measured. Write
+     no `BIFROST_AGENT` entry and let it be inherited.
 2. **`codex` needs `env_vars`** for all five names, or the fail-closed boundary of F3 stops every run.
 3. **`gemini` drops `BIFROST_RUN_TOKEN`** unless the registration names it. Presumably it filters names containing
    `TOKEN`; the filter itself was not inspected.
@@ -125,6 +125,7 @@ agy --no-server --output-format json --settings '{"permissions":{"allow":["mcp(<
 | process env only | | 1 s | all five `env-*` values |
 | `env: {"BIFROST_AGENT": "reg-agent"}` | | 1 s | `"BIFROST_AGENT": "reg-agent"` |
 | `env: {"BIFROST_AGENT": "${BIFROST_AGENT}"}` | | 1 s | `"BIFROST_AGENT": "${BIFROST_AGENT}"` |
+| `env: {"BIFROST_ROLE": "${BIFROST_UNSET_XYZ:-fallback}"}` | | 1 s | `"BIFROST_ROLE": "${BIFROST_UNSET_XYZ:-fallback}"` |
 
 The default shared-server mode (without `--no-server`) was not measured: a running server may hand the MCP
 server its own environment instead of the caller's. A runner should pass `--no-server`.
@@ -146,19 +147,71 @@ The 600 s default is read from the bundle (`MCP_DEFAULT_TIMEOUT_MSEC = 10 * 60 *
 ### opencode
 
 ```bash
-opencode run --standalone --auto --format json "<prompt>"    # opencode.json in the scratch dir
+opencode run --standalone --auto --model stub/stub --format json "<prompt>"    # opencode.json in the scratch dir
 ```
 
-The configured local model was unreachable (`provider.transport: ECONNREFUSED`), so **no tool call and no timeout
-were measured**. The server was still started, which is how the environment was read: all five `env-*` values with
-no `environment` entry; with `{"BIFROST_AGENT": "reg-agent", "BIFROST_ROLE": "{env:BIFROST_ROLE}"}`, `reg-agent` and
-`env-role`. The background-service mode (without `--standalone`) was not measured.
+The configured local model was not running, and hosted `opencode/*-free` models were not used, so that no
+instruction file of this machine would be sent to a third party. `stub/stub` is a small OpenAI-compatible server on
+127.0.0.1 that answers with one call of the `execute` tool, through which `opencode` exposes MCP tools:
+`return await tools.probe_env.probe_sleep({seconds: N})`. The tool call, the timeout and the MCP server are real;
+only the model is fake.
+
+| Case | `timeout` of the server entry | Sleep | Observed |
+|---|---|---|---|
+| default | none | 660 s | received 12:59:52.897, finished 13:10:52.900, `{"slept": 660.0, ...}` |
+| low | `{"execution": 10000}` | 30 s | `MCP tool "probe_sleep" on server "probe_env" failed: Request timed out`, run ended 13 s after it started |
+| raised | `{"execution": 1800000}` | 660 s | `{"slept": 660.0, ...}`, finished 13:10:52.917 |
+
+The timeout cases use the `mcp.servers.<name>` shape. In the flat `mcp.<name>` shape, the same object dropped the
+server without a message (`Unknown tool 'probe_env.probe_sleep'`, no probe log).
+
+The environment was read with the flat shape and no model call needed:
+`opencode run --standalone --model llamacpp/qwen4-35b-a3b hi` (and `--auto` with the same model for the first
+case). The model was unreachable (`provider.transport: ECONNREFUSED`) and the MCP server still started. The
+background-service mode (without `--standalone`) was not measured.
+
+## Raw environment received
+
+The `env` object of the probe's `server_started` log line, per case:
+
+```text
+# claude, no `env` entry
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# claude, `AGENT=reg-agent` entry
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# claude, `${BIFROST_AGENT:-claude-1}`
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# claude, `${BIFROST_UNSET_XYZ:-claude-1}`
+{"BIFROST_AGENT": "claude-1", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# codex, no `env` entry
+{"BIFROST_AGENT": null, "BIFROST_FAMILY": null, "BIFROST_ONLY_PHASE": null, "BIFROST_ROLE": null, "BIFROST_RUN_TOKEN": null}
+# codex, fixed entry
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": null, "BIFROST_ONLY_PHASE": null, "BIFROST_ROLE": null, "BIFROST_RUN_TOKEN": null}
+# codex, `env_vars`
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# codex, fixed entry and `env_vars`
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": null, "BIFROST_ONLY_PHASE": null, "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": null}
+# agy, no `env` entry
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# agy, `AGENT=reg-agent` entry
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# agy, expansion attempt
+{"BIFROST_AGENT": "${BIFROST_AGENT}", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "${BIFROST_UNSET_XYZ:-fallback}", "BIFROST_RUN_TOKEN": "env-token"}
+# gemini, no `env` entry
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": null}
+# gemini, explicit entries
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# opencode, no `environment` entry
+{"BIFROST_AGENT": "env-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+# opencode, `environment` entries
+{"BIFROST_AGENT": "reg-agent", "BIFROST_FAMILY": "env-family", "BIFROST_ONLY_PHASE": "env-phase", "BIFROST_ROLE": "env-role", "BIFROST_RUN_TOKEN": "env-token"}
+```
 
 ## Verdict on decision 11
 
 The plan sets no number for the gate's total deadline. The reference assumed here is **600 s**: the three checks of
 this repository took about 16 s in total on this machine; gates of other repositories were not timed. Every required
-client returned a 660 s call, `codex` and `agy` only with their timeout raised. `gemini` and `opencode` have no
-measured timeout, so this verdict does not cover them.
+client returned a 660 s call, `codex` and `agy` only with their timeout raised. `opencode` returned it too.
+`gemini` has no measured timeout, so this verdict does not cover it.
 
-**Verdict: the synchronous gate holds, up to a 600 s deadline, for `claude`, `codex` and `agy`, provided `codex` sets `tool_timeout_sec` and `agy` sets `timeoutSeconds` above it; not measured for `gemini` and `opencode`.**
+**Verdict: the synchronous gate holds, up to a 600 s deadline, for `claude`, `codex`, `agy` and `opencode`, provided `codex` sets `tool_timeout_sec` and `agy` sets `timeoutSeconds` above it; not measured for `gemini`.**
