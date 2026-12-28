@@ -589,3 +589,16 @@ def test_the_admin_upsert_writes_the_checks_of_the_phase(repo, tmp_path):
     assert not run_session(repo, db, "c1", runbook, admin=True).is_error
     row = core.open_db(db).execute("SELECT checks FROM phases WHERE id='a'").fetchone()
     assert row["checks"] == '["true"]'
+
+
+def test_upsert_phase_takes_stack_on(repo, tmp_path):
+    db = tmp_path / "s.db"
+    fields = {"plan": "t", "slug": "s", "title": "T", "instructions": "x", "base_branch": "integ"}
+
+    async def runbook(s):
+        await s.call_tool("upsert_phase", {"id": "a", "phase": "a", **fields})
+        await s.call_tool("upsert_phase", {"id": "b", "phase": "b", "stack_on": "a", **fields})
+
+    run_session(repo, db, "c1", runbook, admin=True)
+    con = core.open_db(db)
+    assert con.execute("SELECT stacked_on FROM phases WHERE id='b'").fetchone()[0] == "a"

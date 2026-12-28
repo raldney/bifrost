@@ -87,4 +87,5 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
                             "UPDATE phases SET pr_url=?, pr_sha=? WHERE id=? AND pr_url IS NULL",
                             (d["pr_url"], d.get("pr_sha"), d["id"]),
                         )
+    core.repair_stacked_bases(con)
     return added

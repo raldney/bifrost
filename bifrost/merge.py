@@ -80,14 +80,42 @@ def _integration(repo: Path, cfg: Config, base: str) -> Path:
     return destination
 
 
+def check_parent(
+    con: sqlite3.Connection, f: sqlite3.Row, r: sqlite3.Row, *, for_pr: bool = False
+) -> None:
+    """A stacked branch carries its parent's commits: it is not merged while the parent's work is
+    not in the base. A PR may be opened while the parent has its own PR open, which it targets.
+    A dropped parent's commits may go in with the child, but only under a review made after the
+    drop: an earlier one compared against the parent's branch and never saw them."""
+    parent_id = f["stacked_on"]
+    if not parent_id:
+        return
+    parent = con.execute("SELECT * FROM phases WHERE id=?", (parent_id,)).fetchone()
+    if parent is None or parent["merged_sha"]:
+        return
+    if parent["dropped_at"] is not None:
+        if r["created_at"] > parent["dropped_at"]:
+            return
+        reason = f"was dropped after review {r['id']}: ask for a new review"
+    elif for_pr and core.phase_status(con, parent_id) == "PR_OPEN":
+        return
+    else:
+        reason = f"is not merged yet: merge {parent_id} first"
+    raise BifrostError(
+        f"phase {f['id']} stacks on {parent_id}, which {reason}", code="MERGE_PARENT_PENDING"
+    )
+
+
 def prepare(con: sqlite3.Connection, repo: Path, phase_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
     """Pre-flight (before asking the owner): returns (phase, approved review); refuses if the
-    branch's HEAD is not the approved sha."""
+    branch's HEAD is not the approved sha, or the phase it stacks on holds it back. It serves
+    both the merge and the PR, so it applies the PR's rule: `merge_phase` adds the stricter one."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (phase_id,)).fetchone()
     r = con.execute(
         "SELECT * FROM reviews WHERE phase_id=? AND verdict='approved' ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
+    check_parent(con, f, r, for_pr=True)
     head = _branch_head(repo, f["branch"])
     if head != r["head_sha"]:
         raise BifrostError(
@@ -116,6 +144,7 @@ def merge_phase(
     con: sqlite3.Connection, repo: Path, cfg: Config, phase_id: str, *, message: str = ""
 ) -> dict[str, Any]:
     f, r = prepare(con, repo, phase_id)
+    check_parent(con, f, r)
     base, sha, branch = f["base_branch"], r["head_sha"], f["branch"]
     _checks(repo, cfg, branch)
     integration_checkout = _integration(repo, cfg, base)

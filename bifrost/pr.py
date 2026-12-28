@@ -116,7 +116,7 @@ def open_pr(
     draft: bool | None = None,
 ) -> dict[str, Any]:
     f, r = merge.prepare(con, repo, phase_id)
-    base, sha, branch = f["base_branch"], r["head_sha"], f["branch"]
+    base, sha, branch = core.pr_base(con, f), r["head_sha"], f["branch"]
     merge._checks(repo, cfg, branch)
     _push_branch(repo, branch)
     pr_url = _find_open_pr(repo, branch)
@@ -191,18 +191,21 @@ def _close_as_merged(
 
 def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
     """Checks every open PR registered in the database via `gh pr view` and marks merged PRs as
-    MERGED (supporting merge commits, squash merges and rebase merges)."""
+    MERGED (supporting merge commits, squash merges and rebase merges). A PR merged into another
+    branch than the phase's base (the parent's, for a stacked phase) has not reached the base: it
+    is listed in `merged_elsewhere` and nothing is recorded."""
     rows = con.execute(
-        "SELECT id, pr_url, pr_sha FROM phases"
+        "SELECT * FROM phases"
         " WHERE pr_url IS NOT NULL AND merged_sha IS NULL AND dropped_at IS NULL ORDER BY id"
     ).fetchall()
     merged: list[dict[str, Any]] = []
     still_open: list[str] = []
     closed: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
+    elsewhere: list[dict[str, str]] = []
     for row in rows:
         phase_id, pr_url = row["id"], row["pr_url"]
-        res = _run_gh(repo, "pr", "view", pr_url, "--json", "state,mergeCommit")
+        res = _run_gh(repo, "pr", "view", pr_url, "--json", "state,mergeCommit,baseRefName")
         if res.returncode != 0:
             errors.append({"phase": phase_id, "error": (res.stderr or res.stdout).strip()})
             continue
@@ -212,7 +215,15 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
             errors.append({"phase": phase_id, "error": f"invalid JSON from gh: {e}"})
             continue
         state = str(payload.get("state", "")).upper()
-        if state == "MERGED":
+        target = str(payload.get("baseRefName") or "")
+        parent = core.live_parent(con, row)
+        if (
+            state == "MERGED"
+            and target
+            and (target != row["base_branch"] or (parent and target == parent["branch"]))
+        ):
+            elsewhere.append({"phase": phase_id, "pr_url": pr_url, "base": target})
+        elif state == "MERGED":
             raw_commit = payload.get("mergeCommit")
             merge_commit = cast(dict[str, Any], raw_commit) if isinstance(raw_commit, dict) else {}
             sha = str(merge_commit.get("oid") or row["pr_sha"] or "").strip()
@@ -231,6 +242,7 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
         "open": still_open,
         "closed": closed,
         "errors": errors,
+        "merged_elsewhere": elsewhere,
     }
 
 

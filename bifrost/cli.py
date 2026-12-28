@@ -324,6 +324,7 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
                 f"run `bifrost pr open {args.phase}` instead",
                 code="MERGE_STRATEGY_IS_PR",
             )
+        merge.check_parent(con, f, r)  # refuse before asking the owner
         owner.confirm_merge(
             con, repo, args.phase, r["id"], interactive=_interactive_terminal(),
             confirm=owner.ask_terminal, system_user=_system_user(),
@@ -346,6 +347,7 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
                 f"{repo / config_module.FILE} resolves to {script.resolve()}, outside the "
                 "repository; use a script inside the repo or --script"
             )
+    merge.check_parent(con, f, r)  # the script merges by itself: refuse before running it
     msg = args.message or f"merge: UT {f['phase']} {f['title']}"
     # Nobody merges but the owner: any phase needs a person answering `y` at a terminal.
     _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
@@ -388,7 +390,7 @@ def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -
             system_user=_system_user(),
             action="opening the PR",
         )
-    log(f"pr open {args.phase}: pushing {f['branch']} -> {f['base_branch']}")
+    log(f"pr open {args.phase}: pushing {f['branch']} -> {core.pr_base(con, f)}")
     return pr.open_pr(
         con,
         repo,
