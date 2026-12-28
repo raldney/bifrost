@@ -336,7 +336,7 @@ def test_a_commit_made_by_a_check_changes_nothing_the_review_says(con, repo):
     git(wt, "rm", "-q", "tests/test_old.py")
     git(wt, "commit", "-q", "-m", "drop")
     before = git(wt, "rev-parse", "HEAD")
-    restore = "git revert -q --no-edit HEAD"
+    restore = "git revert --no-edit HEAD"
     result = ask(con, wt, review_gate=verify(restore))
     assert git(wt, "rev-parse", "HEAD") != before
     assert result["head_sha"] == before
