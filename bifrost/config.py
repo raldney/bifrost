@@ -5,6 +5,7 @@ and the file; it is never ignored silently.
 """
 
 import re
+import shlex
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -56,14 +57,29 @@ _FORBIDDEN_ALIASES = {"padrao": "pattern", "motivo": "reason"}
 _EMPTY_TOUCHES_VALUES = {"recusar": "refuse", "livre": "allow"}
 
 
+DEFAULT_TESTS_GLOB = (
+    "tests/**",
+    "test/**",
+    "**/test_*",
+    "**/*_test.*",
+    "**/*.test.*",
+    "**/*.spec.*",
+)
+
+
 @dataclass(frozen=True)
 class ReviewGate:
     """Quality gate run by `request_review` over the files the phase changed (`[review_gate]`)."""
 
-    commands: tuple[str, ...]  # each one must contain {files}
+    commands: tuple[str, ...] = ()  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
     extensions: tuple[str, ...] = (".py",)
     timeout_s: int = 300
+    # run as they are on every request (the test suite): bifrost keeps command, exit code and the
+    # tail of the output with the review, so "the tests pass" is not the author's word
+    verify: tuple[str, ...] = ()
+    # a deleted file that matches one of these is reported to the reviewer as a removed test
+    tests_glob: tuple[str, ...] = DEFAULT_TESTS_GLOB
 
 
 @dataclass(frozen=True)
@@ -125,6 +141,9 @@ class Config:
     # `[phase_env]`: extra variables `start_phase` hands to the agent; `{agent}` is its id
     phase_env: dict[str, str] = field(default_factory=dict[str, str])
 
+    max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
+    max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
+
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
         only has the old default (`_comum.md`) keeps using it."""
@@ -154,6 +173,12 @@ def _integer(key: str, value: Any) -> int:
     return value
 
 
+def _count(key: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"'{key}' must be an integer >= 0 (0 = off), got {value!r}")
+    return value
+
+
 def _text(key: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"'{key}' must be a non-empty string, got {value!r}")
@@ -173,6 +198,25 @@ def _items(key: str, value: Any) -> list[str]:
     if any(not x.strip() for x in items):
         raise ValueError(f"'{key}' does not accept an empty or whitespace-only item, got {value!r}")
     return items
+
+
+def command_list(key: str, value: Any) -> tuple[str, ...]:
+    """Commands run exactly as written (`[review_gate].verify`, a unit's `checks`): a list of
+    non-blank, well quoted strings. `{files}` is refused: nothing would replace it."""
+    if isinstance(value, tuple):
+        value = list(cast("tuple[Any, ...]", value))
+    commands = _items_tuple(key, value)
+    for c in commands:
+        if FILES_PLACEHOLDER in c or _LEGACY_FILES_PLACEHOLDER in c:
+            raise ValueError(
+                f"'{key}': {c!r} runs as written and takes no {FILES_PLACEHOLDER}; "
+                "a command over the changed files goes in `[review_gate].commands`"
+            )
+        try:
+            shlex.split(c)
+        except ValueError as e:
+            raise ValueError(f"'{key}': {c!r} is not a valid command ({e})") from e
+    return commands
 
 
 def _relative_path(key: str, value: Any) -> Path:
@@ -229,12 +273,14 @@ def _item_set(key: str, value: Any) -> frozenset[str]:
 
 def _review_gate(key: str, value: Any) -> ReviewGate:
     table = _table(key, value)
-    unknown_keys = sorted(set(table) - {"commands", "cwd", "extensions", "timeout_s"})
+    valid = {"commands", "cwd", "extensions", "timeout_s", "verify", "tests_glob"}
+    unknown_keys = sorted(set(table) - valid)
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
-    raw_commands = _items_tuple(f"{key}.commands", table.get("commands"))
-    if not raw_commands:
-        raise ValueError(f"'{key}.commands' must have at least one command")
+    raw_commands = _items_tuple(f"{key}.commands", table.get("commands", []))
+    verify = command_list(f"{key}.verify", table.get("verify", []))
+    if not raw_commands and not verify:
+        raise ValueError(f"'{key}' needs at least one command in `commands` or `verify`")
     commands = tuple(c.replace(_LEGACY_FILES_PLACEHOLDER, FILES_PLACEHOLDER) for c in raw_commands)
     for c in commands:
         if FILES_PLACEHOLDER not in c:
@@ -242,7 +288,15 @@ def _review_gate(key: str, value: Any) -> ReviewGate:
     cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
     ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
     timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
-    return ReviewGate(commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout)
+    globs = table.get("tests_glob", list(DEFAULT_TESTS_GLOB))
+    return ReviewGate(
+        commands=commands,
+        cwd=cwd,
+        extensions=ext,
+        timeout_s=timeout,
+        verify=verify,
+        tests_glob=_items_tuple(f"{key}.tests_glob", globs),
+    )
 
 
 def _merge_strategy(key: str, value: Any) -> str:
@@ -384,6 +438,8 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "sync": _sync,
     "docs": _docs,
     "phase_env": _phase_env,
+    "max_changed_files": _count,
+    "max_changed_lines": _count,
 }
 
 

@@ -670,14 +670,16 @@ def _register_admin(server: MCPServer) -> None:
         lane: str | None = None,
         touches: list[str] | None = None,
         blocked_by: list[str] | None = None,
+        checks: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Registers or updates a phase and its dependencies. Does not change the phase's state."""
+        """Registers or updates a phase and its dependencies. Does not change the phase's state.
+        Every field is written: pass `checks` again when the phase has them."""
         with _state() as (con, _repo, _agent):
             core.upsert_phase(
                 con, id, plan=plan, phase=phase, slug=slug, title=title,
                 instructions=instructions, base_branch=base_branch, branch=branch,
                 plan_path=plan_path, priority=priority, critical=critical, lane=lane,
-                touches=touches or [], blocked_by=blocked_by or [],
+                touches=touches or [], blocked_by=blocked_by or [], checks=checks or [],
             )  # fmt: skip
             return {"phase": id}
 
