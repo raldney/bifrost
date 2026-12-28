@@ -24,21 +24,26 @@ CLI run from your worktree opens the **live** database and would migrate it with
 Run in the worktree, on the committed code, before `request_review`. All three must pass:
 
 ```bash
-uv run --with pytest-xdist python -m pytest -n auto -q
+uv run --all-extras --with pytest-xdist python -m pytest -n auto -q
 uv run --all-extras python -m pyright
-uv run ruff check bifrost tests
+uv run --all-extras ruff check bifrost tests
 ```
 
 `main` passed all three on 2026-12-28 (1812 passed, 5 skipped). Paste the commands and the counts you saw into `tests`.
+They do not depend on each other and can run at the same time.
+
+- `--all-extras` is required: a new worktree has no `mcp` or `textual`, and the test run fails on import without them.
+- A failed snapshot test leaves `snapshot_report.html` in the worktree. Delete it, or `request_review` refuses the dirty
+  tree.
 
 ## 4. Code
 - **Red test first.** See it fail for the right reason, then write the code. Cover refusal, concurrency and interruption,
-  not only the happy path.
+  not only the happy path. Units that deliver only documents or measurements (factory-4a, factory-7) have no red test.
 - The core uses the standard library only. No new dependency in `pyproject.toml`.
 - Keep `bifrost/core.py` free of LLM calls and of imports from `mcp` and `bifrost.brain`.
 - Limits come from `pyproject.toml` (complexity 10, 8 arguments, strict pyright). Fix the code; do not add a `noqa`.
 - Schema changes only add columns, through `_migrate`. Opening an old database twice gives the same result, and the
-  panel still reads a database that was not migrated.
+  panel still reads a database that was not migrated. Only factory-0c also repairs stored values, as its unit says.
 - Errors are `BifrostError` with a stable `code`. Existing codes, JSON keys and tool names are a contract: add, do not
   rename.
 - Code, comments and documents are in English.
