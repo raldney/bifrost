@@ -55,7 +55,7 @@ class _Tail:
             if not chunk:
                 self.closed = True
             self._data += chunk
-            del self._data[: -self._limit]
+            del self._data[: max(0, len(self._data) - self._limit)]
 
     def flush(self) -> None:
         """What is left in the pipe. Bounded: a process outside the group may keep it open."""

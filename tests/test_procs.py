@@ -209,3 +209,24 @@ def test_keyboard_interrupt_kills_the_group(tmp_path: Path, interrupts: int) -> 
         assert_gone(leader_pid, child_pid)
     finally:
         runner.kill()
+
+
+def test_timeout_asks_with_sigterm_and_lets_the_command_clean_up(tmp_path: Path) -> None:
+    ready, cleaned = tmp_path / "ready", tmp_path / "cleaned"
+    script = 'trap \'echo bye > "$2"; exit 0\' TERM; echo > "$1"; while :; do sleep 0.05; done'
+    started = time.monotonic()
+
+    result = procs.run(
+        ["sh", "-c", script, "sh", str(ready), str(cleaned)], cwd=tmp_path, timeout=2, grace=20
+    )
+
+    assert result.ended == "timed_out"
+    assert ready.is_file()
+    assert cleaned.read_text() == "bye\n"
+    assert time.monotonic() - started < 15  # it left the grace period as soon as the group did
+
+
+def test_zero_limit_keeps_no_output(tmp_path: Path) -> None:
+    result = procs.run(["echo", "hello"], cwd=tmp_path, timeout=10, limit=0)
+
+    assert (result.ended, result.output) == ("finished", "")
