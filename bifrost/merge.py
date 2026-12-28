@@ -174,9 +174,11 @@ def _checks(repo: Path, cfg: Config, branch: str) -> None:
             f"no worktree has {branch} checked out to run the checks", code="MERGE_NO_WORKTREE"
         )
     for cmd in cfg.merge.checks:
-        res = _run_command(cmd, wt / cfg.merge.cwd)
+        ran = _execute(cmd, wt / cfg.merge.cwd)
+        res = _completed(cmd, ran)
         if res.returncode != 0:
-            raise _failure("MERGE_CHECK_FAILED", cmd, res, wt / cfg.merge.cwd)
+            code = "MERGE_CHECK_FAILED" if ran.ended == "finished" else "MERGE_CHECK_ERROR"
+            raise _failure(code, cmd, res, wt / cfg.merge.cwd)
 
 
 def merge_phase(
@@ -234,6 +236,7 @@ def _return_failing(
     item: tuple[sqlite3.Row, sqlite3.Row],
     failure: tuple[str, subprocess.CompletedProcess[str]],
     merged_with: str,
+    reason: str,
 ) -> int:
     """Hands the phase whose arrival breaks `[merge].checks` back to its author."""
     f, r = item
@@ -247,7 +250,7 @@ def _return_failing(
     }  # fmt: skip
     return core.return_to_author(
         con, f["id"], r["id"], [finding],
-        f"$ {cmd}  (exit {res.returncode})\n{tail}", reason="batch_check_failed",
+        f"$ {cmd}  (exit {res.returncode})\n{tail}", reason=reason,
     )  # fmt: skip
 
 
@@ -270,7 +273,8 @@ def _refuse_merged(
             f"{error}",
             code=error.code,
         )
-    review = _return_failing(con, item, failure, f"into {f['base_branch']}")
+    merged_with = f"into {f['base_branch']}"
+    review = _return_failing(con, item, failure, merged_with, "merge_check_failed")
     error = _failure("MERGE_CHECK_FAILED", failure[0], failure[1], cwd)
     raise BifrostError(f"{error}{_returned(r, review)}", code=error.code)
 
@@ -406,10 +410,22 @@ def _changed(checkout: Path) -> list[str]:
 
 
 def _back_to(checkout: Path, start: str) -> None:
-    """Undoes this run's merges: the checkout goes back to `start`. The checkout was clean when
-    the batch began, so a tracked file changed since is somebody's edit (without
-    `[merge].worktree` this is the owner's own repository) or something a check wrote: it is
-    not thrown away. The batch stops, with the merges undone around those changes."""
+    """Undoes this run's merges: the checkout goes back to `start`. The checkout was clean then,
+    so a tracked file changed since is somebody's edit (without `[merge].worktree` this is the
+    owner's own repository) or something a check wrote: it is not thrown away, and the run stops
+    with the merges undone around those changes. Every merge a run makes is `--no-ff`, so a
+    plain commit on top of `start` is somebody else's too: then nothing is reset at all."""
+    theirs = core._git(
+        checkout, "rev-list", "--first-parent", "--no-merges", "--abbrev-commit",
+        f"{start}..HEAD", check=False,
+    ).stdout.split()  # fmt: skip
+    if theirs:
+        raise BifrostError(
+            f"commits this run did not make are in {checkout} ({', '.join(theirs[:5])}); nothing "
+            f"was reset: this run's merges are still local and NOT pushed. Save those commits, "
+            f"then go back to {start[:8]}",
+            code="MERGE_DIRTY",
+        )
     changed = _changed(checkout)
     if not changed:
         core._git(checkout, "reset", "-q", "--hard", start)
@@ -418,13 +434,13 @@ def _back_to(checkout: Path, start: str) -> None:
     # file the undone merges touched, and then the checkout is left exactly as it is
     kept = core._git(checkout, "reset", "-q", "--keep", start, check=False).returncode == 0
     state = (
-        f"the batch's local merges were undone and the changes kept (HEAD is back at {start[:8]})"
+        f"this run's local merges were undone and the changes kept (HEAD is back at {start[:8]})"
         if kept
-        else f"nothing was touched: the batch's merges are still local and NOT pushed; undo "
+        else f"nothing was touched: this run's merges are still local and NOT pushed; undo "
         f"them with `git reset --keep {start[:8]}` once the changes are saved"
     )
     raise BifrostError(
-        f"the integration checkout {checkout} got uncommitted changes while the batch ran "
+        f"the integration checkout {checkout} got uncommitted changes while the merge ran "
         f"({', '.join(changed[:5])}{', ...' if len(changed) > 5 else ''}); {state}. Commit or "
         "stash them (or give the merge its own checkout with `[merge].worktree`) and run again",
         code="MERGE_DIRTY",
@@ -578,7 +594,9 @@ def _settle(
             base_checked = True
         f, r = _culprit(checkout, cfg, start, items)
         cmd, _ = failure
-        review = _return_failing(con, (f, r), failure, "with the others approved")
+        review = _return_failing(
+            con, (f, r), failure, "with the others approved", "batch_check_failed"
+        )  # fmt: skip
         returned.append({"phase": f["id"], "reason": f"`{cmd}` failed", "review": review})
         items = _without(items, f["id"], skipped)
     return items

@@ -325,3 +325,48 @@ def test_an_interrupt_in_the_middle_of_a_conflicting_merge_aborts_it(
         run(con, repo, cfg(checkout, counted(tmp_path)))
     monkeypatch.undo()
     assert git(checkout, "status", "--porcelain") == "" and at_origin(checkout)
+
+
+# a check that commits by hand, followed by whatever stops the run before HEAD is compared
+COMMITS = (
+    "import subprocess\nopen('mine.txt','w').write('x')\n"
+    "subprocess.run(['git','add','mine.txt'])\n"
+    "subprocess.run(['git','commit','-qm','by hand'])\n"
+)
+
+
+@both_ways
+def test_a_commit_survives_when_a_later_check_cannot_run(built, repo, tmp_path, run):
+    con, _, _, checkout, _ = built
+    before = git(checkout, "rev-parse", "origin/staging")
+    config = cfg(checkout, script(tmp_path, "c.py", COMMITS), "bifrost-no-such-binary")
+    with pytest.raises(BifrostError, match=r"NOT pushed") as e:
+        run(con, repo, config)
+    assert e.value.code == "MERGE_CHECK_ERROR"
+    assert (checkout / "mine.txt").exists() and "by hand" in git(checkout, "log", "--format=%s")
+    assert status(con) == "APPROVED"
+    assert git(repo, "ls-remote", "origin", "staging").split()[0] == before
+
+
+@both_ways
+def test_a_commit_survives_an_interrupt_during_the_checks(
+    built, repo, tmp_path, monkeypatch, run
+):
+    con, _, _, checkout, _ = built
+
+    def commit_then_interrupt(_checkout, _cfg):
+        commit_file(checkout, "mine.txt", "x\n", "by hand")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(merge, "_combined_failure", commit_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run(con, repo, cfg(checkout, counted(tmp_path)))
+    assert (checkout / "mine.txt").exists() and status(con) == "APPROVED"
+
+
+def test_a_pr_check_that_cannot_run_is_an_error_not_a_failure(built, repo):
+    con, _, _, checkout, _ = built
+    branch = con.execute("SELECT branch FROM phases").fetchone()[0]
+    with pytest.raises(BifrostError) as e:
+        merge._checks(repo, cfg(checkout, "bifrost-no-such-binary"), branch)
+    assert e.value.code == "MERGE_CHECK_ERROR"
