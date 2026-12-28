@@ -313,6 +313,19 @@ def test_batch_returns_the_phase_that_breaks_the_result_with_the_output(con, rep
     assert not (repo / "b.txt").exists() and (repo / "c.txt").exists()
 
 
+def test_a_phase_returned_before_a_refused_push_is_not_merged_or_returned_again(
+    con, repo, tmp_path
+):
+    three_approved(con, repo, ("x\n", "QUEBRA\n", "x\n"))
+    mark = tmp_path / "refused"
+    hook = repo.parent / "origem.git" / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\n[ -e {mark} ] && exit 0\ntouch {mark}\nexit 1\n")
+    hook.chmod(0o755)
+    r = merge_batch(con, repo, checks(tmp_path, QUEBRA), list("abc"))
+    assert [x["phase"] for x in r["returned"]] == ["b"] and r["merged"] == ["a", "c"]
+    assert statuses(con) == ["MERGED", "CHANGES_REQUESTED", "MERGED"]
+
+
 def test_batch_does_not_blame_a_phase_for_a_base_that_already_fails(con, repo, tmp_path):
     three_approved(con, repo)
     before = git(repo, "rev-parse", "HEAD")

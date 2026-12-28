@@ -285,6 +285,7 @@ def test_a_local_commit_survives_a_refused_push(built, repo, tmp_path):
         single(con, repo, cfg(checkout, counted(tmp_path)))
     assert e.value.code == "MERGE_PUSH_FAILED"
     assert (checkout / "mine.txt").exists() and status(con) == "APPROVED"
+    assert (tmp_path / "runs").read_text() == "x"  # no point checking what cannot be pushed
 
 
 # ── interrupted ──────────────────────────────────────────────────────────────────────────────
