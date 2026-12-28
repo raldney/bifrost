@@ -240,3 +240,64 @@ def test_a_settings_file_renamed_and_loosened_reports_both(repo):
         ("ruff.toml", 0, "removed", "renamed to .ruff.toml"),
         (".ruff.toml", 21, "added", "preview = false"),
     ]
+
+
+def two_tests(first: str, second: str) -> str:
+    return f"def test_a():\n{first}    pass\n\n\ndef test_b():\n{second}    pass\n"
+
+
+@pytest.mark.parametrize("call", ["pytest.skip('x')", "self.skipTest('x')", "raise SkipTest"])
+def test_a_body_skip_that_jumps_to_another_test_is_reported(repo, call):
+    line = f"    {call}\n"
+    text = change(repo, "t.py", two_tests(line, ""), two_tests("", line))
+    assert [s[:2] for s in skips(text)] == [("t.py", 6)]
+
+
+def test_a_multiline_decorator_that_jumps_to_another_test_is_reported(repo):
+    mark = "@pytest.mark.skipif(\n    COND,\n    reason='r',\n)\n"
+    plain_a, plain_b = "def test_a():\n    pass\n", "def test_b():\n    pass\n"
+    before = f"{mark}{plain_a}\n\n{plain_b}"
+    after = f"{plain_a}\n\n{mark}{plain_b}"
+    assert [s[2] for s in skips(change(repo, "t.py", before, after))] == ["mark.skipif"]
+
+
+def test_a_js_skip_with_the_title_on_the_next_line_is_told_apart(repo):
+    before = "it.skip(\n  'a', f)\nit(\n  'b', f)\n"
+    after = "it(\n  'a', f)\nit.skip(\n  'b', f)\n"
+    assert [s[2] for s in skips(change(repo, "a.test.js", before, after))] == ["it.skip"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "@pytest.mark.skip(reason='{}')",
+        "@unittest.skip(reason='{}')",
+        "@pytest.mark.skipif(x, reason='{}')",
+        "@pytest.mark.skip('{}')",
+    ],
+)
+def test_a_new_reason_on_an_existing_skip_is_not_reported(repo, line):
+    before = f"{line.format('a')}\ndef test_a():\n    pass\n"
+    after = f"{line.format('b')}\ndef test_a():\n    pass\n"
+    assert skips(change(repo, "t.py", before, after)) == []
+
+
+def test_another_module_in_importorskip_is_reported(repo):
+    before = "yaml = pytest.importorskip('yaml')\n"
+    assert len(skips(change(repo, "t.py", before, before.replace("('yaml", "('toml")))) == 1
+
+
+def test_a_file_renamed_into_a_settings_name_is_reported(repo):
+    commit_file(repo, "ruff.toml.off", "line-length = 200\n")
+    git(repo, "mv", "ruff.toml.off", "ruff.toml")
+    git(repo, "commit", "-q", "-m", "on")
+    assert settings(diff(repo)) == [("ruff.toml", 0, "added", "renamed from ruff.toml.off")]
+
+
+def test_a_lowered_coverage_threshold_in_package_json_is_reported(repo):
+    before = '{\n  "coverageThreshold": {\n    "branches": 80\n  }\n}\n'
+    text = change(repo, "package.json", before, before.replace("80", "10"))
+    assert [s[2:] for s in settings(text)] == [
+        ("removed", '"branches": 80'),
+        ("added", '"branches": 10'),
+    ]

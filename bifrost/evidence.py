@@ -10,7 +10,10 @@ Limits, on purpose:
   inside a multi-line string, so a marker written in one may be reported;
 - in `pyproject.toml`, `setup.cfg`, `tox.ini` and `package.json`, a section header outside the
   hunk is unknown: only well-known keys count then, and an item of a list whose key is also
-  outside the hunk is missed;
+  outside the hunk is missed. The same goes for a `package.json` rule nested under
+  `eslintConfig` or `jest`: its own key decides;
+- a condition changed on its own line inside a multi-line `skipif(` is not seen;
+- a skipped test moved to another file is reported as added;
 - inline suppressions (`# noqa`, `# type: ignore`, `eslint-disable`) are not looked for.
 """
 
@@ -157,18 +160,38 @@ _LANGUAGES = {
 }
 
 
-def _decorated(lines: list[_Line], i: int) -> str:
-    """For a decorator, the line it decorates: it tells a moved test from a skip that jumped to
+_DEFINITION = re.compile(r"(?:async\s+)?def\s|class\s")
+_CONDITIONAL = re.compile(r"skipif|skipIf|skipUnless|xfail|importorskip")
+_REASON = re.compile(r""",?\s*\breason\s*=\s*(?:"[^"]*"|'[^']*')""")
+
+
+def _target(lines: list[_Line], i: int, python: bool, hunk: int) -> str:
+    """What the marker at `i` applies to: it tells a moved test from a skip that jumped to
     another one."""
-    if not lines[i].text.lstrip().startswith("@"):
-        return ""
+    text = lines[i].text.strip()
     after = (x.text.strip() for x in lines[i + 1 :])
-    return next((x for x in after if x and not x.startswith("@")), "")
+    if text.startswith("@"):
+        if python:
+            return next((x for x in after if _DEFINITION.match(x)), "")
+        return next((x for x in after if x and not x.startswith("@")), "")
+    if python:  # a call in a body: the function around it
+        before = (x.text.strip() for x in reversed(lines[:i]))
+        return next((x for x in before if _DEFINITION.match(x)), f"hunk {hunk}")
+    return next(after, "") if text.endswith("(") else ""  # the title is on the next line
+
+
+def _identity(text: str, kind: str, python: bool) -> str:
+    """What has to match for two markers to be the same one. In Python the reason is not part of
+    it: an unconditional skip is its kind, a conditional one its line without `reason=`."""
+    if not python:
+        return text
+    return _REASON.sub("", text) if _CONDITIONAL.search(kind) else kind
 
 
 def _marked(file: _File, language: _Language, side: str) -> Iterator[tuple[str, str, _Line]]:
-    """The markers on `side`, each with what identifies it (its line and what it decorates)."""
-    for hunk in file.hunks:
+    """The markers on `side`, each with what identifies it."""
+    python = language is _LANGUAGES[".py"]
+    for number, hunk in enumerate(file.hunks):
         lines = [x for x in hunk if x.side in (side, "context")]
         for i, line in enumerate(lines):
             if line.side != side:
@@ -176,8 +199,9 @@ def _marked(file: _File, language: _Language, side: str) -> Iterator[tuple[str, 
             code = language.blank.sub("", line.text)
             found = next((m for p in language.markers if (m := p.search(code))), None)
             if found:
-                key = f"{line.text.strip()}\n{_decorated(lines, i)}"
-                yield key, found[0].strip(), line
+                kind = found[0].strip()
+                identity = _identity(line.text.strip(), kind, python)
+                yield f"{identity}\n{_target(lines, i, python, number)}", kind, line
 
 
 def _added_skips(file: _File) -> Iterator[dict[str, Any]]:
@@ -214,7 +238,7 @@ _CHECK_KEY = re.compile(
 )
 _JSON_KEY = re.compile(
     r"(?:test|lint|type-?check|coverage)(?::[\w-]+)?|jest|vitest|eslintConfig|eslintIgnore"
-    r"|testMatch|testPathIgnorePatterns|coverageThreshold"
+    r"|testMatch|testPathIgnorePatterns|coverageThreshold|branches|functions|lines|statements"
 )
 _VERSION = re.compile(r":\s*\"(?:workspace:|npm:)?[\^~<>=v ]*\d")  # a dependency, not a setting
 
@@ -263,12 +287,17 @@ def _shared_changes(file: _File, name: str, side: str) -> Iterator[dict[str, Any
 
 
 def _gone(file: _File) -> dict[str, Any] | None:
-    """A dedicated settings file that left its place."""
-    old = file.old
-    if not old or not _is_dedicated(old) or (file.new and not file.renamed):
+    """A dedicated settings file that left its place, or a file that became one."""
+    old, new = file.old, file.new
+    if not old or (new and not file.renamed):
         return None
-    said = f"renamed to {file.new}" if file.new else "deleted"
-    return {"file": old, "line": 0, "kind": "file", "text": said, "side": "removed"}
+    if _is_dedicated(old):
+        said = f"renamed to {new}" if new else "deleted"
+        return {"file": old, "line": 0, "kind": "file", "text": said, "side": "removed"}
+    if new and _is_dedicated(new):  # a settings file switched on by its new name
+        said = f"renamed from {old}"
+        return {"file": new, "line": 0, "kind": "file", "text": said, "side": "added"}
+    return None
 
 
 def _changed_lines(file: _File) -> list[dict[str, Any]]:
