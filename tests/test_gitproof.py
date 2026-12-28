@@ -127,7 +127,7 @@ def test_head_merged_again_after_a_revert_is_proven_by_the_live_merge(
     git(repo, "revert", "-m", "1", "--no-edit", first)
     git(repo, "checkout", "-q", "-b", "again", f"{first}^1")
     # later than the first one, so only the revert can rule the first one out
-    monkeypatch.setenv("GIT_COMMITTER_DATE", "2100-01-01T00:00:00Z")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2090-01-01T00:00:00Z")
     second = merge(repo, reviewed, "second try")
     git(repo, "checkout", "-q", "main")
     merge(repo, "again", "bring the second try in")
