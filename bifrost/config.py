@@ -29,6 +29,7 @@ FILES_PLACEHOLDER = "{files}"
 AGENT_PLACEHOLDER = "{agent}"
 DEFAULT_COMMON_RULES = Path("_common.md")
 _LEGACY_COMMON_RULES = Path("_comum.md")  # the default before the English rename
+_SLOT = re.compile(r"\{slot(?:\+(\d+))?\}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _LEGACY_FILES_PLACEHOLDER = "{arquivos}"
 
@@ -138,11 +139,14 @@ class Config:
     )  # `[specs]` table, read by specs.py
     sync: SyncCfg | None = None  # absent = the feature is off
     docs: DocsCfg = DocsCfg()
-    # `[phase_env]`: extra variables `start_phase` hands to the agent; `{agent}` is its id
+    # `[phase_env]`: extra variables `start_phase` hands to the agent; `{agent}` is its id,
+    # `{phase}` the phase and `{slot}` / `{slot+N}` a small number no other running phase has
     phase_env: dict[str, str] = field(default_factory=dict[str, str])
 
     max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
     max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
+    review_other_family: bool = False  # the reviewer must be of another agent family
+    stalled_after_minutes: int = 120  # a phase in progress with no commit this long is stalled
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -153,9 +157,14 @@ class Config:
             return legacy
         return path
 
-    def phase_environment(self, agent: str) -> dict[str, str]:
-        """`[phase_env]` with `{agent}` replaced by the agent's id."""
-        return {k: v.replace(AGENT_PLACEHOLDER, agent) for k, v in self.phase_env.items()}
+    def phase_environment(self, agent: str, phase: str = "", slot: int = 0) -> dict[str, str]:
+        """`[phase_env]` with `{agent}`, `{phase}` and `{slot}` / `{slot+N}` filled in."""
+
+        def fill(text: str) -> str:
+            text = text.replace(AGENT_PLACEHOLDER, agent).replace("{phase}", phase)
+            return _SLOT.sub(lambda m: str(slot + int(m.group(1) or 0)), text)
+
+        return {k: fill(v) for k, v in self.phase_env.items()}
 
     def is_critical(self, file: str) -> bool:
         """`critical_paths`: an item ending in "/" matches everything under the directory; the
@@ -176,6 +185,12 @@ def _integer(key: str, value: Any) -> int:
 def _count(key: str, value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"'{key}' must be an integer >= 0 (0 = off), got {value!r}")
+    return value
+
+
+def _flag(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'{key}' must be true or false, got {value!r}")
     return value
 
 
@@ -440,6 +455,8 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "phase_env": _phase_env,
     "max_changed_files": _count,
     "max_changed_lines": _count,
+    "review_other_family": _flag,
+    "stalled_after_minutes": _integer,
 }
 
 
@@ -535,6 +552,15 @@ def legacy_keys(repo: Path) -> list[tuple[str, str]]:
         return _normalize(_read_toml(file))[1]
     except BifrostError, ValueError, OSError:
         return []
+
+
+def load_or_default(repo: Path) -> Config:
+    """`load`, with the defaults in place of a config that cannot be read. For read-only views
+    that must keep working while the owner fixes the file (the error shows where it is used)."""
+    try:
+        return load(repo)
+    except BifrostError:
+        return Config()
 
 
 def load(repo: Path) -> Config:

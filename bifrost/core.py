@@ -198,6 +198,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN pr_sha TEXT")
     if "stacked_on" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN stacked_on TEXT")
+    if "slot" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
     _drop_legacy_indexes(con)
     _index_one_open(con)
 
@@ -631,7 +633,8 @@ def start_phase(
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
     (not from the repository's default branch). Returns the agent's isolation variables."""
     now = _now(now)
-    limit = _cfg(config).max_agents
+    cfg = _cfg(config)
+    limit = cfg.max_agents
     with transaction(con):
         f = _phase(con, phase_id)
         st = phase_status(con, phase_id, now)
@@ -646,8 +649,10 @@ def start_phase(
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
         previous = (
             f["started"], f["claimed_by"], f["lease_until"], f["worktree"],
-            f["base_branch"], f["stacked_on"],
+            f["base_branch"], f["stacked_on"], f["slot"],
         )  # fmt: skip
+        handover = _handover(con, f, agent)
+        slot = _free_slot(con, f)
         pr_deps = _pr_open_blockers(con, phase_id, now)
         stacked_on = f["stacked_on"]
         effective_base = f["base_branch"]
@@ -656,9 +661,9 @@ def start_phase(
             effective_base = parent["branch"]
             stacked_on = parent["id"]
         con.execute(
-            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, base_branch=?, stacked_on=?"
-            " WHERE id=?",
-            (agent, now + PHASE_LEASE_S, effective_base, stacked_on, phase_id),
+            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, base_branch=?, stacked_on=?,"
+            " slot=? WHERE id=?",
+            (agent, now + PHASE_LEASE_S, effective_base, stacked_on, slot, phase_id),
         )
         f = _phase(con, phase_id)
     try:
@@ -668,7 +673,7 @@ def start_phase(
         # agent slot are not stuck until the claim expires
         con.execute(
             "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?,"
-            " base_branch=?, stacked_on=? WHERE id=? AND claimed_by=?",
+            " base_branch=?, stacked_on=?, slot=? WHERE id=? AND claimed_by=?",
             (*previous, phase_id, agent),
         )
         raise
@@ -686,13 +691,65 @@ def start_phase(
         "touches": json.loads(f["touches"]),
         "plan_path": f["plan_path"],
         "instructions": f["instructions"],
-        "env": {"BIFROST_AGENT": agent, **_cfg(config).phase_environment(agent)},
+        "env": {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, phase_id, slot)},
     }
+    if handover is not None:
+        output["handover"] = handover
     if f["stacked_on"]:
         output["stacked_on"] = f["stacked_on"]
     if warning:
         output["warning"] = warning
     return output
+
+
+def _free_slot(con: sqlite3.Connection, f: sqlite3.Row) -> int:
+    """The lowest number (from 1) no other running phase holds: what `{slot}` in `[phase_env]`
+    becomes, so each worktree gets its own port or database name. A phase keeps its number while
+    nobody else took it. Call it inside the transaction that stores the number."""
+    taken = {
+        r["slot"]
+        for r in con.execute(
+            "SELECT slot FROM phases WHERE started=1 AND merged_sha IS NULL AND dropped_at IS NULL"
+            " AND slot IS NOT NULL AND id<>?",
+            (f["id"],),
+        )
+    }
+    if f["slot"] is not None and f["slot"] not in taken:
+        return int(f["slot"])
+    return next(n for n in range(1, len(taken) + 2) if n not in taken)
+
+
+def _ensure_slot(con: sqlite3.Connection, phase_id: str) -> int:
+    """The phase's slot, given now to one that has none: started before slots existed, or
+    restored from the state mirror."""
+    with transaction(con):
+        f = _phase(con, phase_id)
+        if f["slot"] is not None:
+            return int(f["slot"])
+        slot = _free_slot(con, f)
+        con.execute("UPDATE phases SET slot=? WHERE id=?", (slot, phase_id))
+    return slot
+
+
+def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, Any] | None:
+    """What the agent taking a phase over needs from whoever held it before: who it was, how many
+    rounds the phase went through and the last verdict with its findings. None on a first start."""
+    if not f["started"] or f["claimed_by"] in (None, agent):
+        return None
+    reviews = con.execute(
+        "SELECT * FROM reviews WHERE phase_id=? AND verdict IS NOT NULL AND verdict<>'superseded'"
+        " ORDER BY id",
+        (f["id"],),
+    ).fetchall()
+    trail: dict[str, Any] = {"previous_agent": f["claimed_by"], "reviews": len(reviews)}
+    if reviews:
+        last = reviews[-1]
+        trail["last_review"] = {
+            "review": last["id"], "verdict": last["verdict"], "reviewer": last["claimed_by"],
+            "summary": last["summary"], "notes": last["notes"] or "",
+            "findings": _read_findings(last["findings"]),
+        }  # fmt: skip
+    return trail
 
 
 def _prepare_worktree(repo: Path, f: sqlite3.Row, fetch: bool) -> tuple[Path, bool, str | None]:
@@ -885,7 +942,9 @@ def _removed_tests(cwd: Path, ref: str, head: str, globs: tuple[str, ...]) -> li
     return removed
 
 
-def _evidence(cwd: Path, ref: str, head: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any]:
+def _evidence(
+    cwd: Path, ref: str, head: str, f: sqlite3.Row, cfg: Config, slot: int
+) -> dict[str, Any]:
     """What bifrost itself saw of this request, kept with the review: the checks it ran
     (`[review_gate].verify`, then the phase's own `checks`) and the test files the branch took
     away. A deleted test makes the suite pass just like a fixed bug does, so the reviewer is
@@ -895,7 +954,7 @@ def _evidence(cwd: Path, ref: str, head: str, f: sqlite3.Row, cfg: Config) -> di
     evidence: dict[str, Any] = {}
     if commands:
         agent = f["claimed_by"]
-        env = {"BIFROST_AGENT": agent, **cfg.phase_environment(agent)}
+        env = {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, f["id"], slot)}
         base = (cwd / gate.cwd).resolve()
         evidence["checks"] = _run_checks(base, commands, gate.timeout_s, env)
     removed = _removed_tests(cwd, ref, head, gate.tests_glob)
@@ -1019,7 +1078,7 @@ def request_review(
     _check_size(cwd, ref, head, files, cfg)
     if cfg.review_gate is not None:
         _run_gate(cwd, files, cfg.review_gate)
-    evidence = _evidence(cwd, ref, head, f, cfg)
+    evidence = _evidence(cwd, ref, head, f, cfg, _ensure_slot(con, f["id"]))
     critical = f["critical"] or any(cfg.is_critical(a) for a in files)
     stat = _git(cwd, "diff", "--shortstat", f"{ref}...{head}").stdout.strip()
     level = _CRITICAL if critical else "normal"
@@ -1066,10 +1125,37 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
     ]  # fmt: skip
 
 
+def claimable_reviews(
+    con: sqlite3.Connection,
+    agent: str | None = None,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
+) -> list[dict[str, Any]]:
+    """`list_pending` minus what `claim_review` would refuse `agent`: what a wait for reviews
+    wakes up for. Without an agent, every pending review."""
+    pending = list_pending(con, now)
+    if agent is None:
+        return pending
+    family = agent_family(agent) if _cfg(config).review_other_family else None
+
+    def may(author: str) -> bool:
+        return author != agent and (family is None or family != agent_family(author))
+
+    return [r for r in pending if may(r["implemented_by"])]
+
+
 def claim_review(
-    con: sqlite3.Connection, agent: str, review_id: int, now: float | None = None
+    con: sqlite3.Connection,
+    agent: str,
+    review_id: int,
+    now: float | None = None,
+    *,
+    config: Config | None = None,
 ) -> None:
-    """Claims the review atomically; refuses when the reviewer is the author."""
+    """Claims the review atomically; refuses when the reviewer is the author and, with
+    `review_other_family`, when both are of the same agent family (the same model reviewing
+    itself keeps the author's blind spots)."""
     now = _now(now)
     with transaction(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
@@ -1078,6 +1164,17 @@ def claim_review(
         if r["implemented_by"] == agent:
             raise BifrostError(
                 "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
+            )
+        family = agent_family(agent)
+        if (
+            _cfg(config).review_other_family
+            and family is not None
+            and family == agent_family(r["implemented_by"])
+        ):
+            raise BifrostError(
+                f"{agent} and the author {r['implemented_by']} are both '{family}': this "
+                "repository asks for a reviewer of another agent family (review_other_family)",
+                code="REVIEWER_SAME_FAMILY",
             )
         available = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < now
@@ -1321,17 +1418,43 @@ def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
         )
 
 
-def status(con: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
-    """Overview for the user (`bifrost status`)."""
+def _idle_minutes(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, now: float) -> int:
+    """Minutes since the phase last moved: its newest commit, or its start if that is later. The
+    heartbeat keeps a claim alive whatever the agent does, so the commits are what says whether
+    the work is going anywhere."""
+    started = con.execute(
+        "SELECT MAX(ts) FROM events WHERE kind='phase_started' AND ref=?", (f["id"],)
+    ).fetchone()[0]
+    r = _git(repo, "log", "-1", "--format=%ct", f"refs/heads/{f['branch']}", check=False)
+    commit = float(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip() else 0.0
+    last = max(started or 0.0, commit)
+    return int((now - last) // 60) if last else 0
+
+
+def status(
+    con: sqlite3.Connection,
+    now: float | None = None,
+    *,
+    repo: Path | None = None,
+    config: Config | None = None,
+) -> dict[str, Any]:
+    """Overview for the user (`bifrost status`). With `repo`, a phase in progress also says how
+    long it has gone without a commit (`idle_minutes`) and whether that reached
+    `stalled_after_minutes` (`stalled`)."""
     now = _now(now)
+    limit = _cfg(config).stalled_after_minutes
     phases: list[dict[str, Any]] = []
     for f in _phases(con):
+        st = phase_status(con, f["id"], now)
         item: dict[str, Any] = {
-            "id": f["id"], "status": phase_status(con, f["id"], now), "lane": f["lane"],
-            "agent": f["claimed_by"], "branch": f["branch"],
+            "id": f["id"], "status": st, "lane": f["lane"], "agent": f["claimed_by"],
+            "branch": f["branch"],
         }  # fmt: skip
         if f["pr_url"]:
             item["pr_url"] = f["pr_url"]
+        if st == "IN_PROGRESS" and repo is not None:
+            item["idle_minutes"] = _idle_minutes(con, repo, f, now)
+            item["stalled"] = item["idle_minutes"] >= limit
         phases.append(item)
     alive = [f for f in phases if f["status"] != "DROPPED"]  # dropped phases leave the total
     return {

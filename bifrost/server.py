@@ -438,9 +438,10 @@ def _register_implementer(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def status() -> Overview:
         """Overview: phases, derived status, lanes and agents."""
-        with _state() as (con, _repo, _agent):
+        with _state() as (con, repo, _agent):
             # core.status returns the keys of `Overview`; the core does not import pydantic
-            return cast(Overview, core.status(con))
+            cfg = config.load_or_default(repo)
+            return cast(Overview, core.status(con, repo=repo, config=cfg))
 
     @server.tool(annotations=_READ_ONLY)
     def agents() -> Online:
@@ -465,7 +466,7 @@ def _register_diagnostics(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def wait_for(what: WaitTarget, timeout_s: int = 20) -> Result:
         """Waits (up to `timeout_s`, at most 25) for `inbox` (a verdict for me), `queue` (new work
-        for me; the old name `fila` also works) or `reviews` (a pending review to review). Returns
+        for me; the old name `fila` also works) or `reviews` (a pending review I may claim). Returns
         {found, data}. If `found` is false, call again: the limit is short because the MCP client
         cuts long calls (30 s). Read-only; never renews a claim nor takes anything."""
         if what == "fila":  # the old name of `queue`
@@ -477,13 +478,15 @@ def _register_diagnostics(server: MCPServer) -> None:
         limit = time.time() + max(1, min(timeout_s, 25))
         with _state() as (con, repo, agent):
             cfg = config.load(repo) if what == "queue" else None
+            if what == "reviews":  # a broken config must not stop the wait: defaults apply
+                cfg = config.load_or_default(repo)
             while True:
                 if what == "inbox":
                     data: Any = core.inbox(con, agent, renew=False)
                 elif what == "queue":
                     data = core.ready_work(con, agent, renew=False, config=cfg)["queue"]
                 else:
-                    data = core.list_pending(con)
+                    data = core.claimable_reviews(con, agent, config=cfg)
                 if data or time.time() >= limit:
                     return {"found": bool(data), "data": data}
                 time.sleep(2)
@@ -501,8 +504,9 @@ def _register_read(server: MCPServer) -> None:
     @server.resource("bifrost://status", mime_type="application/json")
     def status_resource() -> str:
         """Overview: phases, derived status, lanes and agents."""
-        with _read_state() as (con, _repo, _agent):
-            return json.dumps(core.status(con), ensure_ascii=False)
+        with _read_state() as (con, repo, _agent):
+            overview = core.status(con, repo=repo, config=config.load_or_default(repo))
+            return json.dumps(overview, ensure_ascii=False)
 
     @server.resource("bifrost://queue", mime_type="application/json")
     def queue_resource() -> str:
@@ -631,9 +635,10 @@ def _register_reviewer(server: MCPServer) -> None:
 
     @server.tool(annotations=_WRITES)
     def claim_review(review_id: int) -> Claim:
-        """Claims the review atomically. Refused if the reviewer is the phase's author."""
-        with _state() as (con, _repo, agent):
-            core.claim_review(con, agent, review_id)
+        """Claims the review atomically. Refused if the reviewer is the phase's author (or of
+        the author's agent family, when the repository asks for another one)."""
+        with _state() as (con, repo, agent):
+            core.claim_review(con, agent, review_id, config=config.load(repo))
             return {"review": review_id, "claimed_by": agent}
 
     @server.tool(annotations=_annotate(open_world=True))  # merged: fetch

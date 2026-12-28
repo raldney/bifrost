@@ -89,7 +89,9 @@ class WritesMixin(LiveMixin):
             agent = values["agent"].strip()
             self._start_write(
                 "claim",
-                lambda: actions.claim(project.db, agent, review, opener=self._opener),
+                lambda: actions.claim(
+                    project.db, agent, review, repo=project.repo, opener=self._opener
+                ),
                 _CLAIM_TABS,
             )
 
