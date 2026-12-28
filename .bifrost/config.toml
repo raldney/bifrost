@@ -4,6 +4,9 @@ critical_paths = [
   "bifrost/server.py",
   "bifrost/core.py",
   "bifrost/guard.py",
+  "bifrost/merge.py",
+  "bifrost/owner.py",
+  "bifrost/factory_run.py",
 ]
 
 protected_branches = ["main", "master"]
