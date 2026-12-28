@@ -115,7 +115,7 @@ def open_pr(
     body: str = "",
     draft: bool | None = None,
 ) -> dict[str, Any]:
-    f, r = merge.prepare(con, repo, phase_id, for_pr=True)
+    f, r = merge.prepare(con, repo, phase_id)
     base, sha, branch = core.pr_base(con, f), r["head_sha"], f["branch"]
     merge._checks(repo, cfg, branch)
     _push_branch(repo, branch)

@@ -106,17 +106,16 @@ def check_parent(
     )
 
 
-def prepare(
-    con: sqlite3.Connection, repo: Path, phase_id: str, *, for_pr: bool = False
-) -> tuple[sqlite3.Row, sqlite3.Row]:
+def prepare(con: sqlite3.Connection, repo: Path, phase_id: str) -> tuple[sqlite3.Row, sqlite3.Row]:
     """Pre-flight (before asking the owner): returns (phase, approved review); refuses if the
-    branch's HEAD is not the approved sha, or the phase it stacks on holds it back."""
+    branch's HEAD is not the approved sha, or the phase it stacks on holds it back. It serves
+    both the merge and the PR, so it applies the PR's rule: `merge_phase` adds the stricter one."""
     f = con.execute("SELECT * FROM phases WHERE id=?", (phase_id,)).fetchone()
     r = con.execute(
         "SELECT * FROM reviews WHERE phase_id=? AND verdict='approved' ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
-    check_parent(con, f, r, for_pr=for_pr)
+    check_parent(con, f, r, for_pr=True)
     head = _branch_head(repo, f["branch"])
     if head != r["head_sha"]:
         raise BifrostError(
@@ -145,6 +144,7 @@ def merge_phase(
     con: sqlite3.Connection, repo: Path, cfg: Config, phase_id: str, *, message: str = ""
 ) -> dict[str, Any]:
     f, r = prepare(con, repo, phase_id)
+    check_parent(con, f, r)
     base, sha, branch = f["base_branch"], r["head_sha"], f["branch"]
     _checks(repo, cfg, branch)
     integration_checkout = _integration(repo, cfg, base)

@@ -241,6 +241,7 @@ def merge(
             res = pr.open_pr(con, repo, cfg, phase)
             log(f"PR open: {res['pr_url']}")
             return Done(f"PR opened for {phase}: {res['pr_url']}", load.ALL_TABS)
+        native_merge.check_parent(con, f, r)  # refuse before asking the owner
         preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
         owner.confirm_merge(
             con, repo, phase, r["id"], interactive=owner.interactive_terminal(),

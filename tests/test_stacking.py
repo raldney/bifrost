@@ -2,14 +2,16 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from bifrost import cli, core, plan, pr, specs, state_mirror
+from bifrost import cli, core, owner, plan, pr, specs, state_mirror
 from bifrost.config import Config, MergeCfg
 from bifrost.errors import BifrostError
 from bifrost.merge import merge_phase
+from bifrost.tui import actions
 from tests.conftest import commit_file, git, phase
 
 T0 = 1_000_000.0
@@ -371,3 +373,107 @@ def test_a_dropped_parent_needs_a_review_that_saw_its_commits(con, repo):
     core.submit_review(con, repo, "c1", r["review"], "approved", now=T0 + 20)
     merge_phase(con, repo, Config(), "b")
     assert core.phase_status(con, "b") == "MERGED"
+
+
+def pr_stack(tmp_path, repo, extra=""):
+    """`a` PR_OPEN and `b`, stacked on it, APPROVED, in a repository that opens PRs."""
+    db = tmp_path / "pr.db"
+    con = core.open_db(db)
+    phase(con, "a")
+    phase(con, "b", blocked_by=("a",))
+    approved(con, repo, "g1", "a", "a.txt")
+    git(repo, "push", "-q", "origin", "feat/t-a")
+    set_pr_open(con, "a")
+    approved(con, repo, "g2", "b", "b.txt")
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(
+        f'[merge]\nstrategy = "pr"\npr_require_owner = true\n{extra}'
+    )
+    return con, db
+
+
+def fake_create(calls):
+    def fake_gh(_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        out = "[]" if args[:2] == ("pr", "list") else "https://x/pull/2\n"
+        return subprocess.CompletedProcess(["gh"], 0, out, "")
+
+    return fake_gh
+
+
+def base_of(calls):
+    (create,) = [c for c in calls if c[:2] == ("pr", "create")]
+    return create[create.index("--base") + 1]
+
+
+def test_cli_opens_a_stacked_pr_against_the_parent_after_the_owner_says_yes(
+    repo, tmp_path, monkeypatch
+):
+    hook_out = tmp_path / "base.txt"
+    hook = tmp_path / "h.py"
+    hook.write_text(f"import os;open(r'{hook_out}','w').write(os.environ['BIFROST_BASE_BRANCH'])")
+    con, db = pr_stack(tmp_path, repo, f'after = ["{sys.executable} {hook}"]\n')
+    con.close()
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(pr, "_run_gh", fake_create(calls))
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert cli.main(["--db", str(db), "--repo", str(repo), "pr", "open", "b"]) == 0
+    assert base_of(calls) == hook_out.read_text() == "feat/t-a"
+
+
+def test_tui_opens_a_stacked_pr_and_previews_the_parent_branch(repo, tmp_path, monkeypatch):
+    con, db = pr_stack(tmp_path, repo)
+    con.close()
+    calls: list[tuple[str, ...]] = []
+    monkeypatch.setattr(pr, "_run_gh", fake_create(calls))
+    monkeypatch.setattr(owner, "interactive_terminal", lambda: True)
+    seen: list[str] = []
+
+    def ask(_question, preview):
+        seen.append(preview.effect)
+        return "y"
+
+    actions.merge(db, repo, "b", ask=ask)
+    assert "base feat/t-a" in seen[0] and base_of(calls) == "feat/t-a"
+
+
+def test_tui_refuses_a_native_merge_of_a_child_before_asking(repo, tmp_path, monkeypatch):
+    db = tmp_path / "s.db"
+    con = core.open_db(db)
+    phase(con, "a")
+    stacked(con, "b", "a")
+    approved(con, repo, "g1", "a", "a.txt")
+    approved(con, repo, "g2", "b", "b.txt")
+    con.close()
+    monkeypatch.setattr(owner, "interactive_terminal", lambda: True)
+    with pytest.raises(BifrostError) as e:
+        actions.merge(db, repo, "b", ask=lambda *_a: pytest.fail("must not ask"))
+    assert e.value.code == "MERGE_PARENT_PENDING"
+
+
+def test_tui_pr_sync_names_the_pr_merged_elsewhere(repo, tmp_path, monkeypatch):
+    con, db = pr_stack(tmp_path, repo)
+    con.execute("UPDATE phases SET pr_url='v' WHERE id='b'")
+    con.close()
+
+    def fake_gh(_repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        merged = {"state": "MERGED", "mergeCommit": {"oid": "c0ffee"}, "baseRefName": "feat/t-a"}
+        data = merged if args[2] == "v" else {"state": "OPEN"}
+        return subprocess.CompletedProcess(["gh"], 0, json.dumps(data), "")
+
+    monkeypatch.setattr(pr, "_run_gh", fake_gh)
+    assert "b into feat/t-a" in actions.pr_sync(db, repo).message
+
+
+def test_a_parent_that_exists_only_on_origin_is_fetched(con, repo):
+    phase(con, "a")
+    phase(con, "b", blocked_by=("a",))
+    wt_a = approved(con, repo, "g1", "a", "a.txt")
+    git(repo, "push", "-q", "origin", "feat/t-a")
+    set_pr_open(con, "a")
+    git(repo, "worktree", "remove", "--force", str(wt_a))
+    git(repo, "branch", "-D", "feat/t-a")
+    git(repo, "update-ref", "-d", "refs/remotes/origin/feat/t-a")
+    wt_b, data = started(con, repo, "g2", "b")
+    assert data["stacked_branch"] == "feat/t-a" and (wt_b / "a.txt").exists()

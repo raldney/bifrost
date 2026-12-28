@@ -884,6 +884,10 @@ def _prepare_worktree(
             f"fetch of origin/{f['base_branch']} failed ({error}); the branch uses the local ref, "
             "which may be out of date"
         )
+    if fetch and parent is not None:
+        # a parent known only to origin (state from another machine) needs its ref here; a
+        # failure is fine, an APPROVED parent may never have been pushed
+        _update_base(repo, parent["branch"])
     destination = repo / ".claude" / "worktrees" / _worktree_name(f["branch"])
     reused = destination.exists()
     if not reused:

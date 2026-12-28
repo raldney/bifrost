@@ -629,7 +629,10 @@ def _register_memory(server: MCPServer) -> None:
 def _register_reviewer(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
     def list_pending() -> Pending:
-        """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff)."""
+        """Reviews waiting for a reviewer, with summary, files and stat (never the whole diff).
+        Diff `head_sha` against the branch named in `compare_with` (the base: use
+        `origin/<name>`; or, with `stacked_on`, the parent's branch, which may exist only
+        locally): against anything else you would review work that is not this phase's."""
         with _state() as (con, _repo, _agent):
             return {"reviews": core.list_pending(con)}
 
@@ -679,7 +682,8 @@ def _register_admin(server: MCPServer) -> None:
         stack_on: str | None = None,
     ) -> dict[str, Any]:
         """Registers or updates a phase and its dependencies. Does not change the phase's state.
-        Every field is written: pass `checks` again when the phase has them."""
+        Every field is written: pass `checks` again when the phase has them, and `stack_on` too
+        (omitting it clears the parent of a phase that has not started)."""
         with _state() as (con, _repo, _agent):
             core.upsert_phase(
                 con, id, plan=plan, phase=phase, slug=slug, title=title,
