@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from bifrost import core, frontmatter
-from bifrost.config import Config
+from bifrost.config import Config, command_list
 from bifrost.log import log
 
 MARKER_START = "<!-- bifrost:queue:start -->"
@@ -42,7 +42,7 @@ _LEGACY_MARKERS = (
 )
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
-    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan",
+    "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -77,6 +77,7 @@ class Unit:
     critical: bool
     plan: str | None
     absorbs: tuple[str, ...] = ()
+    checks: tuple[str, ...] = ()  # the unit's own commands, run by request_review
 
     @property
     def phase(self) -> str:
@@ -87,6 +88,14 @@ def _front_matter_message(error: str) -> str:
     if error.startswith("invalid TOML ("):
         return f"invalid front matter ({error.removeprefix('invalid TOML (')}"
     return "front matter without the closing '+++' line"
+
+
+def _checks(name: str, meta: dict[str, Any]) -> tuple[str, ...]:
+    """A string here would become one command per letter, so only a list of commands passes."""
+    try:
+        return command_list("checks", meta.get("checks", []))
+    except ValueError as e:
+        raise core.BifrostError(f"{name}: {e}", code="INVALID_CHECKS") from e
 
 
 def read_unit(file: Path) -> Unit | None:
@@ -112,7 +121,7 @@ def read_unit(file: Path) -> Unit | None:
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
-        absorbs=tuple(meta.get("absorbs", ())),
+        absorbs=tuple(meta.get("absorbs", ())), checks=_checks(file.name, meta),
     )  # fmt: skip
 
 
@@ -208,6 +217,7 @@ def synchronize(
              "base_branch": base_branch,
              "plan_path": f.plan or plan, "priority": f.priority, "critical": f.critical,
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
+             "checks": list(f.checks),
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {
@@ -217,8 +227,11 @@ def synchronize(
             r["base_branch"],
             sorted(json.loads(r["touches"])),
             r["priority"],
+            json.loads(r["checks"]),
         )
-        for r in con.execute("SELECT id, title, lane, base_branch, touches, priority FROM phases")
+        for r in con.execute(
+            "SELECT id, title, lane, base_branch, touches, priority, checks FROM phases"
+        )
     }
     deps_before = {
         r["to_id"]: sorted(x["from_id"] for x in con.execute(
@@ -233,7 +246,10 @@ def synchronize(
         if existing is None:
             new_ids.append(d["id"])
             continue
-        current = (d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"])
+        current = (
+            d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"],
+            d["checks"],
+        )  # fmt: skip
         if existing != current or deps_before.get(d["id"], []) != sorted(d["blocked_by"]):
             updated.append(d["id"])
     log(

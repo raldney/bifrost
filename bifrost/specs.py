@@ -32,7 +32,7 @@ from bifrost import frontmatter, plan
 from bifrost.errors import BifrostError
 
 CONFIG = Path(".bifrost") / "config.toml"
-_LISTS = ("depends_on", "absorbs", "touches")
+_LISTS = ("depends_on", "absorbs", "touches", "checks")
 _DESCRIPTION = {"priority": "integer", "critical": "true or false"}
 _DESCRIPTION.update({field_name: "list of strings" for field_name in _LISTS})
 

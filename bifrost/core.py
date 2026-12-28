@@ -25,7 +25,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from bifrost.config import FILES_PLACEHOLDER, Config, ReviewGate
+from bifrost.config import (
+    FILES_PLACEHOLDER,
+    Config,
+    ReviewGate,
+    command_list,
+)
 from bifrost.errors import BifrostError
 from bifrost.globs import matches
 
@@ -170,6 +175,13 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     return con
 
 
+def _migrate_evidence(con: sqlite3.Connection, phase_columns: set[str]) -> None:
+    if "checks" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
+    if "evidence" not in {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}:
+        con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
+
+
 def _migrate(con: sqlite3.Connection) -> None:
     """New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them)."""
     columns = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
@@ -179,6 +191,7 @@ def _migrate(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_at REAL")
     if "dropped_reason" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN dropped_reason TEXT")
+    _migrate_evidence(con, columns)
     if "pr_url" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN pr_url TEXT")
     if "pr_sha" not in columns:
@@ -340,10 +353,16 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     lane: str | None = None,
     touches: Iterable[str] = (),
     blocked_by: Iterable[str] = (),
+    checks: Iterable[str] = (),
 ) -> None:
     """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
-    merged, claim) is never touched by an upsert. Cycles are refused."""
+    merged, claim) is never touched by an upsert. Cycles are refused. `checks` are the phase's
+    own commands, run by `request_review` like `[review_gate].verify`."""
     blocked_by = list(blocked_by)
+    try:
+        checks = command_list("checks", checks)
+    except ValueError as e:
+        raise BifrostError(f"phase '{id}': {e}", code="INVALID_CHECKS") from e
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
     with transaction(con):
         for b in blocked_by:
@@ -352,17 +371,17 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
                 raise BifrostError(f"cycle: '{b}' already depends on '{id}'", code="PHASE_CYCLE")
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
-                                   critical, lane, touches, branch, base_branch)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                   critical, lane, touches, branch, base_branch, checks)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
-                 branch=excluded.branch,
+                 branch=excluded.branch, checks=excluded.checks,
                  base_branch=CASE WHEN phases.stacked_on IS NOT NULL
                    THEN phases.base_branch ELSE excluded.base_branch END""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
-             json.dumps(sorted(touches)), branch, base_branch),
+             json.dumps(sorted(touches)), branch, base_branch, json.dumps(checks)),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
         con.executemany(
@@ -784,6 +803,107 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
         )
 
 
+def _check_size(cwd: Path, ref: str, head: str, files: list[str], cfg: Config) -> None:
+    """Refuses a review above `max_changed_files` or `max_changed_lines`: a diff nobody can read
+    gets approved without being read. The way out is to split the phase."""
+    if cfg.max_changed_files and len(files) > cfg.max_changed_files:
+        raise BifrostError(
+            f"{len(files)} changed files, the limit is {cfg.max_changed_files} "
+            "(max_changed_files): split the phase into smaller ones",
+            code="REVIEW_TOO_LARGE",
+        )
+    if not cfg.max_changed_lines:
+        return
+    lines = 0
+    # -M: a moved file is not rewritten lines, whatever `diff.renames` says on this machine
+    for row in _git(cwd, "diff", "-M", "--numstat", f"{ref}...{head}").stdout.splitlines():
+        added, removed, *_ = row.split("\t")
+        lines += sum(int(n) for n in (added, removed) if n.isdigit())  # "-" marks a binary file
+    if lines > cfg.max_changed_lines:
+        raise BifrostError(
+            f"{lines} changed lines, the limit is {cfg.max_changed_lines} "
+            "(max_changed_lines): split the phase into smaller ones",
+            code="REVIEW_TOO_LARGE",
+        )
+
+
+def _run_checks(
+    base: Path, commands: list[str], timeout_s: int, extra_env: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Runs each command as written and returns what was seen: command, exit code, seconds and
+    the tail of the output. Refuses if any fails. `extra_env` is the phase's own variables, so
+    the suite uses the ports and names the agent was given. stdin is closed: the MCP server's is
+    the protocol pipe."""
+    env = {**os.environ, **extra_env}
+    seen: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for command in commands:
+        started = time.monotonic()
+        try:
+            r = subprocess.run(
+                shlex.split(command), cwd=base, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, encoding="utf-8", errors="replace", timeout=timeout_s,
+                check=False,
+            )  # fmt: skip
+            code, text = r.returncode, r.stdout + r.stderr
+        except (OSError, subprocess.TimeoutExpired) as e:
+            code, text = 127, f"{type(e).__name__}: {e}"
+        tail = "\n".join(text.strip().splitlines()[-15:])[-2000:]
+        seconds = round(time.monotonic() - started, 1)
+        seen.append({"command": command, "exit_code": code, "seconds": seconds, "tail": tail})
+        if code != 0:
+            failures.append(f"$ {command}  (exit {code}, cwd {base})\n{tail}")
+    if failures:
+        raise BifrostError(
+            "the phase's checks failed; fix and commit before asking for review:\n"
+            + "\n\n".join(failures),
+            code="REVIEW_GATE_FAILED",
+        )
+    return seen
+
+
+def _removed_tests(cwd: Path, ref: str, head: str, globs: tuple[str, ...]) -> list[str]:
+    """The test files the branch took away: deleted, or renamed to a path that is no test. One
+    moved or renamed to another test path is still there, so it is not listed."""
+
+    def is_test(path: str) -> bool:
+        return any(matches(path, g) for g in globs)
+
+    fields = iter(
+        _git(
+            cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...{head}"
+        ).stdout.split("\0")
+    )  # fmt: skip
+    removed: list[str] = []
+    for status in fields:
+        if not status:
+            break
+        old = next(fields)
+        new = next(fields) if status.startswith("R") else None  # `R<score>`, old path, new path
+        if is_test(old) and not (new and is_test(new)):
+            removed.append(old)
+    return removed
+
+
+def _evidence(cwd: Path, ref: str, head: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any]:
+    """What bifrost itself saw of this request, kept with the review: the checks it ran
+    (`[review_gate].verify`, then the phase's own `checks`) and the test files the branch took
+    away. A deleted test makes the suite pass just like a fixed bug does, so the reviewer is
+    told. Empty when there is nothing to say."""
+    gate = cfg.review_gate or ReviewGate()
+    commands = [*gate.verify, *json.loads(f["checks"])]
+    evidence: dict[str, Any] = {}
+    if commands:
+        agent = f["claimed_by"]
+        env = {"BIFROST_AGENT": agent, **cfg.phase_environment(agent)}
+        base = (cwd / gate.cwd).resolve()
+        evidence["checks"] = _run_checks(base, commands, gate.timeout_s, env)
+    removed = _removed_tests(cwd, ref, head, gate.tests_glob)
+    if removed:
+        evidence["removed_tests"] = removed
+    return evidence
+
+
 def _write_request(
     con: sqlite3.Connection, f: sqlite3.Row, agent: str, data: tuple[Any, ...], now: float
 ) -> int:
@@ -815,16 +935,16 @@ def _write_request(
     if open_review is not None:
         con.execute(
             """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
-               stat=?, criticality=?, status='PENDING', claimed_by=NULL, claim_until=NULL
-               WHERE id=?""",
+               stat=?, criticality=?, evidence=?, status='PENDING', claimed_by=NULL,
+               claim_until=NULL WHERE id=?""",
             (*data, open_review["id"]),
         )
         review_id = open_review["id"]
     else:
         review_id = con.execute(
             """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
-               changed_files, commits, stat, criticality, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+               changed_files, commits, stat, criticality, evidence, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (f["id"], agent, *data, now),
         ).lastrowid
     return int(review_id or 0)
@@ -886,27 +1006,43 @@ def request_review(
             "there are uncommitted files; commit to the branch before the review:\n" + dirty
         )
     ref = _base_ref(cwd, f["base_branch"])
-    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
+    # one commit for everything the review says, even if HEAD moves while the checks run
+    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
+    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..{head}").stdout.strip())
     if commits == 0:
         raise BifrostError(f"0 commits in {ref}..HEAD: nothing to review")
-    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
+    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...{head}").stdout
     files = [
         a for a in output.split("\0") if a
     ]  # -z: no quoting and no splitting on spaces/accents
     _check_scope(f, files, cfg)
+    _check_size(cwd, ref, head, files, cfg)
     if cfg.review_gate is not None:
         _run_gate(cwd, files, cfg.review_gate)
+    evidence = _evidence(cwd, ref, head, f, cfg)
     critical = f["critical"] or any(cfg.is_critical(a) for a in files)
-    stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
-    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
-    data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat,
-             _CRITICAL if critical else "normal")  # fmt: skip
+    stat = _git(cwd, "diff", "--shortstat", f"{ref}...{head}").stdout.strip()
+    level = _CRITICAL if critical else "normal"
+    data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat, level,
+            json.dumps(evidence) if evidence else None)  # fmt: skip
     with transaction(con):
         review_id = _write_request(con, f, agent, data, now)
         _renew(con, agent, now)
         _event(con, "review_requested", agent, f["id"], now, review=review_id, commits=commits)
-    return {"review": review_id, "phase": f["id"], "head_sha": head, "commits": commits,
-            "files": files, "criticality": data[-1]}  # fmt: skip
+    result: dict[str, Any] = {
+        "review": review_id, "phase": f["id"], "head_sha": head, "commits": commits,
+        "files": files, "criticality": level,
+    }  # fmt: skip
+    if evidence:
+        result["evidence"] = evidence
+    return result
+
+
+def _stored_evidence(review: sqlite3.Row) -> dict[str, Any]:
+    """`reviews.evidence`, or nothing in a database written before the column existed: the panel
+    reads those on a read-only connection, which nothing migrates."""
+    stored = dict(review).get("evidence")
+    return json.loads(stored) if stored else {}
 
 
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
@@ -924,7 +1060,8 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
          "implemented_by": r["implemented_by"], "branch": r["branch"],
          "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
-         "criticality": _criticality(r["criticality"])}
+         "criticality": _criticality(r["criticality"]),
+         "evidence": _stored_evidence(r)}
         for r in lines
     ]  # fmt: skip
 
@@ -1426,7 +1563,7 @@ def export_jsonl(con: sqlite3.Connection, now: float | None = None) -> list[dict
 
 _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
-     "priority", "critical", "lane", "touches", "blocked_by", "merged_sha"}
+     "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks"}
 )  # fmt: skip
 
 
