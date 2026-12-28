@@ -23,6 +23,8 @@ touches = [
   "tests/test_reassign.py",
   "tests/test_server.py",
   "tests/test_state.py",
+  "tests/test_contract_mcp.py",
+  "tests/test_config_server.py",
 ]
 created_at = "2026-12-28"
 updated_at = "2026-12-28"
