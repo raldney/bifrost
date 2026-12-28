@@ -10,8 +10,8 @@ import pytest
 from bifrost import core
 from bifrost.errors import BifrostError
 from tests.conftest import commit_file
+from tests.test_server import _session, run_session
 from tests.test_server import phase as phase_dict
-from tests.test_server import run_session
 
 # (readOnly, destructive, idempotent, openWorld) per tool. destructive is only set when the
 # tool is not read-only (in the spec the hint does not apply to readOnly).
@@ -131,6 +131,18 @@ def _start_and_commit(repo, db, agent, phase_id, file):
     return run_session(repo, db, agent, runbook)
 
 
+def _start_commit_and_review(repo, db, agent, phase_id, file):
+    """All in one server session: the claim does not outlive the server that took it."""
+
+    async def runbook(s):
+        ini = (await s.call_tool("start_phase", {"phase_id": phase_id})).structured_content
+        commit_file(Path(ini["worktree"]), file)
+        args = {"summary": "s", "tests": "t", "cwd": ini["worktree"]}
+        return await s.call_tool("request_review", args)
+
+    return run_session(repo, db, agent, runbook)
+
+
 def test_code_phase_not_found(repo, tmp_path):
     db = _db(repo, tmp_path, phase_dict("a"))
     r = _call(repo, db, "g1", "start_phase", {"phase_id": "zzz"})
@@ -146,8 +158,17 @@ def test_code_phase_blocked(repo, tmp_path):
 def test_code_agent_limit_reached(repo, tmp_path):
     db = _db(repo, tmp_path, phase_dict("a", touches=["a/**"]), phase_dict("b", touches=["b/**"]))
     _config(repo, "max_agents = 1\n")
-    _call(repo, db, "g1", "start_phase", {"phase_id": "a"})
-    r = _call(repo, db, "g2", "start_phase", {"phase_id": "b"})
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "g2"}
+
+    async def while_g1_is_up(s):
+        await s.call_tool("start_phase", {"phase_id": "a"})
+
+        async def start_b(other):
+            return await other.call_tool("start_phase", {"phase_id": "b"})
+
+        return await _session(env, start_b)
+
+    r = run_session(repo, db, "g1", while_g1_is_up)
     _refused(r, "AGENT_LIMIT", "limit of 1 agents")
 
 
@@ -160,23 +181,20 @@ def test_code_phase_reserved_by_other_agent(repo, tmp_path):
 
 def test_code_scope_violated(repo, tmp_path):
     db = _db(repo, tmp_path, phase_dict("a", touches=["a.txt"]))
-    wt = _start_and_commit(repo, db, "g1", "a", "fora.txt")
-    r = _call(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    r = _start_commit_and_review(repo, db, "g1", "a", "fora.txt")
     _refused(r, "SCOPE_VIOLATION", "files outside the phase's scope (touches): fora.txt")
 
 
 def test_code_empty_touches(repo, tmp_path):
     db = _db(repo, tmp_path, phase_dict("a", touches=[]))
-    wt = _start_and_commit(repo, db, "g1", "a", "x.txt")
-    r = _call(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    r = _start_commit_and_review(repo, db, "g1", "a", "x.txt")
     _refused(r, "TOUCHES_EMPTY", "does not declare `touches`")
 
 
 @pytest.fixture
 def review_pending(repo, tmp_path):
     db = _db(repo, tmp_path, phase_dict("a", touches=["a.txt"]))
-    wt = _start_and_commit(repo, db, "g1", "a", "a.txt")
-    r = _call(repo, db, "g1", "request_review", {"summary": "s", "tests": "t", "cwd": wt})
+    r = _start_commit_and_review(repo, db, "g1", "a", "a.txt")
     return db, r.structured_content["review"]
 
 
