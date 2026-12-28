@@ -3,15 +3,19 @@ never inherits another session's phase. The letters (a) to (i) are the red tests
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from bifrost import core, server, state_mirror
 from bifrost.core import BifrostError
@@ -169,6 +173,16 @@ def test_process_that_dies_after_going_silent_frees_its_phase(con, repo, sleeper
     core.ready_work(con, "c-2", T0 + 201)
 
     assert status(con, T0 + 201) == "ABANDONED"
+
+
+def test_calls_of_another_session_of_the_name_do_not_renew_the_claim(con, repo):
+    started(con, repo)
+    second = connect(con, now=T0 + 200)
+
+    core.ready_work(con, "c-1", T0 + 1500, session=second)
+    core.inbox(con, "c-1", T0 + 1700, session=second)
+
+    assert status(con, AFTER_LEASE) == "ABANDONED"
 
 
 # (d)
@@ -392,7 +406,7 @@ def test_session_waking_after_the_lease_gets_nothing_back(con, repo):
 def test_server_wakes_once_and_tools_use_the_new_session(repo, tmp_path, monkeypatch):
     db = tmp_path / "s.db"
     con = core.open_db(db)
-    now = __import__("time").time()
+    now = time.time()
     old = connect(con, now=now - 200)
     core.agents_online(con, now)
     monkeypatch.setenv("BIFROST_REPO", str(repo))
@@ -415,3 +429,58 @@ def test_server_wakes_once_and_tools_use_the_new_session(repo, tmp_path, monkeyp
     opened = con.execute("SELECT session FROM agents WHERE ended_at IS NULL").fetchall()
     assert [r["session"] for r in opened] == [presence.session]
     assert presence.session != old
+
+
+def test_reassign_to_the_same_name_frees_a_blocked_phase_of_an_ended_session(con, repo):
+    session, wt = started(con, repo)
+    commit_file(wt, "a.txt")
+    ask(con, wt, session)
+    decide(con, "blocked")
+    with pytest.raises(BifrostError) as same:
+        core.reassign(con, "a", "c-1", now=T0)
+    assert same.value.code == "PHASE_ALREADY_WITH_AGENT"  # its session is still open
+    core.agent_disconnect(con, session, T0 + 5)
+    second = connect(con, now=T0 + 6)
+
+    core.reassign(con, "a", "c-1", now=T0 + 6)
+    commit_file(wt, "b.txt")
+    ask(con, wt, second, now=T0 + 6)
+
+    assert holder(con) == ("c-1", second)
+
+
+def test_server_binds_its_session_and_frees_the_current_one_on_exit(con, repo, tmp_path):
+    db = tmp_path / "s.db"
+    own = core.open_db(db)
+    phase(own, "a")
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "c-1",
+           "BIFROST_HEARTBEAT_S": "0.2"}  # fmt: skip
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "bifrost.server"],
+        env=env,
+        cwd=Path(__file__).resolve().parent.parent,
+    )
+    held = "SELECT claimed_session, lease_until FROM phases WHERE id='a'"
+
+    async def runbook() -> tuple[str, str]:
+        async with stdio_client(params) as (r, w), ClientSession(r, w) as s:
+            await s.initialize()
+            assert not (await s.call_tool("start_phase", {"phase_id": "a"})).is_error
+            first = own.execute(held).fetchone()["claimed_session"]
+            # closed behind the server's back, as after a suspension: the next beat wakes it
+            own.execute("UPDATE agents SET ended_at=last_seen WHERE session=?", (first,))
+            for _ in range(100):
+                current = own.execute(held).fetchone()["claimed_session"]
+                if current != first:
+                    return first, current
+                await asyncio.sleep(0.05)
+            raise AssertionError("the server never woke")
+
+    first, current = asyncio.run(runbook())
+
+    assert first and current != first
+    ended = own.execute("SELECT ended_at FROM agents WHERE session=?", (current,)).fetchone()[0]
+    assert ended is not None
+    assert own.execute(held).fetchone()["lease_until"] < time.time()
+    assert core.phase_status(own, "a") == "ABANDONED"

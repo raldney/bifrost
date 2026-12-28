@@ -1908,8 +1908,10 @@ def reassign(
 ) -> dict[str, Any]:
     """The owner hands the phase's claim to another agent, keeping branch, worktree and commits.
     The holder's heartbeats renew the claim while its session is open, so without this the claim
-    never expires. Refused while a review is open or approved (the verdict belongs to the author),
-    and for a phase nobody started (OPEN: the agent just runs start_phase)."""
+    never expires. The same name is accepted when the session holding the claim has ended:
+    otherwise a successor under that name could not take a BLOCKED phase. Refused while a review
+    is open or approved (the verdict belongs to the author), and for a phase nobody started
+    (OPEN: the agent just runs start_phase)."""
     now = _now(now)
     name = agent.strip()
     if not name:
@@ -1922,7 +1924,9 @@ def reassign(
                 f"phase '{phase_id}' is {st}; only {', '.join(_REASSIGNABLE)} can be reassigned",
                 code="PHASE_STATUS_INVALID",
             )
-        if f["claimed_by"] == name:
+        held = f["claimed_session"]
+        # the same name is a change only when the session that holds the claim has ended
+        if f["claimed_by"] == name and (held is None or _is_open(con, held)):
             raise BifrostError(
                 f"phase '{phase_id}' is already with {name}", code="PHASE_ALREADY_WITH_AGENT"
             )
