@@ -676,6 +676,7 @@ def _register_admin(server: MCPServer) -> None:
         touches: list[str] | None = None,
         blocked_by: list[str] | None = None,
         checks: list[str] | None = None,
+        stack_on: str | None = None,
     ) -> dict[str, Any]:
         """Registers or updates a phase and its dependencies. Does not change the phase's state.
         Every field is written: pass `checks` again when the phase has them."""
@@ -685,6 +686,7 @@ def _register_admin(server: MCPServer) -> None:
                 instructions=instructions, base_branch=base_branch, branch=branch,
                 plan_path=plan_path, priority=priority, critical=critical, lane=lane,
                 touches=touches or [], blocked_by=blocked_by or [], checks=checks or [],
+                stack_on=stack_on,
             )  # fmt: skip
             return {"phase": id}
 

@@ -160,12 +160,12 @@ def test_pr_open_stacks_dependent_phase_on_pr_branch_and_opens_stacked_pr(
 
     # Starting ld-2 stacks it on ld-1's branch and inherits ld-1's commits
     started = core.start_phase(con, repo, "g2", "ld-2", now=T0, config=cfg)
-    assert started["base_branch"] == "feat/t-ld-1"
-    assert started["stacked_on"] == "ld-1"
+    assert started["base_branch"] == "integ"
+    assert (started["stacked_on"], started["stacked_branch"]) == ("ld-1", "feat/t-ld-1")
     wt2 = Path(started["worktree"])
     assert (wt2 / "a.txt").read_text() == "ajuste legaldesk\n"
 
-    # plan sync / upsert_phase does not clobber stacked base_branch
+    # base_branch stays the root base through plan sync / upsert_phase
     core.upsert_phase(
         con,
         "ld-2",
@@ -181,7 +181,7 @@ def test_pr_open_stacks_dependent_phase_on_pr_branch_and_opens_stacked_pr(
         blocked_by=["ld-1"],
     )
     base = con.execute("SELECT base_branch FROM phases WHERE id='ld-2'").fetchone()[0]
-    assert base == "feat/t-ld-1"
+    assert base == "integ"
 
     # Committing b.txt passes touches check (a.txt from ld-1 is not counted in ld-2's diff)
     commit_file(wt2, "b.txt", "stack step 2\n")

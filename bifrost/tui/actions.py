@@ -229,7 +229,7 @@ def merge(
         log(f"gate ok: {phase} is APPROVED by review {r['id']}")
         if is_pr:
             if cfg.merge.pr_require_owner:
-                preview = pr_preview(db, repo, phase, f["title"], f["base_branch"], r)
+                preview = pr_preview(db, repo, phase, f["title"], core.pr_base(con, f), r)
                 owner.confirm_merge(
                     con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
                     confirm=lambda question: ask(question, preview),
@@ -260,11 +260,14 @@ def pr_sync(db: Path, repo: Path, *, opener: Opener = core.open_db) -> Done:
     open_n = len(res["open"])
     closed_n = len(res["closed"])
     err_n = len(res["errors"])
+    elsewhere = ", ".join(f"{x['phase']} into {x['base']}" for x in res["merged_elsewhere"])
     parts = [f"PR sync: {merged_n} merged", f"{open_n} open"]
     if closed_n:
         parts.append(f"{closed_n} closed")
     if err_n:
         parts.append(f"{err_n} errors")
+    if elsewhere:
+        parts.append(f"not recorded, merged elsewhere: {elsewhere}")
     return Done(", ".join(parts), load.ALL_TABS)
 
 
