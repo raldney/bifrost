@@ -250,3 +250,11 @@ def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
             "recall_note": (envelope, hit),
         }
     )
+
+
+def test_merge_queue_json_keys_are_stable(repo, tmp_path, capsys):
+    base = ["--repo", str(repo), "--db", str(tmp_path / "s.db")]
+    for extra in ([], ["--batch"]):
+        assert cli.main([*base, "merge", "--queue", *extra]) == 0  # nothing approved
+        result = json.loads(capsys.readouterr().out)
+        assert _ks(result) == ["failed", "merged", "returned", "skipped"]

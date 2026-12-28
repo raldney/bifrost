@@ -47,6 +47,7 @@ _LEGACY_CRITICAL = "critica"  # stored by versions before the English rename
 ACTIVE_STATUSES = frozenset({"IN_PROGRESS", "IN_REVIEW", "CHANGES_REQUESTED", "APPROVED"})
 SESSION_EXPIRED_S = 90  # with no heartbeat for this long, the agent's session is considered lost
 ONE_OPEN_REVIEW_INDEX = "idx_reviews_one_open"
+SYSTEM_REVIEWER = "bifrost"  # the reviewer of a verdict bifrost itself recorded
 # index names of versions before the English rename; dropped on open (`_drop_legacy_indexes`)
 _LEGACY_INDEXES = (
     "idx_reviews_fase", "idx_edges_destino", "idx_agents_abertas", "idx_reviews_um_aberto",
@@ -1177,8 +1178,10 @@ def request_review(
             code="PHASE_RESERVED_BY_OTHER_AGENT",
         )
     returned = con.execute(
-        "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'", (f["id"],)
-    ).fetchone()[0]
+        "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
+        " AND COALESCE(claimed_by, '')<>?",
+        (f["id"], SYSTEM_REVIEWER),
+    ).fetchone()[0]  # a merge conflict is not a round the author lost
     if returned >= cfg.max_rounds + f["extra_rounds"]:
         cap = cfg.max_rounds + f["extra_rounds"]
         raise BifrostError(
@@ -1524,6 +1527,69 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
     return {"review": review_id, "phase": f["id"], "verdict": verdict}
 
 
+def return_for_conflict(
+    con: sqlite3.Connection,
+    phase_id: str,
+    approved_review: int,
+    files: list[str],
+    now: float | None = None,
+) -> int:
+    """The approved phase no longer merges into its base: hands it back to its author with one
+    finding per conflicting file (see `return_to_author`)."""
+    base = _phase(con, phase_id)["base_branch"]
+    expected = f"merge origin/{base} into the branch, resolve, commit and request review again"
+    findings = [
+        {"file": a, "line": 0, "problem": f"merge conflict with {base}", "expected": expected,
+         "severity": "BLOCKER"}
+        for a in (files or ["(merge)"])
+    ]  # fmt: skip
+    notes = f"the approved commit conflicts with {base}; nothing was merged"
+    return return_to_author(
+        con, phase_id, approved_review, findings, notes, reason="merge_conflict", now=now
+    )
+
+
+def return_to_author(
+    con: sqlite3.Connection,
+    phase_id: str,
+    approved_review: int,
+    findings: list[dict[str, Any]],
+    notes: str,
+    *,
+    reason: str,
+    now: float | None = None,
+) -> int:
+    """An approved phase bifrost could not merge goes back to its author as a `changes_requested`
+    verdict from bifrost. The approved review stays as it was (history); the new one is what the
+    author sees in the inbox. It does not count as a return against `max_rounds`."""
+    now = _now(now)
+    with transaction(con):
+        r = con.execute("SELECT * FROM reviews WHERE id=?", (approved_review,)).fetchone()
+        review_id = con.execute(
+            """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
+               changed_files, commits, stat, criticality, status, claimed_by, verdict, notes,
+               findings, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?)""",
+            (phase_id, r["implemented_by"], r["head_sha"], r["summary"], r["tests"],
+             r["changed_files"], r["commits"], r["stat"], r["criticality"], SYSTEM_REVIEWER,
+             notes, json.dumps(findings), now),
+        ).lastrowid  # fmt: skip
+        _returned_now(con, phase_id, now)
+        _event(con, "review_decided", SYSTEM_REVIEWER, phase_id, now, review=review_id,
+               verdict="changes_requested", reason=reason)  # fmt: skip
+    return int(review_id or 0)
+
+
+def _returned_now(con: sqlite3.Connection, phase_id: str, now: float) -> None:
+    """A phase that goes back to its author: the author's claim counts from this verdict when it
+    had run out before it (the review took long, or the merge came the next day). Without this
+    `returned_expiry_minutes` would hand the phase to anybody the moment it was returned."""
+    con.execute(
+        "UPDATE phases SET lease_until=MAX(COALESCE(lease_until, 0), ?) WHERE id=?",
+        (now, phase_id),
+    )
+
+
 def inbox(
     con: sqlite3.Connection, agent: str, now: float | None = None, *, renew: bool = True
 ) -> list[dict[str, Any]]:
@@ -1619,6 +1685,44 @@ def _stack_status(
         ).returncode  # fmt: skip
         extras["parent_moved"] = behind == 1  # 1 = not an ancestor; other codes = no such ref
     return extras
+
+
+def blocking(con: sqlite3.Connection, now: float | None = None) -> dict[str, Any]:
+    """Where the queue is held. `phases`: each phase other phases wait for, with those it holds
+    and the minutes since it was first started (None: nobody started it), the one holding most
+    first. `paths`: each `touches` pattern two or more phases still to be merged contend for (a
+    PR_OPEN phase has released its files)."""
+    now = _now(now)
+    board = _board(con, now)
+    live = [f for f in board.phases if board.status[f["id"]] not in ("MERGED", "DROPPED")]
+    held: dict[str, list[str]] = {}
+    for f in live:
+        for b in board.pending_blockers(f["id"]):
+            held.setdefault(b, []).append(f["id"])
+    by_id = {f["id"]: f for f in board.phases}
+    started = {
+        r["ref"]: r["ts"]
+        for r in con.execute(
+            "SELECT ref, MIN(ts) AS ts FROM events WHERE kind='phase_started' GROUP BY ref"
+        )
+    }
+    phases: list[dict[str, Any]] = [
+        {"phase": b, "status": board.status[b], "agent": by_id[b]["claimed_by"],
+         "blocks": sorted(ids),
+         "minutes": int((now - started[b]) // 60) if b in started else None}
+        for b, ids in held.items()
+    ]  # fmt: skip
+    phases.sort(key=lambda x: (-len(x["blocks"]), x["phase"]))
+    touches = {
+        f["id"]: json.loads(f["touches"]) for f in live if board.status[f["id"]] != "PR_OPEN"
+    }
+    paths = [
+        {"path": pattern, "phases": [i for i, t in touches.items() if _overlaps([pattern], t)]}
+        for pattern in sorted({p for t in touches.values() for p in t})
+    ]
+    paths = [x for x in paths if len(x["phases"]) > 1]
+    paths.sort(key=lambda x: (-len(x["phases"]), x["path"]))
+    return {"phases": phases, "paths": paths}
 
 
 def phase_card(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> dict[str, Any]:
