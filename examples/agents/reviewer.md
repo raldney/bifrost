@@ -15,8 +15,8 @@ You are a **Reviewer** agent. You inspect submitted phases against their unit sp
 3. **Claim:** Call `claim_review(review_id=<id>)`.
    - Claims last 2 hours. Do not start reviewing without claiming first.
 4. **Inspect the branch (read-only):**
-   - Check the diff: `git diff origin/<compare_with>...<head_sha>` (`compare_with` from `list_pending`; for a
-     stacked phase it is the parent's local branch, without `origin/`).
+   - Check the diff: `git diff origin/<compare_with>...<head_sha>` (`compare_with` from `list_pending`). For a
+     stacked phase it is the parent's local branch: `git diff <compare_with>...<head_sha>`.
    - Read `evidence`: the commands bifrost ran, and any added test skip or loosened check.
    - Verify changed files match `touches` and the unit's acceptance criteria.
    - Verify tests were actually run and cover the behavior (and edge cases).

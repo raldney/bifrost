@@ -426,7 +426,7 @@ the environment.
 | `BIFROST_REPO` | Target repository. **Required** for the server. |
 | `BIFROST_AGENT` | Agent id (`gemini-1`, `claude-1`…). **Required** for the server. |
 | `BIFROST_DB` | Database path. Default `<state root>/<name>-<hash>/state.db`; the state root is `$XDG_STATE_HOME/bifrost` when the variable holds an absolute path, else `~/.local/state/bifrost`. A database already in `~/.local/state/bifrost` keeps being used until the XDG root has one for the repository. |
-| `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases. |
+| `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases; ignored in a limited run. |
 | `BIFROST_FAMILY` | Model family of this agent (`claude`, `qwen`…), for `review_other_family`. It wins over the family told by the client or the id. |
 | `BIFROST_ONLY_PHASE` · `BIFROST_ROLE` | Set together by whoever starts an unattended run: the session may only act on that phase, as `impl` (`start_phase`, `request_review`, `ack`) or `rev` (`claim_review`, `submit_review`). Half set, or another role, refuses every tool that writes. Enforced by the MCP server, not by the CLI. |
 | `BIFROST_RUN_TOKEN` | Id of that run, stored with the session and shown nowhere. Set without the two above, writes are refused too. |
@@ -481,7 +481,8 @@ cwd = "backend"
 
 A `[factory]` table does not belong in this file and is an error here: it goes in the user config
 (`~/.config/bifrost/config.toml`), so a branch cannot choose what runs unattended on your machine. `doctor`
-warns when that file is open to group or others.
+warns when that file is open to group or others. What it configures is `bifrost run`:
+[docs/factory-runner.md](docs/factory-runner.md).
 
 Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/state.jsonl`,
 `.bifrost/memory.jsonl` or the `integration_script` script always makes a review critical.
@@ -499,7 +500,7 @@ paths as separate arguments (no shell). With no matching file, those commands do
 | `total_timeout_s` | no limit | Limit of the whole gate, `verify` and the unit's `checks` included. |
 
 - A command that fails refuses the request with `REVIEW_GATE_FAILED` and the end of its output. One that could
-  not run or timed out is `REVIEW_GATE_ERROR`. One gate runs per phase at a time (`REVIEW_GATE_BUSY`).
+  not run, timed out or was killed from outside (`SIGKILL`, `SIGTERM`) is `REVIEW_GATE_ERROR`. One gate runs per phase at a time (`REVIEW_GATE_BUSY`).
 - For `verify` and the unit's `checks`, the command, exit code and end of the output are stored with the review
   as `evidence`, which `list_pending` shows, together with removed tests, added test skips and changes to check
   settings found in the diff.
@@ -599,7 +600,7 @@ With neither `integration_script` nor `--script`, the merge is **native**:
    the phase returns to its author. A local base with unpushed commits is refused (`MERGE_LOCAL_AHEAD`).
 3. Each `[merge].checks` command runs on the **merged result**, under `cwd` in the integration checkout. If
    the checks fail there and pass on the base alone, the merge is undone and the phase returns to its author.
-   A check that could not run is `MERGE_CHECK_ERROR` and returns nobody.
+   A check that could not run, or was killed from outside, is `MERGE_CHECK_ERROR` and returns nobody.
 4. bifrost pushes. A refused push undoes the merge, takes the new `origin/<base>` and checks again, up to 3
    times (`MERGE_PUSH_FAILED`).
 5. git must confirm the sha is on `origin/<base>`. The phase becomes `MERGED`.
@@ -611,10 +612,14 @@ With neither `integration_script` nor `--script`, the merge is **native**:
 `[merge].worktree` to a checkout of its own: without it, the repository's current checkout holds merged and
 unpushed code while the checks run. One merge runs per repository at a time (`MERGE_IN_PROGRESS`).
 
+Ctrl+C, a closed terminal or `SIGTERM` stops the checks and undoes the local merge; if the push had already
+reached `origin`, the phase is recorded instead. Only `SIGKILL` or a power cut leaves the local merge behind.
+
 **Several at once.** `bifrost merge --queue` merges every `APPROVED` phase, parents first, after one answer;
 critical phases are listed and left out. `bifrost merge --queue --batch` merges them together, checks the
 combined result once and pushes once. It needs `[merge].checks` (`MERGE_NO_CHECKS`), and finds by bisection the
-phase that breaks the result and returns it.
+phase that breaks the result and returns it. A phase that conflicts with the resulting base goes back to its
+author; one that conflicted only with a phase that was itself left out stays `APPROVED`.
 
 ```toml
 [merge]
@@ -722,7 +727,8 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 - **The queue disagrees with git** (someone merged by hand): `bifrost reconcile` lists what git proves merged
   and why not the rest; `--apply` records it after your answer at a terminal (`RECONCILE_NEEDS_OWNER`
   otherwise); `--no-fetch` reads the local refs. Proof is the approved head or the merge subject
-  `(<branch> -> <base>)`; squash and rebase merges need `bifrost mark-merged <phase> --sha <sha>`.
+  `(<branch> -> <base>)`; squash and rebase merges need `bifrost mark-merged <phase> --sha <sha>`,
+  also at a terminal (`MERGE_NEEDS_OWNER`). `proved_by: subject` means only the merge message says so: look at it.
   `bifrost doctor` warns about the disagreement.
 - **A merge conflict or a failed check:** `bifrost merge` returns the phase to its author
   (`CHANGES_REQUESTED`), without counting against `max_rounds`. `bifrost stats` shows what holds the queue.
@@ -791,6 +797,7 @@ code changed after the server started ("restart the client session").
 | `AGENT_LIMIT` | already `max_agents` active phases |
 | `PHASE_RESERVED_BY_OTHER_AGENT` | the phase belongs to another agent |
 | `BRANCH_WITHOUT_PHASE` · `BRANCH_PROTECTED` | the `cwd` branch is no phase's · is protected or an integration branch |
+| `REVIEW_WRONG_REPOSITORY` | `cwd` is not a worktree of the server's repository (another clone, for example) |
 | `REVIEW_DATA_REQUIRED` | empty `summary` or `tests` |
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
 | `REVIEW_GATE_FAILED` · `REVIEW_GATE_ERROR` · `REVIEW_GATE_BUSY` | a gate command failed · could not run or timed out · a gate is already running for the phase |
@@ -799,6 +806,8 @@ code changed after the server started ("restart the client session").
 | `REVIEWER_SAME_FAMILY` · `REVIEWER_FAMILY_UNKNOWN` | `review_other_family`: same family as an author · family cannot be told |
 | `STACK_PARENT_MISSING` · `MERGE_PARENT_PENDING` | stacked phase: parent branch missing · parent not merged yet |
 | `RUN_PHASE_MISMATCH` · `RUN_ROLE_MISMATCH` · `RUN_BOUNDARY_INVALID` | a limited run: another phase · another role · limits half set |
+| `FACTORY_OFF` · `RUN_NEEDS_OWNER` · `RUN_ALREADY_ACTIVE` · `RUN_NESTED` · `RUN_STOPPED` | `bifrost run`: not configured · no terminal · a runner is active · started from a run · the stop file is there |
+| `RUN_CLIENT_FAILURE` · `RUN_INTERRUPTED` | `bifrost run`: the client failed, see its log · stopped by a signal |
 | `RECONCILE_NEEDS_OWNER` · `BASE_NOT_FOUND` · `GIT_FAILED` | `reconcile --apply` without a terminal · the base does not exist · git could not read it |
 | `MERGE_CHECK_ERROR` · `MERGE_NO_CHECKS` | a merge check could not run · `--batch` without `[merge].checks` |
 | `MERGE_CONFIRMATION_STALE` · `MERGE_IN_PROGRESS` · `MERGE_LOCAL_AHEAD` | changed since you confirmed · another merge is running · the local base has unpushed commits |
@@ -809,7 +818,8 @@ code changed after the server started ("restart the client session").
 | `VERDICT_INVALID` · `FINDINGS_REQUIRED` · `FINDING_INCOMPLETE` · `SEVERITY_INVALID` | bad verdict · findings missing · field missing · bad severity |
 | `APPROVED_WITH_SEVERE_FINDING` · `BLOCKED_WITHOUT_NOTES` | `approved` with a severe finding · `blocked` without `notes` |
 | `CRITICAL_PHASE_WITHOUT_USER_OK` | critical merge without the owner's go-ahead |
-| `MERGE_NEEDS_OWNER` | `bifrost merge` without an interactive terminal |
+| `MERGE_NEEDS_OWNER` | `merge`, `mark-merged` or `pr mark-merged` without an interactive terminal |
+| `MERGE_SHA_UNKNOWN` | `pr mark-merged`: no such commit here |
 | `MERGE_NOT_VERIFIED` | head not in the base, or the fetch failed |
 | `MERGE_HEAD_DIVERGED` · `MERGE_CHECK_FAILED` · `MERGE_WRONG_BASE` · `MERGE_DIRTY` | native merge: head moved · a check failed · wrong base checked out · dirty checkout |
 | `MERGE_CONFLICT` · `MERGE_PUSH_FAILED` · `MERGE_HOOK_FAILED` | native merge: conflict (aborted) · push failed 3 times · a `after` hook failed |
@@ -832,6 +842,7 @@ repository of the current directory (also from inside a worktree).
 | Follow | `reconcile [--apply] [--no-fetch]` · `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews [A]] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
 | Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `merge --queue [--batch]` · `mark-merged PHASE --sha S [--no-fetch]` · `pr open\|sync\|mark-merged` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
+| Run | `run [--dry-run] [--reset PHASE]`: starts the configured clients over the queue (see [docs/factory-runner.md](docs/factory-runner.md)) |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
 ### 8.4 Heimdall's guards
@@ -845,7 +856,7 @@ repository of the current directory (also from inside a worktree).
 | The verdict is stored only if reviewer, claim and `head_sha` are unchanged | `submit_review` |
 | A failed worktree creation returns the claim | `start_phase` |
 | A critical phase needs `--user-ok`, from the CLI, at an interactive terminal, with `y` | `submit`, `merge` |
-| Any merge needs the owner at an interactive terminal | `bifrost merge` |
+| Any merge, or recording one by hand, needs the owner at an interactive terminal | `merge`, `mark-merged`, `pr mark-merged`, `reconcile --apply` |
 | The reviewer is never an author of any round (nor, with `review_other_family`, of an author's family) | `claim_review` |
 | What is pushed was checked as merged, and is what the owner confirmed | `bifrost merge` |
 | A verdict leaves the inbox only on `ack` | `inbox`, `ack` |
@@ -1061,7 +1072,7 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   expire automatically; today the implementer resolves it with a new `request_review`, or the owner hands it
   to another agent with `bifrost reassign <phase> <agent>` (allowed outside open/approved reviews).
 - **The owner sets the pace.** `APPROVED` phases keep their agent slot, and merges go one at a time at a
-  terminal (`merge --queue` takes them all after one answer).
+  terminal (`merge --queue` takes all but the critical ones after one answer).
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle
   agent from inside MCP.
 - **Stacking is opt-in.** A phase starts before a dependency is merged only with `stack_on`. After

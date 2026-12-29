@@ -34,9 +34,9 @@ No `bifrost` tools? The client is not registered, or the session started before 
 ## 3. Reviewer
 1. `list_pending()`, or `wait_for(what="reviews", timeout_s=25)`.
 2. `claim_review(review_id=<id>)` **before** you start. The claim lasts 2 hours.
-3. Read the unit, then the change at the reviewed head: `git diff origin/<compare_with>...<head_sha>`, with
-   `compare_with` from `list_pending`. For a stacked phase it is the parent's local branch, without `origin/`. Edit
-   nothing.
+3. Read the unit, then the change at the reviewed head, with `compare_with` from `list_pending`. Edit nothing.
+   - Usual phase: `git diff origin/<compare_with>...<head_sha>`.
+   - Stacked phase (`compare_with` is its parent's local branch): `git diff <compare_with>...<head_sha>`.
 4. Run the gates yourself, in the phase's worktree. Check each acceptance criterion against the code.
 5. `submit_review(review_id=<id>, verdict="...", notes="...", findings=[...])`:
    - `approved`: refused while there is a `BLOCKER` or `MAJOR` finding.
@@ -49,6 +49,9 @@ No `bifrost` tools? The client is not registered, or the session started before 
 |---|---|
 | `SCOPE_VIOLATION` | You changed a file outside `touches`. Undo it, or ask the owner to widen the unit and sync the plan. |
 | `BRANCH_PROTECTED` | You are not in the phase's worktree. Pass `cwd=<worktree>`. |
+| `REVIEW_WRONG_REPOSITORY` | `cwd` is another clone. Pass the `worktree` that `start_phase` returned. |
+| `RUN_PHASE_MISMATCH`, `RUN_ROLE_MISMATCH` | The owner's runner (`bifrost run`) started you for one phase and role. Do only that, then end. |
+| `RUN_BOUNDARY_INVALID` | The run was started without its full limits. Stop and tell the owner. |
 | `PHASE_BLOCKED`, `AGENT_LIMIT` | Not available yet; the message says why. Take another from `ready_work`. |
 | `PHASE_RESERVED_BY_OTHER_AGENT` | It is not yours. If it should be, the owner runs `bifrost reassign`. |
 | `REVIEW_GATE_FAILED` | Read the output, fix, commit, ask again. Never weaken the check. |
