@@ -590,6 +590,15 @@ def parse(text: str, source: str) -> Config:
         raw, _ = _normalize(raw)
     except ValueError as e:
         raise BifrostError(f"{source}: {e}", code="CONFIG_INVALID") from e
+    if "factory" in raw:  # a branch must not choose what runs unattended on the owner's machine
+        # here, not at the top: `bifrost.brain` imports `core`, which imports this module
+        from bifrost.brain.config import user_config_path
+
+        raise BifrostError(
+            f'[factory] goes in {user_config_path()} as [factory."<repo root>"], '
+            f"never in {source}",
+            code="CONFIG_INVALID",
+        )
     unknown_keys = sorted(set(raw) - set(_READERS))
     if unknown_keys:
         raise BifrostError(

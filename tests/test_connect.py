@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from bifrost import cli, connect, core
+from bifrost.brain.config import user_config_path
 from tests.conftest import git, phase
 
 REPO = Path("/projetos/alvo")
@@ -567,3 +568,22 @@ def test_doctor_warns_when_the_base_config_differs_from_the_checkout(repo, tmp_p
     set_deadline(repo, 100, commit=False)
     v = doctor(repo, tmp_path)["gate policy"]
     assert v.ok and v.warning and "differs" in v.detail
+
+
+@pytest.mark.parametrize(
+    ("mode", "warns"),
+    [(0o600, False), (0o400, False), (0o640, True), (0o604, True), (0o620, True)],
+)
+def test_doctor_warns_when_others_can_reach_the_user_config(repo, tmp_path, con, mode, warns):
+    path = user_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("[brain]\n")
+    path.chmod(mode)
+
+    check = doctor(repo, tmp_path).get("user config")
+
+    if not warns:
+        assert check is None
+        return
+    assert check is not None and check.ok and check.warning
+    assert f"chmod 600 {path}" in check.detail

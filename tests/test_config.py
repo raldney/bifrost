@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from bifrost import cli, config, core, plan
+from bifrost.brain.config import user_config_path
 from bifrost.core import BifrostError
 from tests.conftest import commit_file, merge_, phase
 
@@ -483,3 +484,15 @@ def test_common_rules_default_falls_back_to_the_old_file_name(tmp_path):
     # a name the config chose is never replaced
     chosen = config.Config(common_rules=Path("rules.md"))
     assert chosen.common_rules_file(tmp_path) == tmp_path / "rules.md"
+
+
+@pytest.mark.parametrize("text", ["[factory]\n", "factory = false\n", '[factory."/x".impl]\n'])
+def test_a_repository_cannot_declare_the_factory(tmp_path, text):
+    write(tmp_path, text)
+
+    with pytest.raises(BifrostError) as e:
+        config.load(tmp_path)
+
+    message = str(e.value)
+    assert e.value.code == "CONFIG_INVALID" and "valid keys" not in message
+    assert str(user_config_path()) in message[:200]

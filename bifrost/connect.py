@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import time
 import tomllib
@@ -644,6 +645,8 @@ def diagnose(
         v.append(_open_reviews(db_path))
     if compared := _queue_and_git(repo, db_path):
         v.append(compared)
+    if exposed := _exposed_user_config():
+        v.append(exposed)
     gate = _gate(repo, db_path)
     if gate.error:
         v.append(Check("gate policy", False, gate.error, "fix the config of the base"))
@@ -654,6 +657,22 @@ def diagnose(
         if gate.deadline_s is not None and registered.ok:
             v.append(_timeout_check(c, gate.deadline_s))
     return v
+
+
+def _exposed_user_config() -> Check | None:
+    """The user config says what may run unattended: only its owner should read or write it."""
+    # here, not at the top: `bifrost.brain` imports this module
+    from bifrost.brain.config import user_config_path
+
+    path = user_config_path()
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return None
+    if not mode & 0o077:
+        return None
+    detail = f"mode {mode:04o}, open to group or others: chmod 600 {path}"
+    return Check("user config", True, detail, warning=True)
 
 
 def _db(db_path: Path) -> Check:
