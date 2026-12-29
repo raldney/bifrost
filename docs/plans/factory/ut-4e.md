@@ -23,7 +23,7 @@ touches = [
   "tests/test_review_single_and_gate.py",
 ]
 created_at = "2026-12-28"
-updated_at = "2026-12-28"
+updated_at = "2026-12-29"
 +++
 
 # Unit factory-4e: Gate with a deadline, one run at a time, errors apart from failures
@@ -36,13 +36,15 @@ The gate never runs twice for the same head, never hangs a client and never blam
 ## What to build
 1. **Stop first** if factory-4a says the synchronous gate does not hold for a required client: report to the owner, decision 11 has to be revisited.
 2. A file lock per phase under the state directory: a second `request_review` gets `REVIEW_GATE_BUSY`. The same head with an open review returns that review without running the gate.
-3. `[review_gate].total_timeout_s` over `commands`, `verify` and `checks`. Commands run with `procs.py`.
+3. `[review_gate].total_timeout_s` over `commands`, `verify` and `checks`: optional, with no total limit by default
+   (owner's decision, 2026-12-29). It applies only when configured. Commands run with `procs.py`.
 4. `REVIEW_GATE_ERROR` (could not run, timed out) apart from `REVIEW_GATE_FAILED`.
 5. Gate, `critical_paths` and `empty_touches` come from `policy.py`; the review stores where they came from and what `evidence.py` found.
 6. Column `reviews.changed_lines`, from `git diff --shortstat` with `LC_ALL=C`.
 
 ## Acceptance criteria
 - [ ] Two processes asking for the same phase start one gate.
+- [ ] Without `total_timeout_s` the gate has no total limit; with it, a gate that passes it ends in `REVIEW_GATE_ERROR`.
 - [ ] A killed holder does not leave the lock stuck.
 - [ ] No SQLite write transaction is open while a command runs.
 - [ ] A review sent back can be requested again on a new head, and on the same head the gate runs again.
