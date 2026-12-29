@@ -176,6 +176,25 @@ def test_nothing_is_pushed_when_the_phase_moves_during_the_checks(
 
 
 @both_ways
+def test_a_phase_that_moved_before_the_merge_is_not_even_merged(
+    ready, repo, tmp_path, monkeypatch, run
+):
+    real = merge._integration
+
+    def integration_then_request(*args):
+        out = real(*args)
+        monkeypatch.setattr(merge, "_integration", real)
+        new_request(ready, repo)
+        return out
+
+    monkeypatch.setattr(merge, "_integration", integration_then_request)
+    ran = tmp_path / "ran"
+    with closing(core.open_db(ready)) as con, pytest.raises(BifrostError) as e:
+        run(con, repo, checking(f"open('{ran}','w')"))
+    assert e.value.code == "MERGE_CONFIRMATION_STALE" and not ran.exists()
+
+
+@both_ways
 def test_a_moved_phase_is_not_returned_to_its_author(ready, repo, monkeypatch, run):
     fails_merged = "import os,sys; sys.exit(os.path.exists('a.txt'))"
     during_the_checks(monkeypatch, lambda: new_request(ready, repo))
@@ -224,6 +243,19 @@ def test_a_second_merge_is_refused_before_the_question(ready, repo, monkeypatch,
     assert "another merge is running" in capsys.readouterr().err
     assert not asked and not events(ready, "merge_confirmed")
     assert remote(repo) == before and git(repo, "rev-parse", "HEAD") == head
+
+
+def test_the_project_script_waits_its_turn_too(repo, tmp_path, monkeypatch, capsys):
+    db, script, trail = build_phase_approved(repo, tmp_path, critical=False)
+    during_the_question(monkeypatch, lambda: None)
+    fd = os.open(repo / ".git" / "bifrost-merge.lock", os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        assert command(db, repo, "a", "--script", str(script)) == 1
+    finally:
+        os.close(fd)
+    assert "another merge is running" in capsys.readouterr().err
+    assert not Path(trail).exists() and not events(db, "merge_confirmed")
 
 
 @both_ways
