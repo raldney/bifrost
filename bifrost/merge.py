@@ -51,7 +51,7 @@ __all__ = [
 ]  # fmt: skip
 
 LOCK_FILE = "bifrost-merge.lock"
-LANDED_TIMEOUT_S = 30
+FETCH_TIMEOUT_S = 30
 _active = 0  # merges this process is running, see `wait_idle`
 Confirmation = tuple[int, str]  # (review id, head sha) the owner saw when answering
 
@@ -463,10 +463,18 @@ def _took(checkout: Path, base: str) -> bool:
     return git(checkout, "merge-base", "--is-ancestor", "HEAD", remote, check=False).returncode == 0
 
 
+def _fetch_soon(checkout: Path, base: str) -> str:
+    """A fetch for when the signals are held back: it may not wait forever. "" or why it failed."""
+    args = ["git", "-C", str(checkout), "fetch", "-q", "origin", base]
+    r = procs.run(args, cwd=checkout, timeout=FETCH_TIMEOUT_S)
+    if r.exit_code == 0:
+        return ""
+    return r.error or r.output.strip() or f"the fetch did not end in {FETCH_TIMEOUT_S} s"
+
+
 def _landed(checkout: Path, base: str) -> bool:
-    """`_took` for a push cut short, with the signals held back: it may not wait forever."""
-    fetch = ["git", "-C", str(checkout), "fetch", "-q", "origin", base]
-    if procs.run(fetch, cwd=checkout, timeout=LANDED_TIMEOUT_S).exit_code != 0:
+    """`_took` for a push cut short."""
+    if _fetch_soon(checkout, base):
         return False
     remote = f"refs/remotes/origin/{base}"
     found = core._git(checkout, "merge-base", "--is-ancestor", "HEAD", remote, check=False)
@@ -557,7 +565,9 @@ def _mark_merged(
     phase_id, base, sha = f["id"], f["base_branch"], r["head_sha"]
     found: list[str] = []
     try:
-        core._verify_merge(checkout, base, sha, fetch=True)
+        if why := _fetch_soon(checkout, base):
+            found.append(f"could not update origin/{base} ({why})")
+        core._verify_merge(checkout, base, sha, fetch=False)
     except BifrostError as e:
         found.append(str(e))
     if moved := _moved(con, repo, f, r):

@@ -110,6 +110,23 @@ def test_a_push_that_landed_is_recorded_whenever_the_signal_comes(built, repo, m
     assert git(checkout, "rev-parse", "HEAD") == git(repo, "rev-parse", "origin/staging")
 
 
+def test_a_network_that_stalls_after_the_push_does_not_hold_the_merge(built, repo, tmp_path):
+    con, db, _, checkout, _ = built
+    stall = tmp_path / "stall"
+    stall.write_text("#!/bin/sh\nsleep 60\n")
+    stall.chmod(0o755)
+    before = (
+        "import subprocess\nmerge.FETCH_TIMEOUT_S = 1\nreal = merge._push\ndef push(c, b):\n"
+        " out = real(c, b)\n"
+        f" subprocess.run(['git', '-C', str(c), 'config', 'remote.origin.uploadpack', '{stall}'])\n"
+        " return out\nmerge._push = push"
+    )
+    p = subprocess.run(merging(repo, db, checkout, "true", before), env=ENV, timeout=25)
+    assert p.returncode == 0 and core.phase_status(con, PHASE) == "MERGED"
+    data = con.execute("SELECT data FROM events WHERE kind='review_decided' ORDER BY id DESC")
+    assert "could not update origin/staging" in data.fetchone()[0]
+
+
 def test_a_merge_made_by_hand_during_the_checks_is_never_reset_away(built, repo, tmp_path):
     con, _, _, checkout, _ = built
     git(repo, "checkout", "-q", "-b", "mine", "origin/staging")
