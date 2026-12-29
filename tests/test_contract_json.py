@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from bifrost import cli, core, plan
+from bifrost import cli, core, flow, plan
 from tests.conftest import commit_file
 from tests.test_plan import unit
 from tests.test_server import data, run_session
@@ -223,6 +223,25 @@ def test_cli_json_output_keys_are_stable(repo, tmp_path, capsys):
             ]
         )
     }
+
+
+def test_flow_stats_json_keys_are_stable(con):
+    phase_row = {**phase_dict("a"), "touches": ("**",)}
+    del phase_row["id"]
+    core.upsert_phase(con, "a", **phase_row)
+    stats = flow.flow_stats(con)["t"]
+    assert _ks(stats) == sorted(
+        ["phases", "merged", "measured", "start_to_first_review_s", "rounds_per_phase",
+         "approval_to_merge_s", "merged_per_week", "returns_by_first_review_size", "apart"]
+    )  # fmt: skip
+    assert _ks(stats["approval_to_merge_s"]) == ["mean", "median", "n"]
+    sizes = stats["returns_by_first_review_size"]
+    assert _ks(sizes) == ["large", "medium", "small"]
+    assert _ks(sizes["small"]) == ["per_phase", "phases", "returns"]
+    assert _ks(stats["apart"]) == [
+        "merged_before_approval", "no_stage_times", "outside_flow", "unknown_merge_date",
+        "unreadable_size",
+    ]  # fmt: skip
 
 
 def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
