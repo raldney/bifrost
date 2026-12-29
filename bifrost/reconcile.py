@@ -4,7 +4,10 @@ those the owner confirms.
 
 `report` writes nothing and works on a read-only connection. `apply` takes items of a report and
 checks each one again, so a phase that changed since (claimed, reviewed, reverted) is left alone.
-Only local refs are read: whoever calls decides whether to fetch first."""
+Only local refs are read: whoever calls decides whether to fetch first.
+
+Limit, from `gitproof`: only a revert of the proving merge is seen. A phase merged through a side
+branch stays proven after the outer merge is reverted on the base."""
 
 from __future__ import annotations
 
@@ -30,6 +33,7 @@ class Item:
     reason: str  # why it cannot be recorded; "" when it can
     detail: str
     claim: tuple[Any, ...]  # holder, session, status and last review: must not change until apply
+    ahead: bool = False  # the branch has commits the base lacks: show it before confirming
 
     @property
     def recordable(self) -> bool:
@@ -100,14 +104,24 @@ def _contains(repo: Path, commit: str, head: str) -> bool:
     return core._git(repo, "merge-base", "--is-ancestor", head, commit, check=False).returncode == 0
 
 
+def _reviewed_head(con: sqlite3.Connection, phase_id: str) -> tuple[str, str]:
+    """(head, verdict) of the last review that was not replaced; ("", "") when there is none."""
+    r = con.execute(
+        "SELECT head_sha, verdict FROM reviews WHERE phase_id=?"
+        " AND COALESCE(verdict, '') <> 'superseded' ORDER BY id DESC LIMIT 1",
+        (phase_id,),
+    ).fetchone()
+    return (str(r["head_sha"]), str(r["verdict"])) if r else ("", "")
+
+
 def _judge(
     con: sqlite3.Connection, repo: Path, f: sqlite3.Row, histories: _Histories, now: float
 ) -> Item:
     phase_id, branch = str(f["id"]), str(f["branch"])
     base = _root_base(con, f)
     claim = core._claim_snapshot(con, phase_id, now)
-    last = core._last_review(con, phase_id)
-    approved = str(last["head_sha"]) if last and last["verdict"] == "approved" else None
+    head, verdict = _reviewed_head(con, phase_id)
+    approved = head if verdict == "approved" else None
     ref, history, reason, detail = histories.get(base)
     proof = None
     if history is not None:
@@ -117,17 +131,21 @@ def _judge(
         else:
             proof = found
     status = core.phase_status(con, phase_id, now)
+    ahead = False
     if proof is not None:
+        ahead = _ahead(repo, ref, branch)
         if f["pr_url"]:
             reason, detail = "has_pull_request", "`bifrost pr sync` records it"
-        elif approved and proof.method == "subject" and not _contains(repo, proof.sha, approved):
-            reason = "approved_head_not_merged"
-            detail = f"the merge {proof.sha[:12]} lacks the approved head {approved[:12]}"
+        elif head and not _contains(repo, proof.sha, head):
+            reason = "reviewed_head_not_merged"
+            detail = f"the merge {proof.sha[:12]} lacks the reviewed head {head[:12]}"
         elif status == "IN_PROGRESS" and _session_alive(con, f["claimed_session"]):
             reason, detail = "session_alive", f"{f['claimed_by']} is working on it"
-        elif status == "IN_PROGRESS" and _ahead(repo, ref, branch):
+        elif status == "IN_PROGRESS" and ahead:
             reason, detail = "branch_ahead", f"{branch} has commits {ref} lacks"
-    return Item(phase_id, branch, base, status, proof, reason, detail, claim)
+        elif ahead:
+            detail = f"{branch} has commits {ref} lacks: recording leaves them out"
+    return Item(phase_id, branch, base, status, proof, reason, detail, claim, ahead)
 
 
 def _open_rows(con: sqlite3.Connection) -> list[sqlite3.Row]:
@@ -152,6 +170,8 @@ def _changed(seen: Item, fresh: Item) -> str:
         return f"{fresh.reason}: {fresh.detail}"
     if seen.proof is None or fresh.proof is None or fresh.proof.sha != seen.proof.sha:
         return "the merge that proves it changed since the report"
+    if fresh.ahead and not seen.ahead:
+        return "the branch got commits the base lacks since the report"
     return ""
 
 

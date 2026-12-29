@@ -276,7 +276,7 @@ def test_an_approved_head_missing_from_the_merge_is_not_recorded(con, repo):
 
     item = by_phase(con, repo)["a"]
 
-    assert not item.recordable and item.reason == "approved_head_not_merged"
+    assert not item.recordable and item.reason == "reviewed_head_not_merged"
 
 
 def test_a_stacked_row_with_the_parents_branch_as_base_is_proven_on_the_root(con, repo):
@@ -300,3 +300,83 @@ def test_another_merge_than_the_one_confirmed_is_not_recorded(con, repo):
     done = apply(con, repo, items)
 
     assert done.recorded == [] and "merge that proves it changed" in done.skipped[0][1]
+
+
+def second_round(con, repo, verdict: str | None, **columns: Any) -> None:
+    """Merged once in git, then one more commit on the branch and a review of it."""
+    delivered(con, repo, "a")
+    git(repo, "checkout", "-q", "feat/a")
+    commit_file(repo, "second-round.txt")
+    reviewed(con, repo, "a", verdict)
+    git(repo, "checkout", "-q", "integ")
+    for name, value in columns.items():
+        con.execute(f"UPDATE reviews SET {name}=?", (value,))
+
+
+@pytest.mark.parametrize(
+    ("verdict", "columns"),
+    [
+        (None, {}),
+        (None, {"status": "CLAIMED", "claimed_by": "c1", "claim_until": T0 + 100}),
+        ("changes_requested", {}),
+        ("blocked", {}),
+    ],
+    ids=["pending", "claimed", "changes_requested", "blocked"],
+)
+def test_a_reviewed_head_outside_the_merge_is_not_recorded(con, repo, verdict, columns):
+    second_round(con, repo, verdict, **columns)
+
+    item = by_phase(con, repo)["a"]
+
+    assert not item.recordable and item.reason == "reviewed_head_not_merged"
+    assert reconcile.apply(con, repo, [item], T0).recorded == []
+    assert con.execute("SELECT verdict FROM reviews").fetchone()[0] == verdict
+
+
+def test_a_superseded_review_does_not_hide_or_replace_the_one_before_it(con, repo):
+    second_round(con, repo, "changes_requested")
+    reviewed(con, repo, "a", "superseded", head=git(repo, "rev-parse", "feat/a~1"))
+
+    assert by_phase(con, repo)["a"].reason == "reviewed_head_not_merged"
+
+
+def test_the_item_says_that_the_branch_has_work_the_base_lacks(con, repo):
+    delivered(con, repo, "a")
+    delivered(con, repo, "b")
+    git(repo, "checkout", "-q", "feat/a")
+    commit_file(repo, "more.txt")
+    git(repo, "checkout", "-q", "integ")
+
+    items = by_phase(con, repo)
+
+    assert items["a"].recordable and items["a"].ahead and "feat/a" in items["a"].detail
+    assert not items["b"].ahead and items["b"].detail == ""
+
+
+def test_work_that_appears_after_the_report_on_an_open_phase_stops_the_record(con, repo):
+    delivered(con, repo, "a")
+    items = reconcile.report(con, repo, T0)
+    git(repo, "checkout", "-q", "feat/a")
+    commit_file(repo, "more.txt")
+    git(repo, "checkout", "-q", "integ")
+
+    assert apply(con, repo, items).recorded == []
+
+
+def test_rows_stacked_on_each_other_do_not_loop(con, repo):
+    register(con, "a", base="feat/b")
+    register(con, "b", base="feat/a")
+    con.execute("UPDATE phases SET stacked_on='b' WHERE id='a'")
+    con.execute("UPDATE phases SET stacked_on='a' WHERE id='b'")
+
+    assert {i.reason for i in by_phase(con, repo).values()} == {"base_missing"}
+
+
+def test_a_phase_dropped_after_the_report_is_skipped_as_dropped(con, repo):
+    delivered(con, repo, "a")
+    items = reconcile.report(con, repo, T0)
+    con.execute("UPDATE phases SET dropped_at=?", (T0,))
+
+    done = apply(con, repo, items)
+
+    assert done.recorded == [] and "dropped" in done.skipped[0][1]
