@@ -103,6 +103,9 @@ def test_replacing_an_open_review_keeps_who_opened_it_out(con, repo):
     review = ask(con, wt, "g-5", content="more\n")
     assert refusal(con, "g-1", review) == "REVIEWER_IS_AUTHOR"
     assert refusal(con, "g-5", review) == "REVIEWER_IS_AUTHOR"
+    # both stay on record: g-5 is still an author after the phase leaves its hands
+    rows = con.execute("SELECT implemented_by, status FROM reviews ORDER BY id").fetchall()
+    assert [tuple(r) for r in rows] == [("g-1", "SUPERSEDED"), ("g-5", "PENDING")]
 
 
 def test_a_holder_renamed_on_wake_cannot_review_its_own_work(con, repo):
