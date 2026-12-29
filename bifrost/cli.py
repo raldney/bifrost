@@ -1,6 +1,7 @@
 """bifrost CLI: inspection, seed and the actions only the user takes (critical-phase go-ahead)."""
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import os
@@ -19,6 +20,8 @@ from bifrost import (
     core,
     docscheck,
     env,
+    factory_config,
+    factory_run,
     flow,
     guard,
     memory,
@@ -35,6 +38,7 @@ from bifrost import (
 )
 from bifrost import init as init_module
 from bifrost.brain import cli as brain_cli
+from bifrost.brain.config import user_config_path
 from bifrost.config import Config
 from bifrost.log import log
 from bifrost.tui import themes as tui_themes
@@ -279,6 +283,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             return _reconcile(con, repo, args)
         case "stats":
             return _stats(con)
+        case "run":
+            return _run_factory(con, repo, args)
         case "merge":
             return _merge(con, repo, args)
         case "pr":
@@ -744,6 +750,30 @@ def _reconcile(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) ->
     }
 
 
+def _run_factory(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost run`: the configured clients over the queue. A client failure is an error."""
+    if args.reset:
+        return {"phase": args.reset, "reset": factory_run.reset(con, args.reset)}
+    found = factory_config.load(repo)
+    if found is None:
+        raise core.BifrostError(
+            f'the runner is off: declare [factory."{repo}"] in {user_config_path()} '
+            "(docs/factory-runner.md)",
+            code="FACTORY_OFF",
+        )
+    cfg = config_module.load(repo)
+    if args.dry_run:
+        return factory_run.dry_run(con, repo, found, config=cfg)
+    try:
+        report = factory_run.run(con, repo, found, config=cfg)
+    except KeyboardInterrupt as e:
+        raise core.BifrostError("run interrupted", code="RUN_INTERRUPTED") from e
+    if report.stopped.startswith("client failure"):
+        _print(dataclasses.asdict(report))
+        raise core.BifrostError(report.stopped, code="RUN_CLIENT_FAILURE")
+    return dataclasses.asdict(report)
+
+
 def _execute(args: argparse.Namespace) -> Any:
     repo = _repo(args)
     if args.command == "reconcile" and args.apply and not _interactive_terminal():
@@ -774,6 +804,7 @@ def _execute(args: argparse.Namespace) -> Any:
                 | "merge"
                 | "pr"
                 | "state"
+                | "run"
             ):
                 return _extras(con, repo, args)
             case "seed" | "export":
@@ -1001,6 +1032,12 @@ def build_parser() -> argparse.ArgumentParser:
     reconcile_cmd.add_argument(
         "--no-fetch", action="store_true", help="reads the local refs as they are"
     )
+    run_cmd = sub.add_parser(
+        "run", help="starts the configured clients over the queue (docs/factory-runner.md)"
+    )
+    only = run_cmd.add_mutually_exclusive_group()
+    only.add_argument("--dry-run", action="store_true", help="shows what would start")
+    only.add_argument("--reset", metavar="PHASE", help="forgets the failed attempts of a phase")
     sub.add_parser("status", help="phases and derived status")
     sub.add_parser("pending", help="reviews waiting for a reviewer")
     sub.add_parser("agents", help="agents connected right now")
