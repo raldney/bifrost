@@ -17,6 +17,16 @@ LEGACY = {
 }
 
 
+# What tells a server who it is and what its run may do. The commands of a gate do not need it, and
+# what they print is kept with the review for other agents to read.
+_OWN = ("BIFROST_ADMIN", "BIFROST_ONLY_PHASE", "BIFROST_ROLE", "BIFROST_RUN_TOKEN")
+
+
+def for_checks() -> dict[str, str]:
+    """This process's environment, for a gate command or a `[merge].checks` one."""
+    return {k: v for k, v in os.environ.items() if k not in _OWN}
+
+
 def read(new: str, old: str, default: str | None = None) -> str | None:
     """The value of `new`, else of `old`, else `default`."""
     if new in os.environ:

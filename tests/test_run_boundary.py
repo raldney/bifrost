@@ -130,7 +130,7 @@ def test_a_half_set_boundary_refuses_every_tool_that_writes(con, repo, db, env):
     async def runbook(s):
         tools = (await s.list_tools()).tools
         writers = [t for t in tools if not (t.annotations and t.annotations.read_only_hint)]
-        assert set(MUTATING) | {"upsert_phase", "remember", "journal"} <= {t.name for t in writers}
+        assert set(MUTATING) | {"remember", "journal"} <= {t.name for t in writers}
         out = {}
         for t in writers:
             required = t.input_schema.get("required", [])

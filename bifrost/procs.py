@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -23,6 +24,16 @@ OUTPUT_LIMIT = 64 * 1024
 _CHUNK = 64 * 1024
 _TICK_S = 0.05
 _FLUSH_S = 0.5
+_STOP_ALL_GRACE_S = 0.3  # who asked this process to end may kill it soon after
+# sent from outside (out of memory, somebody's `kill`), directly or as a shell reports it
+_KILLED = frozenset({-signal.SIGKILL, -signal.SIGTERM, 128 + signal.SIGKILL, 128 + signal.SIGTERM})
+# a terminal obeys these, and the output belongs to whoever wrote the command: colours, titles,
+# clipboard writes, then any control character left
+_SEQUENCE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_].*?(?:\x07|\x1b\\)|[ -/]*[0-~])", re.S)
+_CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+_running: set[int] = set()  # process groups of the commands running now, in any thread
+_stopping = False
 
 
 @dataclass(frozen=True)
@@ -34,6 +45,12 @@ class Result:
     duration: float
     output: str  # tail of stdout and stderr, interleaved
     error: str = ""  # why it could not start
+
+    @property
+    def broken(self) -> bool:
+        """It did not start, did not end in time or was killed from outside: that says nothing
+        about what it was testing. A crash of its own (SIGSEGV, SIGABRT) does."""
+        return self.ended != "finished" or self.exit_code in _KILLED
 
 
 class _Tail:
@@ -65,7 +82,13 @@ class _Tail:
         self._selector.close()
 
     def text(self) -> str:
-        return self._data.decode("utf-8", errors="replace")
+        return _plain(self._data.decode("utf-8", errors="replace"))
+
+
+def _plain(text: str) -> str:
+    """`text` with nothing a terminal would obey; a carriage return becomes a new line."""
+    text = _SEQUENCE.sub("", text).replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL.sub("", text)
 
 
 def _signal_group(pgid: int, signum: int) -> bool:
@@ -91,6 +114,20 @@ def _stop_group(process: subprocess.Popen[bytes], tail: _Tail, grace: float) -> 
         process.wait()
 
 
+def stop_all() -> None:
+    """Ends every command now running, for a process that is about to end: SIGTERM, a short wait,
+    SIGKILL. No other command starts afterwards. Callable from a signal handler."""
+    global _stopping
+    _stopping = True
+    for pgid in tuple(_running):
+        _signal_group(pgid, signal.SIGTERM)
+    end = time.monotonic() + _STOP_ALL_GRACE_S
+    while time.monotonic() < end and any(_signal_group(p, 0) for p in tuple(_running)):
+        time.sleep(_TICK_S)
+    for pgid in tuple(_running):  # read again: one may have started just before
+        _signal_group(pgid, signal.SIGKILL)
+
+
 def run(
     args: Sequence[str],
     *,
@@ -108,6 +145,8 @@ def run(
     started = time.monotonic()
     if not args:
         return Result("not_started", None, 0.0, "", "empty command")
+    if _stopping:
+        return Result("not_started", None, 0.0, "", "bifrost is stopping")
     try:
         process = subprocess.Popen(
             list(args),
@@ -121,6 +160,7 @@ def run(
     except (OSError, ValueError) as e:
         error = f"{type(e).__name__}: {e}"
         return Result("not_started", None, time.monotonic() - started, "", error)
+    _running.add(process.pid)
     assert process.stdout is not None
     with process.stdout:
         tail = _Tail(process.stdout.fileno(), limit)
@@ -130,7 +170,10 @@ def run(
             exit_code = process.poll()
             duration = time.monotonic() - started
         finally:
-            _stop_group(process, tail, grace)
+            try:
+                _stop_group(process, tail, grace)
+            finally:
+                _running.discard(process.pid)
         tail.flush()
     ended = "timed_out" if exit_code is None else "finished"
     return Result(ended, exit_code, duration, tail.text())

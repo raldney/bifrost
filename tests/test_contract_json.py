@@ -289,7 +289,7 @@ def test_reconcile_json_keys_are_stable(con, repo, tmp_path, capsys, monkeypatch
     report = json.loads(capsys.readouterr().out)
     assert set(report) == {"recordable", "refused", "counts"}
     common = {"phase", "branch", "base", "status", "detail"}
-    assert set(report["recordable"][0]) == common | {"merge_sha", "merged_at"}
+    assert set(report["recordable"][0]) == common | {"merge_sha", "merged_at", "proved_by"}
     assert set(report["refused"][0]) == common | {"reason"}
     assert set(report["counts"]) == {"recordable", "refused"}
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)

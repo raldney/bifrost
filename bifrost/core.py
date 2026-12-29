@@ -35,6 +35,7 @@ from bifrost.config import (
     ReviewGate,
     command_list,
 )
+from bifrost.env import for_checks
 from bifrost.errors import BifrostError
 from bifrost.evidence import scan_diff
 from bifrost.globs import matches
@@ -359,7 +360,8 @@ def _git(
 
 
 def _base_ref(cwd: Path, base_branch: str) -> str:
-    for ref in (f"origin/{base_branch}", base_branch):
+    # full names: a local branch or tag called `origin/<base>` must not take the remote's place
+    for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
     raise BifrostError(
@@ -920,7 +922,7 @@ def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, 
 def _stack_ref(cwd: Path, branch: str) -> str:
     """The parent's branch as git knows it here: the local one (the freshest: its worktree lives
     in this repository), else the remote's."""
-    for ref in (f"refs/heads/{branch}", f"origin/{branch}"):
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
     raise BifrostError(
@@ -954,7 +956,8 @@ def _prepare_worktree(
     reused = destination.exists()
     if not reused:
         ref = _compare_ref(repo, f, parent)
-        exists = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
+        local = f"refs/heads/{f['branch']}"
+        exists = _git(repo, "rev-parse", "--verify", "--quiet", local, check=False)
         if exists.returncode == 0:
             _git(repo, "worktree", "add", "-q", str(destination), f["branch"])
         else:
@@ -1044,6 +1047,8 @@ def _run_command(
     r = procs.run(command, cwd=cwd, timeout=timeout, env=env)
     if r.ended == "not_started":
         return _Run(127, f"could not start: {r.error}", True)
+    if r.ended == "finished" and r.broken:
+        return _Run(r.exit_code or 0, f"{r.output}\nkilled from outside, not a failure of it", True)
     if r.ended == "timed_out":
         name = "total_timeout_s" if total_is_next else "timeout_s"
         return _Run(124, f"{r.output}\ntimed out ({name})", True)
@@ -1083,7 +1088,7 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate, limits: _Limits) ->
             failures.append((True, f"$ {template}\ncould not be read: {e}"))
             continue
         cmd = [x for p in parts for x in (targets if p == FILES_PLACEHOLDER else [p])]
-        r = _run_command(cmd, base, limits)
+        r = _run_command(cmd, base, limits, for_checks())
         if r.exit_code != 0:
             shown = " ".join(shlex.quote(x) for x in cmd)
             output = "\n".join(r.output.strip().splitlines()[-40:])
@@ -1126,7 +1131,7 @@ def _run_checks(
     """Runs each command as written and returns what was seen: command, exit code, seconds and
     the tail of the output. Refuses if any fails. `extra_env` is the phase's own variables, so
     the suite uses the ports and names the agent was given."""
-    env = {**os.environ, **extra_env}
+    env = {**for_checks(), **extra_env}
     seen: list[dict[str, Any]] = []
     failures: list[tuple[bool, str]] = []
     for command in commands:
@@ -1370,6 +1375,21 @@ def _claimable(
             code="PHASE_RESERVED_BY_OTHER_AGENT",
         )
     return _claim_for(con, f, agent, session, now)
+
+
+def check_same_repository(repo: Path, cwd: Path) -> None:
+    """Refuses a `cwd` that is not a checkout of `repo`. Another clone has its own `origin/<base>`,
+    and with it a gate, a scope check and critical paths of its own choosing."""
+
+    def common(where: Path) -> str:
+        found = _git(where, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        return os.path.realpath(found.stdout.strip()) if found.returncode == 0 else ""
+
+    if not common(cwd) or common(cwd) != common(repo):
+        raise BifrostError(
+            f"{cwd} is not a worktree of {repo}; pass the `worktree` start_phase returned",
+            code="REVIEW_WRONG_REPOSITORY",
+        )
 
 
 def review_phase(con: sqlite3.Connection, cwd: Path, config: Config | None = None) -> sqlite3.Row:
@@ -1704,9 +1724,10 @@ def _verify_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> N
             code="MERGE_NOT_VERIFIED",
         )
     ref = _base_ref(repo, base_branch)
+    shown = ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
     if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
         raise BifrostError(
-            f"{head_sha[:8]} is not an ancestor of {ref}: the merge was not verified",
+            f"{head_sha[:8]} is not an ancestor of {shown}: the merge was not verified",
             code="MERGE_NOT_VERIFIED",
         )
 
@@ -2267,6 +2288,8 @@ def set_merged(
     """Stores `merged_sha`; the first time, also the event. The caller holds the transaction."""
     first = _phase(con, phase_id)["merged_sha"] is None
     con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+    left = con.execute("SELECT id FROM reviews WHERE phase_id=? AND verdict IS NULL", (phase_id,))
+    _supersede(con, [int(r["id"]) for r in left])  # nothing is left to decide
     if first:
         note_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent=agent, now=now)
 
@@ -2564,6 +2587,13 @@ def _free_name(base: str, busy: set[str]) -> str:
     return f"{base}-{n}"
 
 
+# The claim is still its session's. A server started before `claimed_session` existed takes a phase
+# over without writing it, and the row then names the session of the previous holder.
+_HOLDER = (
+    " claimed_by=(SELECT h.agent FROM agents AS h WHERE h.session=phases.claimed_session)"
+)
+
+
 def agent_wake(
     con: sqlite3.Connection,
     agent: str,
@@ -2595,7 +2625,7 @@ def agent_wake(
         )  # fmt: skip
         con.execute(
             "UPDATE phases SET claimed_session=?, claimed_by=? WHERE claimed_session=?"
-            " AND started=1 AND merged_sha IS NULL AND lease_until>=?",
+            " AND started=1 AND merged_sha IS NULL AND lease_until>=? AND" + _HOLDER,
             (new, name, session, now),
         )
     return name, new
@@ -2617,7 +2647,7 @@ def agent_heartbeat(con: sqlite3.Connection, session: str, now: float | None = N
         con.execute("UPDATE agents SET last_seen=? WHERE session=?", (now, session))
         con.execute(
             "UPDATE phases SET lease_until=? WHERE claimed_session=? AND started=1"
-            " AND merged_sha IS NULL AND lease_until>=?",
+            " AND merged_sha IS NULL AND lease_until>=? AND" + _HOLDER,
             (now + PHASE_LEASE_S, session, now),
         )
 
@@ -2633,7 +2663,8 @@ def _expire_claims(con: sqlite3.Connection, session: str, now: float) -> None:
     """The session is gone for good: its phases in progress become ABANDONED at once. Phases in
     review, sent back or approved do not depend on the lease. The caller holds the write lock."""
     held = con.execute(
-        "SELECT id FROM phases WHERE claimed_session=? AND lease_until>=?", (session, now)
+        "SELECT id FROM phases WHERE claimed_session=? AND lease_until>=? AND" + _HOLDER,
+        (session, now),
     ).fetchall()
     for r in held:
         if phase_status(con, r["id"], now) == "IN_PROGRESS":
@@ -2690,7 +2721,7 @@ def reap_dead(con: sqlite3.Connection, now: float | None = None) -> None:
     rows = con.execute(
         "SELECT * FROM agents WHERE ended_at IS NULL OR session IN (SELECT claimed_session"
         " FROM phases WHERE claimed_session IS NOT NULL AND merged_sha IS NULL"
-        " AND lease_until>=?)",
+        " AND lease_until>=? AND" + _HOLDER + ")",
         (now,),
     ).fetchall()
     for r in rows:

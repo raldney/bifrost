@@ -59,6 +59,23 @@ def _as_table(where: str, value: Any) -> dict[str, Any]:
     raise _invalid(f"{where} must be a table")
 
 
+def _through(path: Path, repo: Path) -> bool:
+    """Is absolute `path`, or any symbolic link followed on the way to it, inside `repo`? A branch
+    could point a link kept there somewhere else."""
+    left, here = list(reversed(path.parts[1:])), Path("/")
+    for _ in range(1000):  # a cycle of links ends somewhere
+        if here.is_relative_to(repo):
+            return True
+        if not left:
+            return False
+        here = here.parent if (part := left.pop()) == ".." else here / part
+        if here.is_symlink() and not here.is_relative_to(repo):
+            target = here.readlink()
+            here = Path("/") if target.is_absolute() else here.parent
+            left += reversed([p for p in target.parts if p != "/"])
+    return True
+
+
 def _program(where: str, program: str, repo: Path) -> None:
     """A bare name looked up in PATH, or an absolute path outside the repository. Anything else
     would let the files of a branch decide what runs."""
@@ -69,7 +86,7 @@ def _program(where: str, program: str, repo: Path) -> None:
             f"{where}: the program must be a name found in PATH or an absolute path, "
             f"without placeholders, got {program!r}"
         )
-    if absolute and Path(program).resolve().is_relative_to(repo):
+    if absolute and _through(Path(program), repo):
         raise _invalid(f"{where}: the program {program!r} is inside the repository")
 
 
@@ -165,7 +182,7 @@ def load(repo: Path) -> Factory | None:
     path, repo = user_config_path(), repo.resolve()
     if not path.exists():
         return None
-    if path.resolve().is_relative_to(repo):
+    if _through(path.absolute(), repo):
         raise _invalid("this file is inside the repository, where a branch could change it")
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))

@@ -32,6 +32,7 @@ from bifrost import (
     plan,
     pr,
     reconcile,
+    signals,
     specs,
     state_mirror,
     sync,
@@ -601,7 +602,7 @@ def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -
     if args.pr_action == "sync":
         return pr.sync_prs(con, repo)
     if args.pr_action == "mark-merged":
-        return pr.mark_pr_merged(con, args.phase, sha=args.sha or "")
+        return pr.mark_pr_merged(con, repo, args.phase, sha=args.sha or "")
     cfg = config_module.load(repo)
     f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok or not cfg.merge.pr_require_owner)
     if cfg.merge.pr_require_owner:
@@ -712,6 +713,7 @@ def _reconcile_item(item: reconcile.Item) -> dict[str, Any]:
     if item.proof is not None and item.recordable:
         return {
             **found, "merge_sha": item.proof.sha, "merged_at": item.proof.merged_at,
+            "proved_by": item.proof.method,
             "detail": item.detail,
         }  # fmt: skip
     return {**found, "reason": item.reason, "detail": item.detail}
@@ -741,6 +743,9 @@ def _reconcile(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) ->
     question = f"Record {len(ready)} phase(s) as merged: {', '.join(x.phase for x in ready)}"
     if ahead := [x.phase for x in ready if x.ahead]:
         question += f" (commits of {', '.join(ahead)} not in the base are left out)"
+    named = [x.phase for x in ready if x.proof is not None and x.proof.method == "subject"]
+    if named:
+        question += f" (only a merge message says so for {', '.join(named)})"
     if not owner.ask_terminal(question + "? [y/N]: "):
         raise core.BifrostError("not confirmed; nothing was stored")
     done = reconcile.apply(con, repo, ready)
@@ -774,14 +779,26 @@ def _run_factory(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
     return dataclasses.asdict(report)
 
 
+def _owner_only(args: argparse.Namespace) -> str:
+    """The code a command is refused with when there is no terminal; "" for one anybody may run.
+    The commands that ask a question check for themselves."""
+    match args.command:
+        case "mark-merged":
+            return "MERGE_NEEDS_OWNER"
+        case "pr" if args.pr_action == "mark-merged":
+            return "MERGE_NEEDS_OWNER"
+        case "reconcile" if args.apply:
+            return "RECONCILE_NEEDS_OWNER"
+        # it starts clients unattended: the owner alone decides when, `--dry-run` shows what
+        case "run" if not args.dry_run:
+            return "RUN_NEEDS_OWNER"
+        case _:
+            return ""
+
+
 def _execute(args: argparse.Namespace) -> Any:
     repo = _repo(args)
-    if args.command == "reconcile" and args.apply and not _interactive_terminal():
-        code = "RECONCILE_NEEDS_OWNER"
-        raise core.BifrostError(owner.terminal_refusal(code), code=code)
-    # the runner starts clients unattended: the owner alone decides when, `--dry-run` shows what
-    if args.command == "run" and not args.dry_run and not _interactive_terminal():
-        code = "RUN_NEEDS_OWNER"
+    if (code := _owner_only(args)) and not _interactive_terminal():
         raise core.BifrostError(owner.terminal_refusal(code), code=code)
     con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
@@ -1310,6 +1327,8 @@ def _tui(args: argparse.Namespace) -> int:
     poll_interval = tui_themes.read_poll_interval(config)
     if args.project is not None and not _known_project(args.project):
         raise core.BifrostError(f"unknown project: {args.project}", code="PROJECT_UNKNOWN")
+    # the merge runs in a thread: its checks are stopped and its clean-up gets time to end
+    signals.stop_commands_first(merge.wait_idle)
     _launch_tui(appearance=appearance, project=args.project, poll_interval=poll_interval)
     return 0
 

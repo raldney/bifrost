@@ -270,7 +270,10 @@ def test_mark_pr_merged_manual_fallback(approved_phase, repo, monkeypatch):
         lambda _r, *a: _ok("[]" if a[:2] == ("pr", "list") else f"{PR_URL}\n"),
     )
     pr.open_pr(con, repo, Config(merge=MergeCfg(strategy="pr")), "ld-1")
-    res = pr.mark_pr_merged(con, "ld-1", sha="cafebabe" * 5)
+    with pytest.raises(BifrostError) as e:
+        pr.mark_pr_merged(con, repo, "ld-1", sha="cafebabe" * 5)
+    assert e.value.code == "MERGE_SHA_UNKNOWN" and core.phase_status(con, "ld-1") == "PR_OPEN"
+    res = pr.mark_pr_merged(con, repo, "ld-1", sha=git(repo, "rev-parse", "origin/integ"))
     assert res["merge"] == "ok"
     assert core.phase_status(con, "ld-1") == "MERGED"
 
@@ -302,7 +305,10 @@ def test_cli_merge_refuses_when_strategy_is_pr_and_pr_commands_work(
     payload = json.loads(out)
     assert payload["pr_url"] == PR_URL
 
-    # `bifrost pr mark-merged` closes it manually
+    # `bifrost pr mark-merged` closes it manually, for the owner only
+    assert cli.main(["--repo", str(repo), "--db", str(db), "pr", "mark-merged", "ld-1"]) == 1
+    assert "MERGE_NEEDS_OWNER" in capsys.readouterr().err
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     code = cli.main(["--repo", str(repo), "--db", str(db), "pr", "mark-merged", "ld-1"])
     out, err = capsys.readouterr()
     assert code == 0, err

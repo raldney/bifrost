@@ -101,7 +101,7 @@ def pr_sync(con, repo, head, monkeypatch, tmp_path):
 
 
 def pr_manual(con, repo, head, monkeypatch, tmp_path):
-    pr.mark_pr_merged(con, "a")
+    pr.mark_pr_merged(con, repo, "a")
     return con
 
 

@@ -83,10 +83,15 @@ def _root_base(con: sqlite3.Connection, f: sqlite3.Row) -> str:
     return base
 
 
-def _session_alive(con: sqlite3.Connection, session: str | None) -> bool:
-    """A session closed for silence still holds its phase while its process lives."""
-    row = con.execute("SELECT * FROM agents WHERE session=?", (session,)).fetchone()
-    return row is not None and not core._dead(row)
+def _session_alive(con: sqlite3.Connection, f: sqlite3.Row) -> bool:
+    """A session closed for silence still holds its phase while its process lives. A phase whose
+    session is another agent's was taken over by an old server (`core._HOLDER`): any session of
+    its holder counts."""
+    row = con.execute("SELECT * FROM agents WHERE session=?", (f["claimed_session"],)).fetchone()
+    if row is None or row["agent"] == f["claimed_by"]:
+        return row is not None and not core._dead(row)
+    rows = con.execute("SELECT * FROM agents WHERE agent=?", (f["claimed_by"],))
+    return any(not core._dead(r) for r in rows)
 
 
 def _ahead(repo: Path, base_ref: str, branch: str) -> bool:
@@ -139,7 +144,7 @@ def _judge(
         elif head and not _contains(repo, proof.sha, head):
             reason = "reviewed_head_not_merged"
             detail = f"the merge {proof.sha[:12]} lacks the reviewed head {head[:12]}"
-        elif status == "IN_PROGRESS" and _session_alive(con, f["claimed_session"]):
+        elif status == "IN_PROGRESS" and _session_alive(con, f):
             reason, detail = "session_alive", f"{f['claimed_by']} is working on it"
         elif status == "IN_PROGRESS" and ahead:
             reason, detail = "branch_ahead", f"{branch} has commits {ref} lacks"
@@ -188,10 +193,6 @@ def _record(
         if why := _changed(seen, fresh):
             return why
         assert fresh.proof is not None
-        rows = con.execute(
-            "SELECT id FROM reviews WHERE phase_id=? AND verdict IS NULL", (seen.phase,)
-        )
-        core._supersede(con, [int(r["id"]) for r in rows])
         core.set_merged(
             con, seen.phase, fresh.proof.sha, via="reconcile", merged_at=fresh.proof.merged_at,
             agent="owner", now=now,

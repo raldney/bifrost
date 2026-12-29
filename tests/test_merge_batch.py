@@ -479,8 +479,7 @@ def test_a_stopped_batch_says_when_it_could_not_undo_its_merges(
 def test_an_error_after_every_phase_of_the_base_was_returned_is_still_told(
     con, repo, tmp_path, monkeypatch
 ):
-    three_approved(con, repo)
-    commit_file(repo, "a.txt", "something else\n", "conflita")
+    three_approved(con, repo, ("QUEBRA\n", "x\n", "x\n"))
     commit_file(repo, "owner.txt", "v1\n")
     git(repo, "push", "-q", "origin", "integ")
     real = merge._settle
@@ -491,11 +490,46 @@ def test_an_error_after_every_phase_of_the_base_was_returned_is_still_told(
         return left
 
     monkeypatch.setattr(merge, "_settle", settle_then_edit)
-    r = merge_batch(con, repo, checks(tmp_path), ["a"])
+    r = merge_batch(con, repo, checks(tmp_path, QUEBRA), ["a"])
     assert [x["phase"] for x in r["returned"]] == ["a"]
     (told,) = r["failed"]
     assert (told["phase"], told["base"], told["code"]) == ("", "integ", "MERGE_DIRTY")
     assert (repo / "owner.txt").read_text() == "edited by hand\n"
+
+
+def test_a_phase_that_conflicts_only_with_one_left_out_stays_approved(con, repo, tmp_path):
+    phase(con, "a", touches=("**",))
+    approved(con, repo, "a", "QUEBRA\n")
+    con.execute("UPDATE phases SET touches='[\"none\"]' WHERE id='a'")  # so `b` may touch a.txt
+    phase(con, "b", touches=("a.txt",))
+    wt = Path(core.start_phase(con, repo, "impl-b", "b", fetch=False)["worktree"])
+    commit_file(wt, "a.txt", "good\n")
+    review = core.request_review(con, wt, "impl-b", "s", "t")["review"]
+    core.claim_review(con, "rev", review)
+    core.submit_review(con, repo, "rev", review, "approved", fetch=False)
+    integration(repo)
+    r = merge_batch(con, repo, checks(tmp_path, QUEBRA), ["a", "b"])
+    assert [x["phase"] for x in r["returned"]] == ["a"]
+    assert [x["phase"] for x in r["skipped"]] == ["b"]
+    assert statuses(con, "ab") == ["CHANGES_REQUESTED", "APPROVED"]
+    assert merge_batch(con, repo, checks(tmp_path, QUEBRA), ["b"])["merged"] == ["b"]
+
+
+def test_the_second_of_two_that_conflict_goes_back_once_the_first_is_in(con, repo, tmp_path):
+    phase(con, "a", touches=("**",))
+    approved(con, repo, "a", "first\n")
+    con.execute("UPDATE phases SET touches='[\"none\"]' WHERE id='a'")
+    phase(con, "b", touches=("a.txt",))
+    wt = Path(core.start_phase(con, repo, "impl-b", "b", fetch=False)["worktree"])
+    commit_file(wt, "a.txt", "second\n")
+    review = core.request_review(con, wt, "impl-b", "s", "t")["review"]
+    core.claim_review(con, "rev", review)
+    core.submit_review(con, repo, "rev", review, "approved", fetch=False)
+    integration(repo)
+    r = merge_batch(con, repo, checks(tmp_path), ["a", "b"])
+    assert r["merged"] == ["a"] and [x["phase"] for x in r["returned"]] == ["b"]
+    (back,) = [m for m in core.inbox(con, "impl-b") if m["verdict"] == "changes_requested"]
+    assert [x["file"] for x in back["findings"]] == ["a.txt"]
 
 
 # ── what holds the queue ─────────────────────────────────────────────────────────────────────
