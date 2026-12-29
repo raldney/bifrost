@@ -19,6 +19,7 @@ from bifrost import (
     core,
     docscheck,
     env,
+    flow,
     guard,
     memory,
     merge,
@@ -298,7 +299,43 @@ def _stats(con: sqlite3.Connection) -> Any:
         print("\ncontended paths (path: the phases that want it):")
     for path in held["paths"]:
         print(f"  {path['path']}: {', '.join(path['phases'])}")
+    _print_flow(flow.flow_stats(con))
     return None
+
+
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h" if seconds < 86400 else f"{seconds / 86400:.1f} d"
+
+
+def _print_flow(plans: dict[str, Any]) -> None:
+    for name, p in plans.items():
+        print(
+            f"\nflow of plan {name}: {p['merged']}/{p['phases']} merged,"
+            f" {p['measured']} measured (mean / median)"
+        )
+        for label, key in (
+            ("start -> first review", "start_to_first_review_s"),
+            ("approval -> merge", "approval_to_merge_s"),
+        ):
+            x = p[key]
+            print(f"  {label:22} {_duration(x['mean'])} / {_duration(x['median'])}")
+        rounds = p["rounds_per_phase"]
+        mean, median = ("-", "-") if not rounds["n"] else (rounds["mean"], rounds["median"])
+        print(f"  {'review rounds':22} {mean} / {median}")
+        weeks = ", ".join(f"{w}: {n}" for w, n in p["merged_per_week"].items())
+        print(f"  {'merged per week':22} {weeks or '-'}")
+        sizes = ", ".join(
+            f"{size}: {'-' if s['per_phase'] is None else s['per_phase']} ({s['phases']})"
+            for size, s in p["returns_by_first_review_size"].items()
+        )
+        print(f"  {'returns/phase by size':22} {sizes}")
+        apart = ", ".join(f"{k.replace('_', ' ')}: {n}" for k, n in p["apart"].items() if n)
+        if apart:
+            print(f"  {'counted apart':22} {apart}")
 
 
 def _agent_stats(con: sqlite3.Connection) -> None:
