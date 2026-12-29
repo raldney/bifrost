@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -313,3 +314,53 @@ def test_an_older_database_gets_the_column_and_opening_twice_is_harmless(con, re
     again = core.open_db(path)
 
     assert "changed_lines" in {r["name"] for r in again.execute("PRAGMA table_info(reviews)")}
+
+
+# ── the claim before the lock, and commands that cannot be read ─────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE phases SET claimed_by='g2', claimed_session='other'",
+        "UPDATE phases SET dropped_at=1",
+    ],
+)
+def test_a_claim_that_changes_before_the_lock_writes_no_review(con, repo, monkeypatch, change):
+    wt = ready(con, repo)
+    policy_of = core._review_policy  # pyright: ignore[reportPrivateUsage]
+
+    def meanwhile(*args: Any) -> Any:
+        con.execute(change)
+        return policy_of(*args)
+
+    monkeypatch.setattr(core, "_review_policy", meanwhile)
+
+    with pytest.raises(BifrostError) as e:
+        ask(con, wt)
+
+    assert e.value.code in ("PHASE_RESERVED_BY_OTHER_AGENT", "PHASE_DROPPED")
+    assert con.execute("SELECT count(*) FROM reviews").fetchone()[0] == 0
+
+
+def test_a_command_that_cannot_be_read_is_a_gate_error(con, repo):
+    wt = ready(con, repo)
+    gate = ReviewGate(commands=('ruff "open {files}',), extensions=(".txt",))
+
+    assert refused(con, wt, gate).code == "REVIEW_GATE_ERROR"
+
+
+def test_the_stat_is_asked_in_the_c_locale(con, repo, monkeypatch):
+    wt = ready(con, repo)
+    run = core._git  # pyright: ignore[reportPrivateUsage]
+    seen: list[dict[str, str] | None] = []
+
+    def spy(cwd: Path, *args: str, **kw: Any) -> Any:
+        if "--shortstat" in args:
+            seen.append(kw.get("env"))
+        return run(cwd, *args, **kw)
+
+    monkeypatch.setattr(core, "_git", spy)
+    ask(con, wt)
+
+    assert seen == [{"LC_ALL": "C"}]

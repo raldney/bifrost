@@ -1075,7 +1075,11 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate, limits: _Limits) ->
         return
     failures: list[tuple[bool, str]] = []
     for template in gate.commands:
-        parts = shlex.split(template)
+        try:
+            parts = shlex.split(template)
+        except ValueError as e:
+            failures.append((True, f"$ {template}\ncould not be read: {e}"))
+            continue
         cmd = [x for p in parts for x in (targets if p == FILES_PLACEHOLDER else [p])]
         r = _run_command(cmd, base, limits)
         if r.exit_code != 0:
@@ -1353,6 +1357,23 @@ def _claim_unchanged(
         )
 
 
+def _claimable(
+    con: sqlite3.Connection, f: sqlite3.Row, agent: str, session: str | None, now: float
+) -> tuple[Any, ...]:
+    """Refuses a dropped phase and a claim that is not the caller's; returns the claim."""
+    if f["dropped_at"] is not None and not f["merged_sha"]:
+        raise BifrostError(
+            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
+            code="PHASE_DROPPED",
+        )
+    if f["claimed_by"] != agent:
+        raise BifrostError(
+            f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
+            code="PHASE_RESERVED_BY_OTHER_AGENT",
+        )
+    return _claim_for(con, f, agent, session, now)
+
+
 def request_review(
     con: sqlite3.Connection,
     cwd: Path,
@@ -1387,16 +1408,7 @@ def request_review(
             code="BRANCH_PROTECTED",
         )
     f = _phase_of_branch(con, branch)
-    if f["dropped_at"] is not None and not f["merged_sha"]:
-        raise BifrostError(
-            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
-            code="PHASE_DROPPED",
-        )
-    if f["claimed_by"] != agent:
-        raise BifrostError(
-            f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
-            code="PHASE_RESERVED_BY_OTHER_AGENT",
-        )
+    _claimable(con, f, agent, session, now)
     returned = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
         " AND COALESCE(claimed_by, '')<>?",
@@ -1431,7 +1443,8 @@ def request_review(
     lines = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
     level = _CRITICAL if critical else "normal"
     with _gate_lock(con, f["id"]):
-        claim = _claim_for(con, f, agent, session, now)
+        # read again under the lock: the claim may have changed hands since `f` was read
+        claim = _claimable(con, _phase(con, f["id"]), agent, session, now)
         stored = _same_head_review(con, f["id"], agent, head)
         _ensure_slot(con, f["id"])
         f = _phase(con, f["id"])
