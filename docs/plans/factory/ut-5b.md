@@ -16,6 +16,7 @@ touches = [
   "tests/test_merge_confirmation.py",
   "tests/test_cli.py",
   "tests/test_merge_batch.py",
+  "tests/test_merge_result.py",
   "tests/test_native_merge.py",
   "tests/test_owner_confirm.py",
   "tests/test_tui_actions.py",
