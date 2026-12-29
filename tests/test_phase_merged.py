@@ -141,7 +141,9 @@ PATHS: list[tuple[Path_, str, bool, float | None]] = [
 ]
 
 
-@pytest.mark.parametrize(("run", "via", "by_hand", "date"), PATHS, ids=lambda x: "")
+@pytest.mark.parametrize(
+    ("run", "via", "by_hand", "date"), PATHS, ids=[p[0].__name__ for p in PATHS]
+)
 def test_every_path_leaves_one_event_with_the_date_of_the_merge(
     con, repo, tmp_path, monkeypatch, run, via, by_hand, date
 ):
@@ -223,3 +225,60 @@ def test_the_panel_reads_pending_reviews_only_with_the_closing_columns():
     needed = overview._PENDING_PHASE_COLUMNS  # pyright: ignore[reportPrivateUsage]
 
     assert {"merged_sha", "dropped_at"} <= needed
+
+
+def committed_at(monkeypatch, year: int) -> None:
+    monkeypatch.setenv("GIT_COMMITTER_DATE", f"{year}-01-01T00:00:00+00:00")
+
+
+def test_a_merge_made_inside_another_branch_does_not_give_the_date(con, repo, monkeypatch):
+    """A stacked child merged its parent's head before the parent reached the base."""
+    head = ready(con, repo, monkeypatch)
+    committed_at(monkeypatch, 2005)
+    git(repo, "checkout", "-q", "-b", "child", "integ")
+    commit_file(repo, "c.txt")
+    git(repo, "merge", "-q", "--no-ff", "-m", "sync parent", head)
+    git(repo, "checkout", "-q", "integ")
+    committed_at(monkeypatch, 2011)
+    merged_by_owner(repo)
+    committed_at(monkeypatch, 2015)
+    git(repo, "merge", "-q", "--no-ff", "-m", "child", "child")
+    git(repo, "push", "-q", "origin", "integ")
+
+    core.mark_merged_by_owner(con, repo, "a", head)
+
+    assert events(con)[0]["data"]["merged_at"] == MERGED_AT
+
+
+def test_a_reverted_merge_does_not_give_the_date(con, repo, monkeypatch):
+    head = ready(con, repo, monkeypatch)
+    first = merged_by_owner(repo)
+    git(repo, "revert", "--no-edit", "-m", "1", first)
+    git(repo, "push", "-q", "origin", "integ")
+
+    core.mark_merged_by_owner(con, repo, "a", head)
+
+    assert events(con)[0]["data"]["merged_at"] is None
+
+
+def test_a_merge_that_fails_after_the_event_takes_the_event_back(con, repo, monkeypatch):
+    ready(con, repo, monkeypatch)
+    con.execute(
+        "CREATE TRIGGER fail AFTER INSERT ON events WHEN NEW.kind='review_decided'"
+        " BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+    )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        merge_phase(con, repo, Config(), "a")
+
+    assert events(con) == []
+    assert con.execute("SELECT merged_sha FROM phases").fetchone()[0] is None
+
+
+def test_the_two_events_of_a_verdict_share_its_time(con, repo, monkeypatch):
+    head = ready(con, repo, monkeypatch)
+    submit_review(con, repo, head, monkeypatch, None)
+
+    stamps = {e["ts"] for e in core.events_since(con) if e["kind"] == "phase_merged"}
+
+    assert stamps == {T0}

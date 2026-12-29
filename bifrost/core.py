@@ -1809,8 +1809,9 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
             )
         if verdict == "merged":
             set_merged(
-                con, f["id"], r["head_sha"], via="submit_review", merged_at=merged_at, agent=agent
-            )
+                con, f["id"], r["head_sha"], via="submit_review", merged_at=merged_at,
+                agent=agent, now=now,
+            )  # fmt: skip
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
     return {"review": review_id, "phase": f["id"], "verdict": verdict}
 
@@ -2195,20 +2196,27 @@ def merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) ->
     """The date of the merge commit that brought `sha` into the phase's base, or None when git
     does not say. `sha` is that commit or the head it merged; the date of a head never counts."""
     try:
-        commits = gitproof.read_history(repo, _base_ref(repo, f["base_branch"])).commits
+        history = gitproof.read_history(repo, _base_ref(repo, f["base_branch"]))
     except BifrostError:
         return None
     full = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
     wanted = full.stdout.strip()
+    commits = history.commits
+    by_sha = {c.sha: c for c in commits}
+    line: set[str] = set()  # the base's own commits, following first parents from its tip
+    tip = by_sha.get(commits[0].sha)
+    while tip is not None:
+        line.add(tip.sha)
+        tip = by_sha.get(tip.parents[0]) if tip.parents else None
     merges = [c for c in commits if c.parents[1:2] == (wanted,)]
-    if not merges and wanted not in _heads(con, repo, f):
-        # `sha` may be the merge itself: only one made on the base's own line counts
-        by_sha = {c.sha: c for c in commits}
-        line = by_sha.get(commits[0].sha)
-        while line is not None and line.sha != wanted:
-            line = by_sha.get(line.parents[0]) if line.parents else None
-        merges = [line] if line is not None and len(line.parents) > 1 else []
-    return min((c.date for c in merges), default=None)
+    if not merges and wanted in line and wanted not in _heads(con, repo, f):
+        merges = [c for c in (by_sha[wanted],) if len(c.parents) > 1]  # `sha` is the merge
+    # a reverted merge proves nothing, and one made on the base counts before one made inside
+    # some branch
+    standing = [c for c in merges if c.sha not in history.reverted]
+    if not standing:
+        return None
+    return min(standing, key=lambda c: (c.sha not in line, c.date)).date
 
 
 def note_merged(
@@ -2219,10 +2227,11 @@ def note_merged(
     via: str,
     merged_at: float | None,
     agent: str | None = None,
+    now: float | None = None,
 ) -> None:
     """The one `phase_merged` of a phase. `merged_at` None = the date is unknown. The caller
     holds the transaction that set `merged_sha`."""
-    _event(con, "phase_merged", agent, phase_id, via=via, sha=sha, merged_at=merged_at)
+    _event(con, "phase_merged", agent, phase_id, now, via=via, sha=sha, merged_at=merged_at)
 
 
 def set_merged(
@@ -2233,12 +2242,13 @@ def set_merged(
     via: str,
     merged_at: float | None,
     agent: str | None = None,
+    now: float | None = None,
 ) -> None:
     """Stores `merged_sha`; the first time, also the event. The caller holds the transaction."""
     first = _phase(con, phase_id)["merged_sha"] is None
     con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
     if first:
-        note_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent=agent)
+        note_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent=agent, now=now)
 
 
 def mark_merged(
@@ -2257,7 +2267,7 @@ def mark_merged(
     f = _phase(con, phase_id)
     if verify:
         _verify_merge(repo, f["base_branch"], sha, fetch)
-    merged_at = merge_date(con, repo, f, sha)
+    merged_at = None if f["merged_sha"] else merge_date(con, repo, f, sha)
     with transaction(con):
         set_merged(con, phase_id, sha, via=via, merged_at=merged_at)
 
