@@ -1,6 +1,7 @@
 """`reconcile`: the report writes nothing; apply records only what git proves and nothing changed
 since the report."""
 
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -369,7 +370,18 @@ def test_rows_stacked_on_each_other_do_not_loop(con, repo):
     con.execute("UPDATE phases SET stacked_on='b' WHERE id='a'")
     con.execute("UPDATE phases SET stacked_on='a' WHERE id='b'")
 
-    assert {i.reason for i in by_phase(con, repo).values()} == {"base_missing"}
+    def looped(*_: object) -> None:
+        raise AssertionError("the walk up the stack did not stop")
+
+    previous = signal.signal(signal.SIGALRM, looped)
+    signal.alarm(5)
+    try:
+        items = by_phase(con, repo)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert {i.reason for i in items.values()} == {"base_missing"}
 
 
 def test_a_phase_dropped_after_the_report_is_skipped_as_dropped(con, repo):
