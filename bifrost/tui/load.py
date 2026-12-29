@@ -45,6 +45,7 @@ _KIND_TABS: Mapping[str, frozenset[str]] = {
     "review_requested": frozenset({"queue", "reviews"}),
     "review_claimed": frozenset({"queue", "reviews"}),
     "review_decided": frozenset({"queue", "reviews"}),
+    "phase_merged": frozenset({"queue", "reviews"}),
     "agent_connected": frozenset({"agents", "queue"}),
     "agent_disconnected": frozenset({"agents", "queue"}),
     "agent_lost": frozenset({"agents", "queue"}),

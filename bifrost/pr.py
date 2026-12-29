@@ -15,6 +15,7 @@ import json
 import os
 import sqlite3
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -169,6 +170,7 @@ def _close_as_merged(
     sha: str,
     *,
     via: str,
+    merged_at: float | None,
     pr_url: str | None = None,
 ) -> int | None:
     r = con.execute(
@@ -177,7 +179,7 @@ def _close_as_merged(
     ).fetchone()
     review_id = int(r["id"]) if r is not None else None
     with core.transaction(con):
-        con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+        core.set_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent="owner")
         if review_id is not None:
             con.execute("UPDATE reviews SET verdict='merged', acked=0 WHERE id=?", (review_id,))
         extra: dict[str, Any] = {"verdict": "merged", "via": via}
@@ -187,6 +189,14 @@ def _close_as_merged(
             extra["pr_url"] = pr_url
         core._event(con, "review_decided", "owner", phase_id, core._now(None), **extra)
     return review_id
+
+
+def _timestamp(iso: object) -> float | None:
+    """`mergedAt` as epoch seconds; None when `gh` did not say."""
+    try:
+        return datetime.fromisoformat(str(iso)).timestamp()
+    except ValueError:
+        return None
 
 
 def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
@@ -205,7 +215,9 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
     elsewhere: list[dict[str, str]] = []
     for row in rows:
         phase_id, pr_url = row["id"], row["pr_url"]
-        res = _run_gh(repo, "pr", "view", pr_url, "--json", "state,mergeCommit,baseRefName")
+        res = _run_gh(
+            repo, "pr", "view", pr_url, "--json", "state,mergeCommit,baseRefName,mergedAt"
+        )
         if res.returncode != 0:
             errors.append({"phase": phase_id, "error": (res.stderr or res.stdout).strip()})
             continue
@@ -230,7 +242,8 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
             if not sha:
                 errors.append({"phase": phase_id, "error": "PR merged but no commit SHA available"})
                 continue
-            _close_as_merged(con, phase_id, sha, via="pr_sync", pr_url=pr_url)
+            merged_at = _timestamp(payload.get("mergedAt"))
+            _close_as_merged(con, phase_id, sha, via="pr_sync", merged_at=merged_at, pr_url=pr_url)
             merged.append({"phase": phase_id, "pr_url": pr_url, "sha": sha})
         elif state == "CLOSED":
             closed.append({"phase": phase_id, "pr_url": pr_url})
@@ -267,7 +280,13 @@ def mark_pr_merged(con: sqlite3.Connection, phase_id: str, *, sha: str = "") -> 
         raise BifrostError(
             f"phase '{phase_id}' has no approved SHA; pass --sha", code="MERGE_SHA_REQUIRED"
         )
-    review_id = _close_as_merged(con, phase_id, chosen_sha, via="pr_manual", pr_url=f["pr_url"])
+    # the worktree is the one way to the repository here; without it the date stays unknown
+    merged_at = None
+    if f["worktree"] and Path(f["worktree"]).is_dir():
+        merged_at = core.merge_date(con, Path(f["worktree"]), f, chosen_sha)
+    review_id = _close_as_merged(
+        con, phase_id, chosen_sha, via="pr_manual", merged_at=merged_at, pr_url=f["pr_url"]
+    )
     return {
         "phase": phase_id,
         "review": review_id,

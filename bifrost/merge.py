@@ -279,16 +279,14 @@ def merge_phase(
             return True
 
         gate = _deliver(checkout, base, cfg, build, verify)
-        warning = _mark_merged(con, repo, checkout, f, r)
+        warning = _mark_merged(con, repo, checkout, f, r, "merge")
         _after_hooks(gate, checkout, f, r)
     result = {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
     return {**result, "warning": warning} if warning else result
 
 
 def _returned(r: sqlite3.Row, review: int) -> str:
-    return (
-        f"\nthe phase went back to {r['implemented_by']} as review {review} (changes_requested)"
-    )
+    return f"\nthe phase went back to {r['implemented_by']} as review {review} (changes_requested)"
 
 
 def _merge_one(
@@ -489,7 +487,12 @@ def _push(integration_checkout: Path, base: str) -> str:
 
 
 def _mark_merged(
-    con: sqlite3.Connection, repo: Path, checkout: Path, f: sqlite3.Row, r: sqlite3.Row
+    con: sqlite3.Connection,
+    repo: Path,
+    checkout: Path,
+    f: sqlite3.Row,
+    r: sqlite3.Row,
+    via: str,
 ) -> str:
     """After a push that worked, the phase is MERGED whatever else happened: git and the database
     must not diverge. Returns (and stores on the event) what could not be proved or had moved."""
@@ -503,8 +506,9 @@ def _mark_merged(
         found.append(f"{moved} while the merge ran")
     warning = "; ".join(found)
     extra = {"warning": warning} if warning else {}
+    merged_at = core.merge_date(con, checkout, f, sha)
     with core.transaction(con):
-        con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+        core.set_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent="owner")
         con.execute("UPDATE reviews SET verdict='merged', acked=0 WHERE id=?", (r["id"],))
         core._event(
             con,
@@ -665,9 +669,7 @@ def _without(items: list[Item], gone: str, skipped: list[dict[str, str]]) -> lis
     for f, _ in items:  # parents come first, so one pass reaches the whole stack
         if f["stacked_on"] in out and f["id"] not in out:
             out.add(f["id"])
-            skipped.append(
-                {"phase": f["id"], "reason": f"stacked on {f['stacked_on']}, left out"}
-            )
+            skipped.append({"phase": f["id"], "reason": f"stacked on {f['stacked_on']}, left out"})
     return [(f, r) for f, r in items if f["id"] not in out]
 
 
@@ -706,7 +708,7 @@ def _batch_base(
     recorded: list[Item] = []
     for f, r in items:  # every phase is recorded before any hook runs, or is interrupted
         try:
-            warning = _mark_merged(con, repo, checkout, f, r)
+            warning = _mark_merged(con, repo, checkout, f, r, "batch")
         except BifrostError as e:
             result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
             continue
