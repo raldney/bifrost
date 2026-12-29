@@ -213,6 +213,9 @@ def benv(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BrainEn
     monkeypatch.setenv("BIFROST_AGENT", "g1")
     monkeypatch.setenv("BIFROST_LOG_FILE", str(log))
     monkeypatch.delenv("BIFROST_QUIET")  # conftest silences it; here the log is the subject
+    # a suite run by the runner inherits its limits; these calls are in this process
+    for name in ("BIFROST_ONLY_PHASE", "BIFROST_ROLE", "BIFROST_RUN_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(server, "_code_changed", lambda: False)
     return BrainEnv(repo, db, vault, log)
 
