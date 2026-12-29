@@ -28,6 +28,7 @@ from bifrost import (
     owner,
     plan,
     pr,
+    reconcile,
     specs,
     state_mirror,
     sync,
@@ -274,6 +275,8 @@ def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> An
             )
         case "reassign":
             return core.reassign(con, args.phase, args.agent)
+        case "reconcile":
+            return _reconcile(con, repo, args)
         case "stats":
             return _stats(con)
         case "merge":
@@ -698,8 +701,54 @@ def _review_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespac
     )  # fmt: skip
 
 
+def _reconcile_item(item: reconcile.Item) -> dict[str, Any]:
+    found = {"phase": item.phase, "branch": item.branch, "base": item.base, "status": item.status}
+    if item.proof is not None and item.recordable:
+        return {
+            **found, "merge_sha": item.proof.sha, "merged_at": item.proof.merged_at,
+            "detail": item.detail,
+        }  # fmt: skip
+    return {**found, "reason": item.reason, "detail": item.detail}
+
+
+def _reconcile(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost reconcile`: the phases already merged in git; `--apply` records them after the
+    owner's answer at a terminal (refused without one before anything is opened)."""
+    if not args.no_fetch:
+        fetched = subprocess.run(
+            ["git", "-C", str(repo), "fetch", "--quiet", "origin"],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        if fetched.returncode != 0:
+            log(f"reconcile: fetch failed, reading the local refs: {fetched.stderr.strip()}")
+    items = reconcile.report(con, repo)
+    ready = [x for x in items if x.recordable]
+    refused = [x for x in items if not x.recordable]
+    report = {
+        "recordable": [_reconcile_item(x) for x in ready],
+        "refused": [_reconcile_item(x) for x in refused],
+        "counts": {"recordable": len(ready), "refused": len(refused)},
+    }
+    if not args.apply or not ready:
+        return report
+    _print(report)
+    question = f"Record {len(ready)} phase(s) as merged: {', '.join(x.phase for x in ready)}"
+    if ahead := [x.phase for x in ready if x.ahead]:
+        question += f" (commits of {', '.join(ahead)} not in the base are left out)"
+    if not owner.ask_terminal(question + "? [y/N]: "):
+        raise core.BifrostError("not confirmed; nothing was stored")
+    done = reconcile.apply(con, repo, ready)
+    return {
+        "recorded": done.recorded,
+        "skipped": [{"phase": phase, "reason": why} for phase, why in done.skipped],
+    }
+
+
 def _execute(args: argparse.Namespace) -> Any:
     repo = _repo(args)
+    if args.command == "reconcile" and args.apply and not _interactive_terminal():
+        code = "RECONCILE_NEEDS_OWNER"
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
     con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
         match args.command:
@@ -718,6 +767,7 @@ def _execute(args: argparse.Namespace) -> Any:
             case (
                 "grant-round"
                 | "abandon"
+                | "reconcile"
                 | "mark-merged"
                 | "reassign"
                 | "stats"
@@ -942,6 +992,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("guard", help="pre-commit: refuses a staged file outside the phase's `touches`")
     sub.add_parser("install-hook", help="writes .git/hooks/pre-commit calling `bifrost guard`")
+    reconcile_cmd = sub.add_parser(
+        "reconcile", help="phases already merged in git: reports them; --apply records them"
+    )
+    reconcile_cmd.add_argument(
+        "--apply", action="store_true", help="records them, after your answer at a terminal"
+    )
+    reconcile_cmd.add_argument(
+        "--no-fetch", action="store_true", help="reads the local refs as they are"
+    )
     sub.add_parser("status", help="phases and derived status")
     sub.add_parser("pending", help="reviews waiting for a reviewer")
     sub.add_parser("agents", help="agents connected right now")

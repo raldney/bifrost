@@ -9,7 +9,9 @@ from typing import Any
 
 from bifrost import cli, core, flow, plan
 from tests.conftest import commit_file
+from tests.conftest import phase as queue_phase
 from tests.test_plan import unit
+from tests.test_reconcile_cli import merged_outside
 from tests.test_server import data, run_session
 from tests.test_server import phase as phase_dict
 
@@ -277,3 +279,21 @@ def test_merge_queue_json_keys_are_stable(repo, tmp_path, capsys):
         assert cli.main([*base, "merge", "--queue", *extra]) == 0  # nothing approved
         result = json.loads(capsys.readouterr().out)
         assert _ks(result) == ["failed", "merged", "returned", "skipped"]
+
+
+def test_reconcile_json_keys_are_stable(con, repo, tmp_path, capsys, monkeypatch):
+    merged_outside(con, repo, "a")
+    queue_phase(con, "b")
+    args = ["--repo", str(repo), "--db", str(tmp_path / "estado" / "state.db"), "reconcile"]
+    assert cli.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {"recordable", "refused", "counts"}
+    common = {"phase", "branch", "base", "status", "detail"}
+    assert set(report["recordable"][0]) == common | {"merge_sha", "merged_at"}
+    assert set(report["refused"][0]) == common | {"reason"}
+    assert set(report["counts"]) == {"recordable", "refused"}
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert cli.main([*args, "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert set(json.loads(out[out.rindex("\n{") + 1 :])) == {"recorded", "skipped"}
