@@ -46,6 +46,7 @@ TIMEOUT_CMD_S = 1800
 # `_checks` is for `pr.py`: a PR tests the phase's branch, in its worktree
 __all__ = [
     "_checks", "check_confirmed", "check_parent", "lock", "merge_batch", "merge_phase", "prepare",
+    "warned",
 ]  # fmt: skip
 
 LOCK_FILE = "bifrost-merge.lock"
@@ -466,10 +467,11 @@ def _deliver(
                 _back_to(checkout, start)  # raises MERGE_DIRTY, keeping the changes
             verify()
             error = _push(checkout, base)
+            sent = not error or _took(checkout, base)  # in the `try`: it fetches
         except BaseException as stopped:
             _undo(checkout, start, stopped)
             raise
-        if not error or _took(checkout, base):
+        if sent:
             return gate
         _back_to(checkout, start)
     _update(checkout, base)
@@ -517,6 +519,11 @@ def _mark_merged(
     if warning:
         log(f"merge {phase_id}: recorded with a warning: {warning}")
     return warning
+
+
+def warned(phase_id: str, warning: str) -> dict[str, str]:
+    """A merge that happened and was recorded, but the owner has to look: for `failed`."""
+    return {"phase": phase_id, "code": "MERGE_WARNING", "reason": warning}
 
 
 def _after_hooks(cfg: Config, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row) -> None:
@@ -699,12 +706,14 @@ def _batch_base(
     recorded: list[Item] = []
     for f, r in items:  # every phase is recorded before any hook runs, or is interrupted
         try:
-            _mark_merged(con, repo, checkout, f, r)
+            warning = _mark_merged(con, repo, checkout, f, r)
         except BifrostError as e:
             result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
             continue
         result["merged"].append(f["id"])
         recorded.append((f, r))
+        if warning:
+            result["failed"].append(warned(f["id"], warning))
     for f, r in recorded:
         try:
             _after_hooks(gate, checkout, f, r)
@@ -767,8 +776,9 @@ def merge_batch(
     """Merges the approved phases `phase_ids` (parents before the phases stacked on them) as one
     batch per base branch. Returns `merged`, `returned` (handed back to the author: a conflict,
     or the phase that breaks the combined result), `skipped` (stacked on one that left) and
-    `failed` (pushed, but its proof in git or one of its `[merge].after` hooks failed; a phase
-    whose hook failed is in `merged` too).
+    `failed` (an error on a base or a phase; also a phase in `merged` whose `[merge].after` hook
+    failed, or that was recorded with a warning, code MERGE_WARNING). `confirmed` maps each phase
+    to the (review, head) the owner saw; `locked` says the caller already holds `lock`.
 
     An error that stops one base (a dirty checkout, a base that fails the checks alone, a push
     refused) is raised only while nothing happened yet. Once a phase was merged or returned, the

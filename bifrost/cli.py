@@ -392,7 +392,9 @@ def _merge_in_turn(
     for phase, review, head in ready:
         owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
         try:
-            merge.merge_phase(con, repo, cfg, phase, confirmed=(review, head), locked=True)
+            res = merge.merge_phase(
+                con, repo, cfg, phase, confirmed=(review, head), locked=True
+            )
         except core.BifrostError as e:
             if e.code != "MERGE_HOOK_FAILED":  # that one is raised after the merge and the push
                 left = [p for p, _, _ in ready if p not in merged and p != phase]
@@ -404,6 +406,8 @@ def _merge_in_turn(
             log(f"merge --queue: {phase} merged, but a hook after it failed: {e}")
             failed.append({"phase": phase, "code": e.code, "reason": str(e)})
         else:
+            if "warning" in res:
+                failed.append(merge.warned(phase, res["warning"]))
             log(f"merge --queue: {phase} merged")
         merged.append(phase)
     return {"merged": merged, "returned": [], "failed": failed}

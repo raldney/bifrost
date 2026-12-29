@@ -368,3 +368,55 @@ def test_a_local_base_ahead_of_origin_is_refused_at_the_start(ready, repo, run):
         run(con, repo, checking())
     assert e.value.code == "MERGE_LOCAL_AHEAD"
     assert git(repo, "rev-parse", "HEAD") == head and remote(repo) == before
+
+
+# ── interrupted after a refused push, warnings, and the panel's lock ─────────────────────────
+
+
+@both_ways
+def test_an_interrupt_while_checking_a_refused_push_undoes_the_merge(
+    ready, repo, monkeypatch, run
+):
+    head = git(repo, "rev-parse", "HEAD")
+
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(merge, "_push", lambda *_args: "refused")
+    monkeypatch.setattr(merge, "_took", interrupted)
+    with closing(core.open_db(ready)) as con, pytest.raises(KeyboardInterrupt):
+        run(con, repo, checking())
+    assert git(repo, "rev-parse", "HEAD") == head and statuses(ready) == ["APPROVED", "APPROVED"]
+
+
+@pytest.mark.parametrize("args", [("--queue",), ("--queue", "--batch")])
+def test_the_queue_reports_a_merge_recorded_with_a_warning(
+    ready, repo, monkeypatch, capsys, args
+):
+    def offline(*_args, **_kw):
+        raise BifrostError("could not fetch", code="MERGE_NOT_VERIFIED")
+
+    monkeypatch.setattr(core, "_verify_merge", offline)
+    during_the_question(monkeypatch, lambda: None)
+    capsys.readouterr()
+    assert command(ready, repo, *args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["merged"] == ["a", "b"]
+    assert [(x["phase"], x["code"]) for x in result["failed"]] == [
+        ("a", "MERGE_WARNING"), ("b", "MERGE_WARNING"),
+    ]  # fmt: skip
+    assert "could not fetch" in result["failed"][0]["reason"]
+
+
+def test_the_panel_takes_the_lock_before_asking(ready, repo, monkeypatch):
+    monkeypatch.setattr(owner, "interactive_terminal", lambda: True)
+    asked: list[str] = []
+    fd = os.open(repo / ".git" / "bifrost-merge.lock", os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with pytest.raises(BifrostError) as e:
+            actions.merge(ready, repo, "a", ask=lambda q, _p: asked.append(q) or True)
+    finally:
+        os.close(fd)
+    assert e.value.code == "MERGE_IN_PROGRESS"
+    assert not asked and not events(ready, "merge_confirmed")
