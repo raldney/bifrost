@@ -7,7 +7,11 @@ that exact sha into the PHASE's `base_branch` (the one in the database); `[merge
 the MERGED result; push; the phase is marked MERGED only after git proves the sha is an ancestor
 of the remote base; then `[merge].after` hooks run. A refused push undoes the merge, updates the
 base and does it all again, `PUSH_ATTEMPTS` times at most, so what is pushed has always passed.
-The owner's confirmation (TTY + typing the id) is the caller's job.
+The owner's confirmation (TTY + typing the id) is the caller's job; the review and head they saw
+are passed as `confirmed` and checked again before the merge, before the push and before any
+phase is handed back. One merge runs at a time per repository (`lock`), a local base with commits
+`origin` lacks is refused, and a push that worked is always recorded, with a `warning` on the
+`review_decided` event if something moved meanwhile.
 
 `checks`, `after` and `cwd` are read from the base commit (`policy.py`), so neither the phase nor
 an uncommitted edit chooses them. A check that fails on the merged result, while the base alone
@@ -20,11 +24,13 @@ arrival breaks it is found by bisection, left out and handed back to its author,
 tried again.
 """
 
+import fcntl
 import os
 import shlex
 import sqlite3
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -38,7 +44,69 @@ PUSH_ATTEMPTS = 3
 TIMEOUT_CMD_S = 1800
 
 # `_checks` is for `pr.py`: a PR tests the phase's branch, in its worktree
-__all__ = ["_checks", "check_parent", "merge_batch", "merge_phase", "prepare"]
+__all__ = [
+    "_checks", "check_confirmed", "check_parent", "lock", "merge_batch", "merge_phase", "prepare",
+    "warned",
+]  # fmt: skip
+
+LOCK_FILE = "bifrost-merge.lock"
+Confirmation = tuple[int, str]  # (review id, head sha) the owner saw when answering
+
+
+@contextmanager
+def lock(repo: Path) -> Generator[None]:
+    """One merge at a time per repository, whichever worktree or client starts it. A second one is
+    refused, not queued. The file stays; the lock goes with the process."""
+    common = core._git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    fd = os.open(Path(common.stdout.strip()) / LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BifrostError(
+                "another merge is running in this repository; wait for it to end",
+                code="MERGE_IN_PROGRESS",
+            ) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _moved(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, r: sqlite3.Row) -> str:
+    """How phase `f` differs now from the approved review `r`, or "" when it does not."""
+    status = core.phase_status(con, f["id"])
+    if status != "APPROVED":
+        return f"phase {f['id']} is {status}"
+    latest = con.execute(
+        "SELECT id, head_sha FROM reviews WHERE phase_id=? AND verdict='approved'"
+        " ORDER BY id DESC LIMIT 1",
+        (f["id"],),
+    ).fetchone()
+    if latest is None or (latest["id"], latest["head_sha"]) != (r["id"], r["head_sha"]):
+        return f"review {r['id']} is no longer the approved review of {f['id']}"
+    try:
+        head = _branch_head(repo, f["branch"])
+    except BifrostError:
+        return ""  # no such branch here (a project script may keep it elsewhere): no new commit
+    return "" if head == r["head_sha"] else f"branch {f['branch']} moved to {head[:8]}"
+
+
+def _stale(why: str) -> BifrostError:
+    return BifrostError(
+        f"what was confirmed changed ({why}); nothing was pushed: look again and merge again",
+        code="MERGE_CONFIRMATION_STALE",
+    )
+
+
+def check_confirmed(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, r: sqlite3.Row) -> None:
+    """Refuses unless the phase is still APPROVED by review `r`, with its branch at that head."""
+    if why := _moved(con, repo, f, r):
+        raise _stale(why)
+
+
+def _match(r: sqlite3.Row, confirmed: Confirmation | None) -> None:
+    if confirmed is not None and (r["id"], r["head_sha"]) != confirmed:
+        raise _stale(f"review {confirmed[0]} was confirmed, the approved one is now {r['id']}")
 
 
 def _execute(cmd: str, cwd: Path, environment: dict[str, str] | None = None) -> procs.Result:
@@ -182,24 +250,39 @@ def _checks(repo: Path, cfg: Config, branch: str) -> None:
 
 
 def merge_phase(
-    con: sqlite3.Connection, repo: Path, cfg: Config, phase_id: str, *, message: str = ""
+    con: sqlite3.Connection,
+    repo: Path,
+    cfg: Config,
+    phase_id: str,
+    *,
+    message: str = "",
+    confirmed: Confirmation | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
-    f, r = prepare(con, repo, phase_id)
-    check_parent(con, f, r)
-    base, sha = f["base_branch"], r["head_sha"]
-    checkout = _integration(repo, cfg, base)
-    msg = message or _message(f)
+    """Merges one approved phase. `confirmed` is what the owner saw; `locked` says the caller
+    already holds `lock` (it was taken before asking)."""
+    with nullcontext() if locked else lock(repo):
+        f, r = prepare(con, repo, phase_id)
+        _match(r, confirmed)
+        check_parent(con, f, r)
+        base, sha = f["base_branch"], r["head_sha"]
+        checkout = _integration(repo, cfg, base)
+        msg = message or _message(f)
 
-    def build(start: str, gate: Config, _source: str) -> bool:
-        _merge_one(con, checkout, f, r, msg)
-        if (failure := _combined_failure(checkout, gate)) is not None:
-            _refuse_merged(con, checkout, gate, start, (f, r), failure)
-        return True
+        def verify() -> None:
+            check_confirmed(con, repo, f, r)
 
-    gate = _deliver(checkout, base, cfg, build)
-    _mark_merged(con, checkout, f, r)
-    _after_hooks(gate, checkout, f, r)
-    return {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
+        def build(start: str, gate: Config, _source: str) -> bool:
+            _merge_one(con, repo, checkout, (f, r), msg)
+            if (failure := _combined_failure(checkout, gate)) is not None:
+                _refuse_merged(con, repo, checkout, gate, start, (f, r), failure)
+            return True
+
+        gate = _deliver(checkout, base, cfg, build, verify)
+        warning = _mark_merged(con, repo, checkout, f, r)
+        _after_hooks(gate, checkout, f, r)
+    result = {"phase": phase_id, "review": r["id"], "merge": "ok", "sha": sha}
+    return {**result, "warning": warning} if warning else result
 
 
 def _returned(r: sqlite3.Row, review: int) -> str:
@@ -209,8 +292,13 @@ def _returned(r: sqlite3.Row, review: int) -> str:
 
 
 def _merge_one(
-    con: sqlite3.Connection, checkout: Path, f: sqlite3.Row, r: sqlite3.Row, message: str
+    con: sqlite3.Connection,
+    repo: Path,
+    checkout: Path,
+    item: tuple[sqlite3.Row, sqlite3.Row],
+    message: str,
 ) -> None:
+    f, r = item
     git = core._git
     sha = r["head_sha"]
     m = git(checkout, "merge", "--no-ff", "-q", "-m", message, sha, check=False)
@@ -221,6 +309,7 @@ def _merge_one(
     git(checkout, "merge", "--abort", check=False)
     returned = ""
     if conflicting:  # a real conflict, not another failure: the author can fix it
+        check_confirmed(con, repo, f, r)  # a stale run must not bury a newer review
         review = core.return_for_conflict(con, f["id"], r["id"], conflicting)
         returned = _returned(r, review)
     raise BifrostError(
@@ -256,6 +345,7 @@ def _return_failing(
 
 def _refuse_merged(
     con: sqlite3.Connection,
+    repo: Path,
     checkout: Path,
     cfg: Config,
     start: str,
@@ -274,6 +364,7 @@ def _refuse_merged(
             code=error.code,
         )
     merged_with = f"into {f['base_branch']}"
+    check_confirmed(con, repo, f, r)
     review = _return_failing(con, item, failure, merged_with, "merge_check_failed")
     error = _failure("MERGE_CHECK_FAILED", failure[0], failure[1], cwd)
     raise BifrostError(f"{error}{_returned(r, review)}", code=error.code)
@@ -315,18 +406,50 @@ def _undo(checkout: Path, start: str, stopped: BaseException) -> None:
             raise BifrostError(f"{stopped}\n\n{left}", code=stopped.code) from stopped
 
 
+def _refuse_ahead(checkout: Path, base: str) -> None:
+    """Commits the local base has and `origin` lacks (a merge left by a killed run, say) would go
+    out with the push, without being anybody's to send."""
+    git = core._git
+    remote = f"refs/remotes/origin/{base}"
+    if git(checkout, "rev-parse", "--verify", "--quiet", remote, check=False).returncode != 0:
+        return  # origin has no such branch yet
+    ahead = git(checkout, "log", "--format=%h %s", f"{remote}..HEAD").stdout.strip()
+    if ahead:
+        raise BifrostError(
+            f"{base} in {checkout} has commits origin/{base} does not have; push them or move "
+            f"them to another branch first:\n{ahead}",
+            code="MERGE_LOCAL_AHEAD",
+        )
+
+
+def _took(checkout: Path, base: str) -> bool:
+    """Whether origin has what the checkout holds, whatever `git push` reported."""
+    git = core._git
+    if git(checkout, "fetch", "-q", "origin", base, check=False).returncode != 0:
+        return False
+    remote = f"refs/remotes/origin/{base}"
+    return git(checkout, "merge-base", "--is-ancestor", "HEAD", remote, check=False).returncode == 0
+
+
 def _deliver(
-    checkout: Path, base: str, cfg: Config, build: Callable[[str, Config, str], bool]
+    checkout: Path,
+    base: str,
+    cfg: Config,
+    build: Callable[[str, Config, str], bool],
+    verify: Callable[[], None],
 ) -> Config:
     """Builds and pushes a result of `base`. `build(start, gate, source)` leaves it merged and
-    checked in the checkout and says whether there is anything to push. A refused push goes back
-    to `start`, takes the new `origin/<base>` and builds again. Returns the config of the base the
+    checked in the checkout and says whether there is anything to push; `verify()` refuses when
+    what the owner confirmed has changed. A refused push goes back to `start`, takes the new
+    `origin/<base>` and builds again. Returns the config of the base the
     pushed result was built on, whose `after` hooks apply."""
     git = core._git
     error = ""
     for attempt in range(PUSH_ATTEMPTS):
         start = _update(checkout, base)
         remote = f"refs/remotes/origin/{base}"
+        if not attempt:
+            _refuse_ahead(checkout, base)
         if attempt and git(checkout, "merge-base", "--is-ancestor", remote, "HEAD",
                            check=False).returncode != 0:  # fmt: skip
             raise BifrostError(
@@ -335,17 +458,20 @@ def _deliver(
                 code="MERGE_PUSH_FAILED",
             )
         try:
+            verify()
             gate, source = _gate(cfg, checkout, base)
             if not build(start, gate, source):
                 _back_to(checkout, start)
                 return gate
             if _changed(checkout):  # what was checked is not what would be pushed
                 _back_to(checkout, start)  # raises MERGE_DIRTY, keeping the changes
+            verify()
             error = _push(checkout, base)
+            sent = not error or _took(checkout, base)  # in the `try`: it fetches
         except BaseException as stopped:
             _undo(checkout, start, stopped)
             raise
-        if not error:
+        if sent:
             return gate
         _back_to(checkout, start)
     _update(checkout, base)
@@ -363,11 +489,20 @@ def _push(integration_checkout: Path, base: str) -> str:
 
 
 def _mark_merged(
-    con: sqlite3.Connection, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row
-) -> None:
-    """After the push: git proves the sha is in the remote base and the phase becomes MERGED."""
+    con: sqlite3.Connection, repo: Path, checkout: Path, f: sqlite3.Row, r: sqlite3.Row
+) -> str:
+    """After a push that worked, the phase is MERGED whatever else happened: git and the database
+    must not diverge. Returns (and stores on the event) what could not be proved or had moved."""
     phase_id, base, sha = f["id"], f["base_branch"], r["head_sha"]
-    core._verify_merge(integration_checkout, base, sha, fetch=True)
+    found: list[str] = []
+    try:
+        core._verify_merge(checkout, base, sha, fetch=True)
+    except BifrostError as e:
+        found.append(str(e))
+    if moved := _moved(con, repo, f, r):
+        found.append(f"{moved} while the merge ran")
+    warning = "; ".join(found)
+    extra = {"warning": warning} if warning else {}
     with core.transaction(con):
         con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
         con.execute("UPDATE reviews SET verdict='merged', acked=0 WHERE id=?", (r["id"],))
@@ -379,7 +514,16 @@ def _mark_merged(
             core._now(None),
             review=r["id"],
             verdict="merged",
+            **extra,
         )
+    if warning:
+        log(f"merge {phase_id}: recorded with a warning: {warning}")
+    return warning
+
+
+def warned(phase_id: str, warning: str) -> dict[str, str]:
+    """A merge that happened and was recorded, but the owner has to look: for `failed`."""
+    return {"phase": phase_id, "code": "MERGE_WARNING", "reason": warning}
 
 
 def _after_hooks(cfg: Config, integration_checkout: Path, f: sqlite3.Row, r: sqlite3.Row) -> None:
@@ -547,16 +691,31 @@ def _batch_base(
                 "combined result. Set it in the base, or merge the phases one by one",
                 code="MERGE_NO_CHECKS",
             )
-        items = _settle(con, gate, checkout, start, items, result["returned"], result["skipped"])
+        items = _settle(
+            con, repo, gate, checkout, start, items, result["returned"], result["skipped"]
+        )
         return bool(items)
 
-    gate = _deliver(checkout, base, cfg, build)
+    def verify() -> None:
+        for f, r in items:
+            check_confirmed(con, repo, f, r)
+
+    gate = _deliver(checkout, base, cfg, build, verify)
     # everything is in the remote base now: one phase's failure must not leave the others
     # APPROVED, so each is settled on its own and what went wrong is reported, not raised
-    for f, r in items:
+    recorded: list[Item] = []
+    for f, r in items:  # every phase is recorded before any hook runs, or is interrupted
         try:
-            _mark_merged(con, checkout, f, r)
-            result["merged"].append(f["id"])
+            warning = _mark_merged(con, repo, checkout, f, r)
+        except BifrostError as e:
+            result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
+            continue
+        result["merged"].append(f["id"])
+        recorded.append((f, r))
+        if warning:
+            result["failed"].append(warned(f["id"], warning))
+    for f, r in recorded:
+        try:
             _after_hooks(gate, checkout, f, r)
         except BifrostError as e:
             result["failed"].append({"phase": f["id"], "code": e.code, "reason": str(e)})
@@ -564,6 +723,7 @@ def _batch_base(
 
 def _settle(
     con: sqlite3.Connection,
+    repo: Path,
     cfg: Config,
     checkout: Path,
     start: str,
@@ -580,6 +740,7 @@ def _settle(
             for (f, r), files in conflicts:
                 if (f, r) not in items:
                     continue  # stacked on one that just left: it conflicts only because of that
+                check_confirmed(con, repo, f, r)
                 review = core.return_for_conflict(con, f["id"], r["id"], files)
                 returned.append({"phase": f["id"], "reason": "merge conflict", "review": review})
                 items = _without(items, f["id"], skipped)
@@ -594,6 +755,7 @@ def _settle(
             base_checked = True
         f, r = _culprit(checkout, cfg, start, items)
         cmd, _ = failure
+        check_confirmed(con, repo, f, r)
         review = _return_failing(
             con, (f, r), failure, "with the others approved", "batch_check_failed"
         )  # fmt: skip
@@ -603,13 +765,20 @@ def _settle(
 
 
 def merge_batch(
-    con: sqlite3.Connection, repo: Path, cfg: Config, phase_ids: list[str]
+    con: sqlite3.Connection,
+    repo: Path,
+    cfg: Config,
+    phase_ids: list[str],
+    *,
+    confirmed: Mapping[str, Confirmation] | None = None,
+    locked: bool = False,
 ) -> dict[str, Any]:
     """Merges the approved phases `phase_ids` (parents before the phases stacked on them) as one
     batch per base branch. Returns `merged`, `returned` (handed back to the author: a conflict,
     or the phase that breaks the combined result), `skipped` (stacked on one that left) and
-    `failed` (pushed, but its proof in git or one of its `[merge].after` hooks failed; a phase
-    whose hook failed is in `merged` too).
+    `failed` (an error on a base or a phase; also a phase in `merged` whose `[merge].after` hook
+    failed, or that was recorded with a warning, code MERGE_WARNING). `confirmed` maps each phase
+    to the (review, head) the owner saw; `locked` says the caller already holds `lock`.
 
     An error that stops one base (a dirty checkout, a base that fails the checks alone, a push
     refused) is raised only while nothing happened yet. Once a phase was merged or returned, the
@@ -621,9 +790,21 @@ def merge_batch(
     already refused a checkout with uncommitted changes, so only this run's merges are undone.
     A tracked file changed while the batch runs stops it with MERGE_DIRTY instead of being
     reset away (`_back_to`)."""
+    with nullcontext() if locked else lock(repo):
+        return _batch(con, repo, cfg, phase_ids, confirmed or {})
+
+
+def _batch(
+    con: sqlite3.Connection,
+    repo: Path,
+    cfg: Config,
+    phase_ids: list[str],
+    confirmed: Mapping[str, Confirmation],
+) -> dict[str, Any]:
     together = frozenset(phase_ids)
     items = [prepare(con, repo, p, together=together) for p in phase_ids]
     for f, r in items:  # `prepare` has the PR's rule; a merge wants the parent in the base
+        _match(r, confirmed.get(f["id"]))
         check_parent(con, f, r, together=together)
     result: dict[str, list[Any]] = {"merged": [], "returned": [], "skipped": [], "failed": []}
     for base in dict.fromkeys(f["base_branch"] for f, _ in items):

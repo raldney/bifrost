@@ -275,17 +275,17 @@ def test_an_untracked_file_the_new_base_also_has_survives_a_refused_push(built, 
         single(con, repo, cfg(checkout, counted(tmp_path, body)))
     assert e.value.code == "MERGE_PUSH_FAILED"
     assert (checkout / "z.txt").read_text() == "mine" and status(con) == "APPROVED"
+    assert (tmp_path / "runs").read_text() == "x"  # no point checking what cannot be pushed
 
 
-def test_a_local_commit_survives_a_refused_push(built, repo, tmp_path):
+def test_a_local_commit_is_refused_before_anything_runs(built, repo, tmp_path):
     con, _, _, checkout, _ = built
     commit_file(checkout, "mine.txt", "local only\n")
-    moved_under_us(repo, tmp_path, "z.txt", "theirs\n")
     with pytest.raises(BifrostError) as e:
         single(con, repo, cfg(checkout, counted(tmp_path)))
-    assert e.value.code == "MERGE_PUSH_FAILED"
+    assert e.value.code == "MERGE_LOCAL_AHEAD"
     assert (checkout / "mine.txt").exists() and status(con) == "APPROVED"
-    assert (tmp_path / "runs").read_text() == "x"  # no point checking what cannot be pushed
+    assert not (tmp_path / "runs").exists()
 
 
 # ── interrupted ──────────────────────────────────────────────────────────────────────────────

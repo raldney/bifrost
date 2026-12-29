@@ -241,16 +241,20 @@ def merge(
             res = pr.open_pr(con, repo, cfg, phase)
             log(f"PR open: {res['pr_url']}")
             return Done(f"PR opened for {phase}: {res['pr_url']}", load.ALL_TABS)
-        native_merge.check_parent(con, f, r)  # refuse before asking the owner
-        preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
-        owner.confirm_merge(
-            con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
-            confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
-        )  # fmt: skip
-        log("owner answered yes; running the checks, the merge and the push")
-        native_merge.merge_phase(con, repo, cfg, phase)
-        log("git confirmed the commit is in the base; the phase is MERGED")
-    return Done(f"merged {phase} into {f['base_branch']}", load.ALL_TABS)
+        with native_merge.lock(repo):
+            native_merge.check_parent(con, f, r)  # refuse before asking the owner
+            preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
+            owner.confirm_merge(
+                con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
+                confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
+            )  # fmt: skip
+            log("owner answered yes; running the merge, the checks and the push")
+            res = native_merge.merge_phase(
+                con, repo, cfg, phase, confirmed=(r["id"], r["head_sha"]), locked=True
+            )
+        warning = f" (warning: {res['warning']})" if "warning" in res else ""
+        log(f"the phase is MERGED{warning}")
+    return Done(f"merged {phase} into {f['base_branch']}{warning}", load.ALL_TABS)
 
 
 def pr_sync(db: Path, repo: Path, *, opener: Opener = core.open_db) -> Done:
