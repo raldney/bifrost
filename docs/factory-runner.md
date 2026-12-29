@@ -37,8 +37,9 @@ may do without asking is your choice. `{phase}`, `{review}`, `{worktree}` and `{
 use `{worktree}` to point it at the phase's worktree.
 
 The client's registration of `bifrost-server` must pass the environment on: `BIFROST_AGENT`, `BIFROST_FAMILY`,
-`BIFROST_ONLY_PHASE`, `BIFROST_ROLE`, `BIFROST_RUN_TOKEN` and `BIFROST_DB`. A registration with a fixed
-`BIFROST_AGENT` makes the runner stop, because the run registers as another agent.
+`BIFROST_ONLY_PHASE`, `BIFROST_ROLE`, `BIFROST_RUN_TOKEN` and `BIFROST_DB`. If it does not, the runner stops: no
+session registers the run within the deadline or, when the token arrives and `BIFROST_AGENT` is fixed in the
+registration, the run registers as another agent.
 
 ## Run
 
@@ -55,11 +56,15 @@ The runner stops, without counting against the phase, on a client failure: the p
 the log matches what you listed, the run registers as another agent, or no session registers it within 120 seconds (or
 it ends with an error before registering). It then exits with status 1.
 
+A client that exits with status 0 without ever registering did nothing: it counts as a failed attempt, not as a client
+failure. So a client whose MCP server does not come up, and that still exits 0, parks phases instead of stopping the
+runner. Check a new configuration with `max_runs = 1`.
+
 Only one runner works on a repository at a time. A process started by a run cannot start another runner.
 
 ## Stop
 
-- Ctrl+C, `SIGTERM` or `SIGHUP` to the runner.
+- Ctrl+C, `SIGTERM` or `SIGHUP` to the runner. A signal it was started ignoring (`nohup`) stays ignored.
 - Create the stop file, `factory/stop` in the folder of the state database
   (`~/.local/state/bifrost/<name>-<hash>/` by default). The runner removes it once honoured. If it is there when you
   start, the runner refuses until you delete it.

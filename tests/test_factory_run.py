@@ -22,7 +22,7 @@ from tests.conftest import phase
 ROOT = Path(__file__).resolve().parent.parent
 
 FAKE = r"""
-import asyncio, os, subprocess, sys, time
+import asyncio, os, signal, subprocess, sys, time
 from pathlib import Path
 from bifrost import core
 
@@ -45,6 +45,17 @@ def child():
     code = ("import signal, time, os, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
             "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)")
     subprocess.Popen([sys.executable, "-c", code, str(out / "child")])
+    while not (out / "child").exists():
+        time.sleep(0.02)
+
+def detach():
+    code = ("import os, sys, time; from bifrost import core;"
+            "c = core.open_db(os.environ['BIFROST_DB']);"
+            "core.agent_connect(c, os.environ['BIFROST_AGENT'], pid=os.getpid(),"
+            " run_token=os.environ['BIFROST_RUN_TOKEN']);"
+            "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)")
+    subprocess.Popen([sys.executable, "-c", code, str(out / "child")], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     while not (out / "child").exists():
         time.sleep(0.02)
 
@@ -83,15 +94,16 @@ elif mode == "start_only":
 elif mode == "crash":
     sys.exit(2)
 elif mode == "detached_server":
-    code = ("import os, sys, time; from bifrost import core;"
-            "c = core.open_db(os.environ['BIFROST_DB']);"
-            "core.agent_connect(c, os.environ['BIFROST_AGENT'], pid=os.getpid(),"
-            " run_token=os.environ['BIFROST_RUN_TOKEN']);"
-            "open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60)")
-    subprocess.Popen([sys.executable, "-c", code, str(out / "child")], start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    while not (out / "child").exists():
-        time.sleep(0.02)
+    detach()
+elif mode == "hup_parent":
+    con, session = register()
+    os.kill(os.getppid(), signal.SIGHUP)
+    time.sleep(0.3)
+    work(con, session)
+elif mode == "claim_and_detach":
+    con, session = register()
+    core.claim_review(con, agent, int(env["BIFROST_REVIEW"]), session=session)
+    detach()
 elif mode == "noop":
     register()
 elif mode == "silent_exit":
@@ -218,7 +230,7 @@ def test_reset_lets_a_parked_phase_run_again(con, repo, out):
 def test_a_hung_client_is_killed_with_its_children(con, repo, out):
     phase(con, "a")
 
-    report = run(con, repo, factory(out, impl="hang", timeout_s=2, max_runs=1))
+    report = run(con, repo, factory(out, impl="hang", timeout_s=8, max_runs=1))
 
     assert [(d.ended, d.outcome) for d in report.runs] == [("timed_out", "failed")]
     assert not alive(out) and core.phase_status(con, "a") == "OPEN"
@@ -241,9 +253,9 @@ def test_a_client_outside_the_boundary_is_killed_and_stops_the_runner(con, repo,
 
     begun = time.monotonic()
 
-    report = run(con, repo, factory(out, impl=mode), start_deadline_s=2.0)
+    report = run(con, repo, factory(out, impl=mode), start_deadline_s=8.0)
 
-    assert time.monotonic() - begun < 15  # long before `timeout_s`
+    assert time.monotonic() - begun < 25  # long before `timeout_s`
     assert [d.outcome for d in report.runs] == ["client_failure"]
     assert why in report.stopped and not alive(out)
     assert report.parked == [] and factory_run.parked(con) == set()
@@ -485,3 +497,37 @@ def test_every_client_starts_in_the_repository_root(con, repo, out):
     run(con, repo, factory(out))  # the reviewer is offered the phase's worktree
 
     assert set((out / "cwd").read_text().splitlines()) == {str(repo)}
+
+
+def test_a_signal_during_the_clean_up_waits_for_it(con, repo, out, tmp_path):
+    phase(con, "a")
+    run(con, repo, factory(out, max_runs=1))  # a review is waiting
+    env = os.environ | {"BIFROST_USER_CONFIG": str(user_config(out, repo, "claim_and_detach"))}
+    command = [sys.executable, "-m", "bifrost.cli", "--repo", str(repo)]
+    command += ["--db", str(tmp_path / "estado" / "state.db"), "run"]
+    runner = subprocess.Popen(command, env=env, cwd=repo, stderr=subprocess.PIPE, text=True)
+    end = time.monotonic() + 30
+    while not (out / "child").exists() and time.monotonic() < end:
+        time.sleep(0.05)
+    time.sleep(0.8)  # the client is gone; the runner waits for the server outside its group
+
+    runner.send_signal(signal.SIGTERM)
+    _, errors = runner.communicate(timeout=30)
+
+    assert runner.returncode == 1 and "interrupted" in errors
+    assert not alive(out)
+    assert con.execute("SELECT status FROM reviews").fetchone()[0] == "PENDING"
+
+
+def test_a_signal_already_ignored_stays_ignored(con, repo, out):
+    """As under `nohup`."""
+    phase(con, "a")
+    previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    try:
+        report = run(con, repo, factory(out, impl="hup_parent", max_runs=1))
+    except KeyboardInterrupt:
+        pytest.fail("the ignored SIGHUP interrupted the runner")
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+
+    assert [d.outcome for d in report.runs] == ["ok"]

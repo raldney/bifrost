@@ -36,6 +36,7 @@ GRACE_S = procs.GRACE_S
 TICK_S = 0.2
 LEFTOVER_S = 2.0  # for a server outside the client's process group to end by itself
 _TAIL = 64 * 1024
+_STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # opens the log, points stdout and stderr at it and becomes the client: the output is on disk
 # while the client runs, and is kept when the run is cut short
 _WRAPPER = (
@@ -115,8 +116,9 @@ def _interrupt(signum: int, _frame: FrameType | None) -> None:
 @contextlib.contextmanager
 def _signals() -> Generator[None]:
     """SIGINT, SIGTERM and SIGHUP all unwind the runner, so the client's group is stopped. By
-    default the last two would kill the runner and orphan the client."""
-    handled = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    default the last two would kill the runner and orphan the client. One already ignored (as
+    under `nohup`) stays ignored."""
+    handled = [s for s in _STOPS if signal.getsignal(s) != signal.SIG_IGN]
     previous = {s: signal.signal(s, _interrupt) for s in handled}
     try:
         yield
@@ -285,6 +287,17 @@ def _end_leftovers(sessions: list[sqlite3.Row]) -> None:
                 os.kill(s["pid"], signal.SIGKILL)
 
 
+@contextlib.contextmanager
+def _held_back() -> Generator[None]:
+    """A signal that arrives meanwhile is delivered afterwards, so it cannot leave the clean-up
+    half done."""
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _STOPS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
 def _clean_up(runner: _Runner, run: factory_queue.Run, token: str) -> None:
     """Whatever ended the run: no process, no claim of a dead session, and the review its own
     reviewer left undecided goes back to the queue."""
@@ -356,8 +369,9 @@ def _one(runner: _Runner, run: factory_queue.Run) -> Done:
     try:
         result = _launch(runner, run, watch, path)
     finally:
-        _clean_up(runner, run, token)
-        _prune(runner)
+        with _held_back():
+            _clean_up(runner, run, token)
+            _prune(runner)
     outcome, detail = _judge(runner, run, result, watch, path, before)
     log(f"{run.phase}: {outcome}{f' ({detail})' if detail else ''}", who="run")
     return Done(run.phase, run.command, result.ended, result.exit_code, outcome, detail, str(path))
