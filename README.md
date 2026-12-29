@@ -119,6 +119,7 @@ stateDiagram-v2
     BLOCKED --> IN_REVIEW: request_review once unblocked
     IN_REVIEW --> APPROVED: approved
     APPROVED --> MERGED: owner merges, verified in git
+    APPROVED --> CHANGES_REQUESTED: merge conflict or failed merge check
     OPEN --> DROPPED: bifrost abandon
     ABANDONED --> DROPPED: bifrost abandon
     CHANGES_REQUESTED --> DROPPED: bifrost abandon
@@ -156,7 +157,7 @@ sequenceDiagram
         Note over B: after max_rounds the owner must run grant-round
     else approved
         O->>B: bifrost merge (interactive terminal, y/N, --user-ok if critical)
-        Note over B: head check, [merge].checks, merge --no-ff, push, ancestor check
+        Note over B: head check, merge --no-ff, [merge].checks on the result, push, ancestor check
         B-->>I: phase MERGED, dependents unblock
     end
 ```
@@ -426,7 +427,7 @@ the environment.
 | `BIFROST_AGENT` | Agent id (`gemini-1`, `claude-1`…). **Required** for the server. |
 | `BIFROST_DB` | Database path. Default `<state root>/<name>-<hash>/state.db`; the state root is `$XDG_STATE_HOME/bifrost` when the variable holds an absolute path, else `~/.local/state/bifrost`. A database already in `~/.local/state/bifrost` keeps being used until the XDG root has one for the repository. |
 | `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases. |
-| `BIFROST_FAMILY` | Model family of this agent (`claude`, `qwen`…), for `review_other_family` when neither the client nor the id tells it. |
+| `BIFROST_FAMILY` | Model family of this agent (`claude`, `qwen`…), for `review_other_family`. It wins over the family told by the client or the id. |
 | `BIFROST_ONLY_PHASE` · `BIFROST_ROLE` | Set together by whoever starts an unattended run: the session may only act on that phase, as `impl` (`start_phase`, `request_review`, `ack`) or `rev` (`claim_review`, `submit_review`). Half set, or another role, refuses every tool that writes. Enforced by the MCP server, not by the CLI. |
 | `BIFROST_RUN_TOKEN` | Id of that run, stored with the session and shown nowhere. Set without the two above, writes are refused too. |
 | `BIFROST_CLIENT` | Client name shown in `agents` (`claude-code`, `gemini-cli`…). |
@@ -465,7 +466,7 @@ bifrost never ignores one silently.
 | `sync` | absent | Backup and hand-off of the state database (see [9.1](#91-sync-the-database-across-machines)). |
 | `docs` | `{}` | Globs of `bifrost docs check` (see [10](#10-docs-check)). |
 | `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
-| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase id, `{slot}` the lowest number no other running phase holds and `{slot+N}` that number plus N (a port or database name per worktree). `[review_gate]` commands receive them too. `BIFROST_AGENT` is always there and cannot be set here. |
+| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase id, `{slot}` the lowest number no other running phase holds and `{slot+N}` that number plus N (a port or database name per worktree). `[review_gate].verify` and the unit's `checks` receive them too; `commands` does not. `BIFROST_AGENT` is always there and cannot be set here. |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -477,6 +478,10 @@ max_rounds = 4
 commands = ["ruff check {files}", "ruff format --check {files}"]
 cwd = "backend"
 ```
+
+A `[factory]` table does not belong in this file and is an error here: it goes in the user config
+(`~/.config/bifrost/config.toml`), so a branch cannot choose what runs unattended on your machine. `doctor`
+warns when that file is open to group or others.
 
 Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/state.jsonl`,
 `.bifrost/memory.jsonl` or the `integration_script` script always makes a review critical.
@@ -495,11 +500,13 @@ paths as separate arguments (no shell). With no matching file, those commands do
 
 - A command that fails refuses the request with `REVIEW_GATE_FAILED` and the end of its output. One that could
   not run or timed out is `REVIEW_GATE_ERROR`. One gate runs per phase at a time (`REVIEW_GATE_BUSY`).
-- The command, exit code and end of the output are stored with the review as `evidence`, which `list_pending`
-  shows, together with added test skips and changes to check settings found in the diff.
+- For `verify` and the unit's `checks`, the command, exit code and end of the output are stored with the review
+  as `evidence`, which `list_pending` shows, together with removed tests, added test skips and changes to check
+  settings found in the diff.
 - The gate, `critical_paths` and `empty_touches` are read from the **base** branch, not from the phase's: a
   phase cannot loosen its own checks.
-- Asking again for the same commit rewrites `summary` and `tests` without running the gate again.
+- Asking again for the same commit, while your review of it is open and unclaimed, rewrites `summary` and
+  `tests` without running the gate again.
 
 ---
 
@@ -555,7 +562,9 @@ paths as separate arguments (no shell). With no matching file, those commands do
    `git diff`).
 2. **`claim_review(review_id)`** claims atomically. Refused for anyone who wrote any round of the phase or
    holds it now; with `review_other_family`, also for a reviewer of an author's family.
-3. Reviews the branch (`git diff <base>...<branch>`, tests, scope). The claim lasts 2 h.
+3. Reviews the branch (`git diff <compare_with>...<head_sha>`, tests, scope). `compare_with` comes from
+   `list_pending`: use `origin/<compare_with>` for a base, and the local branch for a stacked phase's parent.
+   The claim lasts 2 h.
 4. **`submit_review(review_id, verdict, notes, findings)`**:
    - `changes_requested` needs `findings`, each with `file`, `line`, `problem`, `expected` and an optional
      `severity` (`BLOCKER`, `MAJOR`, `MINOR`; without it, a `"BLOCKER: ..."` prefix in `problem`
@@ -678,8 +687,8 @@ bifrost prime                        # memory and queue state, for opening a ses
 **Flow numbers.** `bifrost stats` also prints, per plan, the time from start to the first review request and
 from approval to merge (mean and median), review rounds, merges per ISO week and returns by the size of the
 first review. Only phases merged through the flow with known dates enter the averages; the rest are counted
-apart. A reviewer who merges and checks before approving leaves no approval-to-merge wait, so that number
-covers the phases the owner merges.
+apart. When the merge commit is built before the approval, there is no
+approval-to-merge wait, and the phase is counted apart from that number.
 
 ### 7.1 Presence
 
@@ -1102,7 +1111,6 @@ Quirks of SDK 2.x:
 - An ordinary exception in a tool reaches the client only as "Error executing tool …". That is why
   `server._state` turns `BifrostError` into `ToolError`, which the SDK forwards with its text.
 
-Possible next steps: a merge queue, batch merge, branch stacking, active delivery of
-verdicts into agent sessions.
+Possible next step: active delivery of verdicts into agent sessions.
 
 <p align="center"><sub>ᛒ ᛁ ᚠ ᚱ ᛟ ᛊ ᛏ</sub></p>

@@ -27,13 +27,16 @@ No `bifrost` tools? The client is not registered, or the session started before 
 6. `request_review(summary="...", tests="<commands and the results you saw>", cwd="<worktree>")`.
 7. `wait_for(what="inbox", timeout_s=25)`, again while `found` is `false`. Then `ack(review_id=<id>)`.
    - `changes_requested`: fix every `BLOCKER` and `MAJOR`, commit, go back to 6. Do not call `start_phase` again.
-   - `approved`: stop. Do not touch the branch; the owner merges it.
+   - `approved`: stop. Do not touch the branch; the owner merges it. If the merge conflicts or its checks fail, the
+     phase comes back as `changes_requested`: merge `origin/<base_branch>` into the branch, fix, commit, ask again.
    - `blocked`: read `notes` and tell the owner.
 
 ## 3. Reviewer
 1. `list_pending()`, or `wait_for(what="reviews", timeout_s=25)`.
 2. `claim_review(review_id=<id>)` **before** you start. The claim lasts 2 hours.
-3. Read the unit, then the change at the reviewed head: `git diff origin/<base_branch>...<head_sha>`. Edit nothing.
+3. Read the unit, then the change at the reviewed head: `git diff origin/<compare_with>...<head_sha>`, with
+   `compare_with` from `list_pending`. For a stacked phase it is the parent's local branch, without `origin/`. Edit
+   nothing.
 4. Run the gates yourself, in the phase's worktree. Check each acceptance criterion against the code.
 5. `submit_review(review_id=<id>, verdict="...", notes="...", findings=[...])`:
    - `approved`: refused while there is a `BLOCKER` or `MAJOR` finding.

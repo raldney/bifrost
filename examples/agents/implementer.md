@@ -34,7 +34,8 @@ You claim unblocked phases, implement them in an isolated git worktree, run test
    - Call `wait_for(what="inbox", timeout_s=25)` in a loop (or `inbox()`).
    - Once a verdict arrives, call `ack(review_id=<id>)`.
    - If `changes_requested`: fix every `BLOCKER`/`MAJOR` finding, commit, and call `request_review` again.
-   - If `approved`: stop touching the branch — the owner will merge it.
+   - If `approved`: stop touching the branch — the owner will merge it. A merge conflict or a failed merge check
+     sends it back as `changes_requested`: merge `origin/<base_branch>` into the branch, fix, commit, request again.
 
 ## Guards & Traps to Know
 
