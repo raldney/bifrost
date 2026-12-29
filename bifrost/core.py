@@ -223,6 +223,8 @@ def _migrate_sessions(con: sqlite3.Connection, phase_columns: set[str]) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN claimed_session TEXT")
     if "pid_start" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
         con.execute("ALTER TABLE agents ADD COLUMN pid_start TEXT")
+    if "run_token" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
+        con.execute("ALTER TABLE agents ADD COLUMN run_token TEXT")
 
 
 def _migrate_family(con: sqlite3.Connection) -> None:
@@ -1370,6 +1372,26 @@ def _claimable(
     return _claim_for(con, f, agent, session, now)
 
 
+def review_phase(con: sqlite3.Connection, cwd: Path, config: Config | None = None) -> sqlite3.Row:
+    """The phase `request_review` from `cwd` is about: the one of the branch checked out there."""
+    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    bases = {r["base_branch"] for r in _phases(con) if not r["stacked_on"]}
+    if branch in _cfg(config).protected_branches or branch in bases:
+        raise BifrostError(
+            f"'{branch}' is a protected or integration branch; "
+            "ask for a review of the phase's branch (pass `cwd` = the phase's worktree, "
+            "the `worktree` returned by start_phase)",
+            code="BRANCH_PROTECTED",
+        )
+    return _phase_of_branch(con, branch)
+
+
+def phase_of_review(con: sqlite3.Connection, review_id: int) -> str | None:
+    """The phase a review belongs to, or None when there is no such review."""
+    row = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
+    return None if row is None else str(row["phase_id"])
+
+
 def request_review(
     con: sqlite3.Connection,
     cwd: Path,
@@ -1394,16 +1416,7 @@ def request_review(
             "summary and tests are required (tests: commands run and their result)",
             code="REVIEW_DATA_REQUIRED",
         )
-    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    bases = {r["base_branch"] for r in _phases(con) if not r["stacked_on"]}
-    if branch in cfg.protected_branches or branch in bases:
-        raise BifrostError(
-            f"'{branch}' is a protected or integration branch; "
-            "ask for a review of the phase's branch (pass `cwd` = the phase's worktree, "
-            "the `worktree` returned by start_phase)",
-            code="BRANCH_PROTECTED",
-        )
-    f = _phase_of_branch(con, branch)
+    f = review_phase(con, cwd, cfg)
     _claimable(con, f, agent, session, now)
     returned = con.execute(
         "SELECT COUNT(*) FROM reviews WHERE phase_id=? AND verdict='changes_requested'"
@@ -2427,12 +2440,15 @@ def agent_connect(
     cwd: str | None = None,
     client: str | None = None,
     family: str | None = None,
+    run_token: str | None = None,
     now: float | None = None,
 ) -> str:
     """Opens an agent session (the MCP server calls this on startup) and returns its id."""
     now = _now(now)
     with transaction(con):
-        return _insert_session(con, agent, pid=pid, cwd=cwd, client=client, family=family, now=now)
+        return _insert_session(
+            con, agent, pid=pid, cwd=cwd, client=client, family=family, run_token=run_token, now=now
+        )
 
 
 def _insert_session(
@@ -2443,6 +2459,7 @@ def _insert_session(
     cwd: str | None,
     client: str | None,
     family: str | None,
+    run_token: str | None,
     now: float,
 ) -> str:
     """Inserts the session and its event. The caller must already hold the write lock."""
@@ -2450,9 +2467,9 @@ def _insert_session(
     stat = _proc_stat(pid)
     family = _resolve_family(agent, client, family)
     con.execute(
-        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, family, started_at,"
-        " last_seen) VALUES (?,?,?,?,?,?,?,?,?)",
-        (session, agent, pid, stat[1] if stat else None, cwd, client, family, now, now),
+        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, family, run_token,"
+        " started_at, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (session, agent, pid, stat[1] if stat else None, cwd, client, family, run_token, now, now),
     )
     _event(con, "agent_connected", agent, session, now, pid=pid, client=client)
     return session
@@ -2510,6 +2527,7 @@ def agent_connect_slot(
     cwd: str | None = None,
     client: str | None = None,
     family: str | None = None,
+    run_token: str | None = None,
     now: float | None = None,
 ) -> tuple[str, str]:
     """Opens a session in the family `base` under the lowest free number (`base-1`, `base-2`...)
@@ -2520,7 +2538,7 @@ def agent_connect_slot(
     with transaction(con):
         name = _free_name(base, _busy_names(con, base, now))
         session = _insert_session(
-            con, name, pid=pid, cwd=cwd, client=client, family=family, now=now
+            con, name, pid=pid, cwd=cwd, client=client, family=family, run_token=run_token, now=now
         )
     return name, session
 
@@ -2567,10 +2585,13 @@ def agent_wake(
         name = agent
         if base is not None and agent in (busy := _busy_names(con, base, now)):
             name = _free_name(base, busy)
-        old = con.execute("SELECT family FROM agents WHERE session=?", (session,)).fetchone()
+        old = con.execute(
+            "SELECT family, run_token FROM agents WHERE session=?", (session,)
+        ).fetchone()
         new = _insert_session(
             con, name, pid=pid, cwd=cwd, client=client,
-            family=old["family"] if old else None, now=now,
+            family=old["family"] if old else None,
+            run_token=old["run_token"] if old else None, now=now,
         )  # fmt: skip
         con.execute(
             "UPDATE phases SET claimed_session=?, claimed_by=? WHERE claimed_session=?"

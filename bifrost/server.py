@@ -10,6 +10,10 @@ Configured through the MCP client's environment (each agent has its own):
                  still works)
   BIFROST_FAMILY  model family of this agent (optional), for `review_other_family` when the
                  client and the id do not tell it, for example `claude` or `qwen`
+  BIFROST_ONLY_PHASE, BIFROST_ROLE  set together by the runner: the session may only act on that
+                 phase, as `impl` (start_phase, request_review, ack) or `rev` (claim_review,
+                 submit_review). Half set, or another role, refuses every tool that writes
+  BIFROST_RUN_TOKEN  the runner's id of this run, kept on the `agents` row and shown nowhere
 
 Presence: on startup the server registers the agent's session, beats every BIFROST_HEARTBEAT_S and
 unregisters on exit. If the process dies without saying goodbye, the session is considered lost
@@ -26,7 +30,7 @@ import os
 import subprocess
 import threading
 import time
-from collections.abc import AsyncGenerator, Generator, Sized
+from collections.abc import AsyncGenerator, Callable, Generator, Sized
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from sqlite3 import Connection
@@ -163,11 +167,14 @@ async def _lifespan(_server: MCPServer) -> AsyncGenerator[None]:
     con = core.open_db(db_path)
     pid, cwd, client = os.getpid(), os.getcwd(), os.environ.get("BIFROST_CLIENT")
     family = os.environ.get("BIFROST_FAMILY")
+    token = os.environ.get("BIFROST_RUN_TOKEN") or None
     if (base := core.agent_family(agent)) is None:
-        session = core.agent_connect(con, agent, pid=pid, cwd=cwd, client=client, family=family)
+        session = core.agent_connect(
+            con, agent, pid=pid, cwd=cwd, client=client, family=family, run_token=token
+        )
     else:  # a family (`claude-1`): this session takes the lowest free number of the family
         agent, session = core.agent_connect_slot(
-            con, base, pid=pid, cwd=cwd, client=client, family=family
+            con, base, pid=pid, cwd=cwd, client=client, family=family, run_token=token
         )
         os.environ["BIFROST_AGENT"] = agent  # whoami, heartbeats and all tools use this name
     global _presence
@@ -279,6 +286,51 @@ def _log_call(name: str, kw: dict[str, Any], who: str) -> None:
     log(f"{name}({shown})", who=who)
 
 
+_ROLE_TOOLS = {
+    "impl": frozenset({"start_phase", "request_review", "ack"}),
+    "rev": frozenset({"claim_review", "submit_review"}),
+}
+
+
+def _run_limit() -> tuple[str, str] | None:
+    """(phase, role) of the runner's run; None for an ordinary session. Read from the environment,
+    which the agent cannot change. An empty value counts as absent."""
+    phase = os.environ.get("BIFROST_ONLY_PHASE", "")
+    role = os.environ.get("BIFROST_ROLE", "")
+    if not (phase or role or os.environ.get("BIFROST_RUN_TOKEN")):
+        return None
+    if not phase or role not in _ROLE_TOOLS:
+        raise core.BifrostError(
+            "this run's limits are incomplete: BIFROST_ONLY_PHASE and BIFROST_ROLE (impl or rev) "
+            "must both be set; nothing may be written",
+            code="RUN_BOUNDARY_INVALID",
+        )
+    return phase, role
+
+
+def _within_run(tool: str, phase_of: Callable[[], str | None]) -> None:
+    """Refuses `tool` when the run's role is another, or the phase it acts on (`phase_of`, only
+    asked in a limited run) is not the run's."""
+    limit = _run_limit()
+    if limit is None:
+        return
+    only, role = limit
+    if tool not in _ROLE_TOOLS[role]:
+        raise core.BifrostError(
+            f"this run has the role `{role}`: {tool} is not for it", code="RUN_ROLE_MISMATCH"
+        )
+    if phase_of() != only:
+        message = f"this run is limited to the phase {only}"
+        raise core.BifrostError(message, code="RUN_PHASE_MISMATCH")
+
+
+def _refuse_broken_limit() -> None:
+    try:
+        _run_limit()
+    except core.BifrostError as e:
+        raise ToolError(_with_code(e.code, str(e))) from e
+
+
 def _with_log(server: MCPServer) -> None:
     """Every tool call becomes a line in the server log: who called, with what, and what came
     back. This is what lets you understand what an agent is doing (or trying to do). `journal` and
@@ -287,6 +339,8 @@ def _with_log(server: MCPServer) -> None:
 
     def tool(*a: Any, **k: Any) -> Any:
         deco = register_tool(*a, **k)
+        hints: ToolAnnotations | None = k.get("annotations")
+        writes = not (hints and hints.read_only_hint)
 
         def wrapper(fn: Any) -> Any:
             _TOOLS.append(fn.__name__)
@@ -297,6 +351,8 @@ def _with_log(server: MCPServer) -> None:
                 who = f"mcp[{os.environ.get('BIFROST_AGENT', '?')}]"
                 _log_call(fn.__name__, kw, who)
                 try:
+                    if writes:
+                        _refuse_broken_limit()
                     r: Any = fn(*args, **kw)
                 except Exception as e:
                     log(f"  {fn.__name__} FAILED: {_redacted_error(e) if private else e}", who=who)
@@ -448,6 +504,7 @@ def _register_implementer(server: MCPServer) -> None:
         """Claims the phase and creates the worktree from its base. Returns branch, worktree, scope
         (`touches`), instructions and the isolation environment variables."""
         with _state() as (con, repo, agent):
+            _within_run("start_phase", lambda: phase_id)
             cfg = config.load(repo)
             return core.start_phase(con, repo, agent, phase_id, config=cfg, session=_session())
 
@@ -458,8 +515,11 @@ def _register_implementer(server: MCPServer) -> None:
         you are working on)."""
         with _state() as (con, repo, agent):
             where = Path(cwd) if cwd else core.review_cwd(con, Path(repo), agent)
+            cfg = config.load(repo)
+            # the phase of the branch there, not what the caller says
+            _within_run("request_review", lambda: core.review_phase(con, where, cfg)["id"])
             return core.request_review(
-                con, where, agent, summary, tests, config=config.load(repo), session=_session()
+                con, where, agent, summary, tests, config=cfg, session=_session()
             )
 
     @server.tool(annotations=_RENEWS)
@@ -472,6 +532,7 @@ def _register_implementer(server: MCPServer) -> None:
     def ack(review_id: int) -> Confirmation:
         """Acknowledges you read the verdict of one of your reviews."""
         with _state() as (con, _repo, agent):
+            _within_run("ack", lambda: core.phase_of_review(con, review_id))
             core.ack(con, agent, review_id)
             return {"review": review_id, "confirmed": True}
 
@@ -682,6 +743,7 @@ def _register_reviewer(server: MCPServer) -> None:
         phase. When the repository asks for another agent family, also refused if the reviewer
         shares the family of any author, or if a family cannot be told."""
         with _state() as (con, repo, agent):
+            _within_run("claim_review", lambda: core.phase_of_review(con, review_id))
             core.claim_review(
                 con, agent, review_id, config=config.load(repo), session=_session()
             )
@@ -699,6 +761,7 @@ def _register_reviewer(server: MCPServer) -> None:
         (requires notes) or `approved` (passed: the author is told and only the owner's merge is
         missing, which closes the cycle with `merged`)."""
         with _state() as (con, repo, agent):
+            _within_run("submit_review", lambda: core.phase_of_review(con, review_id))
             return core.submit_review(
                 con, repo, agent, review_id, verdict, notes=notes, findings=findings
             )
