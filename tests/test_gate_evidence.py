@@ -142,6 +142,7 @@ def test_the_review_keeps_the_head_the_checks_ran_on(con, repo):
 def test_asking_again_replaces_the_old_evidence(con, repo):
     wt = ready(con, repo)
     ask(con, wt, review_gate=verify(py("print('old')")))
+    commit_file(wt, "a.txt", "y\n")  # the same head would keep what its gate saw
     assert "evidence" not in ask(con, wt)
     assert core.list_pending(con, T0)[0]["evidence"] == {}
 

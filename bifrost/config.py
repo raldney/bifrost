@@ -75,7 +75,8 @@ class ReviewGate:
     commands: tuple[str, ...] = ()  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
     extensions: tuple[str, ...] = (".py",)
-    timeout_s: int = 300
+    timeout_s: int = 300  # for each command
+    total_timeout_s: int | None = None  # for the whole gate; absent = no total limit
     # run as they are on every request (the test suite): bifrost keeps command, exit code and the
     # tail of the output with the review, so "the tests pass" is not the author's word
     verify: tuple[str, ...] = ()
@@ -288,7 +289,9 @@ def _item_set(key: str, value: Any) -> frozenset[str]:
 
 def _review_gate(key: str, value: Any) -> ReviewGate:
     table = _table(key, value)
-    valid = {"commands", "cwd", "extensions", "timeout_s", "verify", "tests_glob"}
+    valid = {
+        "commands", "cwd", "extensions", "timeout_s", "total_timeout_s", "verify", "tests_glob",
+    }  # fmt: skip
     unknown_keys = sorted(set(table) - valid)
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
@@ -303,12 +306,16 @@ def _review_gate(key: str, value: Any) -> ReviewGate:
     cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
     ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
     timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
+    total = None
+    if "total_timeout_s" in table:
+        total = _integer(f"{key}.total_timeout_s", table["total_timeout_s"])
     globs = table.get("tests_glob", list(DEFAULT_TESTS_GLOB))
     return ReviewGate(
         commands=commands,
         cwd=cwd,
         extensions=ext,
         timeout_s=timeout,
+        total_timeout_s=total,
         verify=verify,
         tests_glob=_items_tuple(f"{key}.tests_glob", globs),
     )
