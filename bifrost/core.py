@@ -2194,11 +2194,18 @@ def _heads(con: sqlite3.Connection, repo: Path, f: sqlite3.Row) -> set[str]:
 
 def merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
     """The date of the merge commit that brought `sha` into the phase's base, or None when git
-    does not say. `sha` is that commit or the head it merged; the date of a head never counts."""
+    does not say. `sha` is that commit or the head it merged; the date of a head never counts.
+    It only informs: nothing that goes wrong here may stop a merge from being recorded."""
     try:
-        history = gitproof.read_history(repo, _base_ref(repo, f["base_branch"]))
-    except BifrostError:
+        return _find_merge_date(con, repo, f, sha)
+    except Exception as e:  # a push may already be out: the record matters, the date does not
+        log(f"merge date of {f['id']} unknown: {type(e).__name__}: {e}")
         return None
+
+
+def _find_merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
+    """What `merge_date` returns, when git and the database answer."""
+    history = gitproof.read_history(repo, _base_ref(repo, f["base_branch"]))
     full = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
     wanted = full.stdout.strip()
     commits = history.commits

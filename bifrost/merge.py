@@ -286,7 +286,9 @@ def merge_phase(
 
 
 def _returned(r: sqlite3.Row, review: int) -> str:
-    return f"\nthe phase went back to {r['implemented_by']} as review {review} (changes_requested)"
+    return (
+        f"\nthe phase went back to {r['implemented_by']} as review {review} (changes_requested)"
+    )
 
 
 def _merge_one(
@@ -669,7 +671,9 @@ def _without(items: list[Item], gone: str, skipped: list[dict[str, str]]) -> lis
     for f, _ in items:  # parents come first, so one pass reaches the whole stack
         if f["stacked_on"] in out and f["id"] not in out:
             out.add(f["id"])
-            skipped.append({"phase": f["id"], "reason": f"stacked on {f['stacked_on']}, left out"})
+            skipped.append(
+                {"phase": f["id"], "reason": f"stacked on {f['stacked_on']}, left out"}
+            )
     return [(f, r) for f, r in items if f["id"] not in out]
 
 

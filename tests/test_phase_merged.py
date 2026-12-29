@@ -282,3 +282,70 @@ def test_the_two_events_of_a_verdict_share_its_time(con, repo, monkeypatch):
     stamps = {e["ts"] for e in core.events_since(con) if e["kind"] == "phase_merged"}
 
     assert stamps == {T0}
+
+
+def bad_date_on_base(repo: Path, committer_date: str) -> None:
+    """Puts on the base a commit whose committer date git cannot read back."""
+    git(repo, "checkout", "-q", "integ")
+    raw = (
+        f"tree {git(repo, 'rev-parse', 'HEAD^{tree}')}\n"
+        f"parent {git(repo, 'rev-parse', 'HEAD')}\n"
+        "author t <t@t> 1 +0000\n"
+        f"committer t <t@t> {committer_date}\n\nbad date\n"
+    )
+    command = ["git", "-C", str(repo), "hash-object", "-t", "commit", "-w", "--stdin"]
+    command.append("--literally")
+    sha = subprocess.run(command, input=raw, capture_output=True, text=True, check=True).stdout
+    git(repo, "reset", "-q", "--hard", sha.strip())
+    git(repo, "push", "-q", "origin", "integ")
+
+
+@pytest.mark.parametrize("committer_date", ["abc +0000", "", "-1 +0000"])
+@pytest.mark.parametrize("run", [native, batch], ids=["merge", "batch"])
+def test_an_unreadable_date_never_stops_the_record(
+    con, repo, tmp_path, monkeypatch, run, committer_date
+):
+    head = ready(con, repo, monkeypatch)
+    bad_date_on_base(repo, committer_date)
+
+    run(con, repo, head, monkeypatch, tmp_path)
+
+    assert core.phase_status(con, "a") == "MERGED"
+    (event,) = events(con)
+    assert event["data"]["merged_at"] in (None, MERGED_AT)
+
+
+def test_a_merge_commit_outside_the_base_line_is_not_the_merge(con, repo, monkeypatch):
+    head = ready(con, repo, monkeypatch)
+    git(repo, "checkout", "-q", "-b", "side", "integ")
+    commit_file(repo, "s.txt")
+    git(repo, "checkout", "-q", "-b", "side2", "integ")
+    git(repo, "merge", "-q", "--no-ff", "-m", "inside", "side")
+    inside = git(repo, "rev-parse", "HEAD")
+    commit_file(repo, "s2.txt")  # so `inside` is not the head the base merges
+    git(repo, "checkout", "-q", "integ")
+    git(repo, "merge", "-q", "--no-ff", "-m", "side2", "side2")
+    git(repo, "push", "-q", "origin", "integ")
+    assert inside != head
+
+    core.mark_merged_by_owner(con, repo, "a", inside)
+
+    assert events(con)[0]["data"]["merged_at"] is None
+
+
+def test_a_reviewed_head_is_known_even_after_its_branch_moved(con, repo, monkeypatch):
+    head = ready(con, repo, monkeypatch)
+    wt = Path(con.execute("SELECT worktree FROM phases").fetchone()[0])
+    git(wt, "checkout", "-q", "-b", "side")
+    commit_file(wt, "b.txt")
+    git(wt, "checkout", "-q", "feat/t-a")
+    git(wt, "merge", "-q", "--no-ff", "-m", "sync", "side")
+    head = git(wt, "rev-parse", "HEAD")
+    con.execute("UPDATE reviews SET head_sha=?", (head,))
+    commit_file(wt, "later.txt")  # the branch tip is not the reviewed head any more
+    git(repo, "merge", "-q", "--ff-only", head)
+    git(repo, "push", "-q", "origin", "integ")
+
+    core.mark_merged_by_owner(con, repo, "a", head)
+
+    assert events(con)[0]["data"]["merged_at"] is None
