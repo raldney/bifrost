@@ -779,6 +779,10 @@ def _execute(args: argparse.Namespace) -> Any:
     if args.command == "reconcile" and args.apply and not _interactive_terminal():
         code = "RECONCILE_NEEDS_OWNER"
         raise core.BifrostError(owner.terminal_refusal(code), code=code)
+    # the runner starts clients unattended: the owner alone decides when, `--dry-run` shows what
+    if args.command == "run" and not args.dry_run and not _interactive_terminal():
+        code = "RUN_NEEDS_OWNER"
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
     con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
         match args.command:

@@ -100,6 +100,11 @@ elif mode == "hup_parent":
     os.kill(os.getppid(), signal.SIGHUP)
     time.sleep(0.3)
     work(con, session)
+elif mode == "unregistered_other":  # an ordinary session: no token reached it, so no limit
+    con = core.open_db(env["BIFROST_DB"])
+    session = core.agent_connect(con, "claude-9", pid=os.getpid())
+    core.start_phase(
+        con, Path(env["BIFROST_REPO"]), "claude-9", "b", session=session, fetch=False)
 elif mode == "claim_and_detach":
     con, session = register()
     core.claim_review(con, agent, int(env["BIFROST_REVIEW"]), session=session)
@@ -205,7 +210,7 @@ def test_a_phase_goes_from_open_to_approved_without_a_person(con, repo, out):
     ]
 
 
-@pytest.mark.parametrize("mode", ["noop", "silent_exit"])
+@pytest.mark.parametrize("mode", ["noop"])
 def test_a_client_that_does_nothing_is_parked_after_the_same_failure_twice(con, repo, out, mode):
     phase(con, "a")
 
@@ -261,7 +266,8 @@ def test_a_client_outside_the_boundary_is_killed_and_stops_the_runner(con, repo,
     assert report.parked == [] and factory_run.parked(con) == set()
 
 
-def test_a_wrong_id_that_ends_at_once_still_stops_the_runner(con, repo, out):
+def test_a_wrong_id_that_ends_at_once_still_stops_the_runner(con, repo, out, monkeypatch):
+    monkeypatch.setattr(factory_run, "TICK_S", 60.0)  # only the judgement can see it
     phase(con, "a")
 
     report = run(con, repo, factory(out, impl="wrong_id_quick"))
@@ -269,7 +275,7 @@ def test_a_wrong_id_that_ends_at_once_still_stops_the_runner(con, repo, out):
     assert [d.outcome for d in report.runs] == ["client_failure"] and "claude-9" in report.stopped
 
 
-@pytest.mark.parametrize("mode", ["client_error", "exit_75"])
+@pytest.mark.parametrize("mode", ["client_error", "exit_75", "silent_exit", "crash"])
 def test_a_client_failure_stops_the_runner_and_is_not_counted(con, repo, out, mode):
     phase(con, "a")
 
@@ -392,6 +398,32 @@ def test_dry_run_starts_and_writes_nothing(con, repo, out, tmp_path):
     assert not state_dir(tmp_path).exists()
 
 
+def at_a_terminal(command: list[str], env: dict[str, str], cwd: Path) -> subprocess.Popen[str]:
+    main, side = os.openpty()
+    try:
+        return subprocess.Popen(
+            command, env=env, cwd=cwd, stdin=side, stdout=side, stderr=subprocess.PIPE, text=True
+        )
+    finally:
+        os.close(side)
+        TERMINALS.append(main)  # closed after the test: closing it now would hang up the runner
+
+
+TERMINALS: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def terminals():
+    yield
+    while TERMINALS:
+        os.close(TERMINALS.pop())
+
+
+@pytest.fixture
+def owner_at_terminal(monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+
+
 def user_config(out: Path, repo: Path, mode: str) -> Path:
     command = json.dumps([sys.executable, str(out / "fake.py"), mode, str(out)])
     roles = "".join(
@@ -403,14 +435,14 @@ def user_config(out: Path, repo: Path, mode: str) -> Path:
     return path
 
 
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT])
 def test_a_signal_to_the_runner_leaves_no_process(con, repo, out, tmp_path, signum):
     phase(con, "a")
     run(con, repo, factory(out, max_runs=1))  # a review is waiting
     env = os.environ | {"BIFROST_USER_CONFIG": str(user_config(out, repo, "claim_and_hang"))}
     command = [sys.executable, "-m", "bifrost.cli", "--repo", str(repo)]
     command += ["--db", str(tmp_path / "estado" / "state.db"), "run"]
-    runner = subprocess.Popen(command, env=env, cwd=repo, stderr=subprocess.PIPE, text=True)
+    runner = at_a_terminal(command, env, repo)
     end = time.monotonic() + 30
     while not (out / "child").exists() and time.monotonic() < end:
         time.sleep(0.05)
@@ -423,7 +455,7 @@ def test_a_signal_to_the_runner_leaves_no_process(con, repo, out, tmp_path, sign
     assert con.execute("SELECT status FROM reviews").fetchone()[0] == "PENDING"
 
 
-def test_the_command_says_when_the_runner_is_off(repo, tmp_path, capsys):
+def test_the_command_says_when_the_runner_is_off(repo, tmp_path, capsys, owner_at_terminal):
     args = ["--repo", str(repo), "--db", str(tmp_path / "s.db"), "run"]
 
     assert cli.main(args) == 1
@@ -431,7 +463,9 @@ def test_the_command_says_when_the_runner_is_off(repo, tmp_path, capsys):
     assert "[factory." in capsys.readouterr().err
 
 
-def test_the_command_dry_runs_and_resets(con, repo, out, tmp_path, monkeypatch, capsys):
+def test_the_command_dry_runs_and_resets(
+    con, repo, out, tmp_path, monkeypatch, capsys, owner_at_terminal
+):
     phase(con, "a")
     monkeypatch.setenv("BIFROST_USER_CONFIG", str(user_config(out, repo, "noop")))
     args = ["--repo", str(repo), "--db", str(tmp_path / "estado" / "state.db"), "run"]
@@ -444,7 +478,7 @@ def test_the_command_dry_runs_and_resets(con, repo, out, tmp_path, monkeypatch, 
 
 
 def test_the_command_exits_with_an_error_on_a_client_failure(
-    con, repo, out, tmp_path, monkeypatch, capsys
+    con, repo, out, tmp_path, monkeypatch, capsys, owner_at_terminal
 ):
     phase(con, "a")
     monkeypatch.setenv("BIFROST_USER_CONFIG", str(user_config(out, repo, "client_error")))
@@ -505,7 +539,7 @@ def test_a_signal_during_the_clean_up_waits_for_it(con, repo, out, tmp_path):
     env = os.environ | {"BIFROST_USER_CONFIG": str(user_config(out, repo, "claim_and_detach"))}
     command = [sys.executable, "-m", "bifrost.cli", "--repo", str(repo)]
     command += ["--db", str(tmp_path / "estado" / "state.db"), "run"]
-    runner = subprocess.Popen(command, env=env, cwd=repo, stderr=subprocess.PIPE, text=True)
+    runner = at_a_terminal(command, env, repo)
     end = time.monotonic() + 30
     while not (out / "child").exists() and time.monotonic() < end:
         time.sleep(0.05)
@@ -531,3 +565,40 @@ def test_a_signal_already_ignored_stays_ignored(con, repo, out):
         signal.signal(signal.SIGHUP, previous)
 
     assert [d.outcome for d in report.runs] == ["ok"]
+
+
+def test_an_unregistered_client_stops_the_runner_at_once(con, repo, out):
+    """Without the token there was no phase limit: it acted on another phase and exited 0."""
+    for name in ("a", "b", "c"):
+        phase(con, name)
+
+    report = run(con, repo, factory(out, impl="unregistered_other"))
+
+    assert [d.outcome for d in report.runs] == ["client_failure"] and len(started(out)) == 1
+    assert factory_run.parked(con) == set()
+
+
+@pytest.mark.parametrize("extra", [[], ["--reset", "a"]], ids=["run", "reset"])
+def test_only_the_owner_at_a_terminal_starts_or_resets(
+    con, repo, out, tmp_path, monkeypatch, capsys, extra
+):
+    phase(con, "a")
+    run(con, repo, factory(out, impl="noop", max_attempts=1))
+    begun = len(started(out))
+    monkeypatch.setenv("BIFROST_USER_CONFIG", str(user_config(out, repo, "work")))
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    args = ["--repo", str(repo), "--db", str(tmp_path / "estado" / "state.db"), "run", *extra]
+
+    assert cli.main(args) == 1
+
+    assert "[RUN_NEEDS_OWNER]" in capsys.readouterr().err
+    assert len(started(out)) == begun and factory_run.parked(con) == {"a"}
+
+
+def test_dry_run_needs_no_terminal(con, repo, out, tmp_path, monkeypatch, capsys):
+    phase(con, "a")
+    monkeypatch.setenv("BIFROST_USER_CONFIG", str(user_config(out, repo, "noop")))
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: False)
+    args = ["--repo", str(repo), "--db", str(tmp_path / "estado" / "state.db")]
+
+    assert cli.main([*args, "run", "--dry-run"]) == 0

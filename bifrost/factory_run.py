@@ -36,7 +36,7 @@ GRACE_S = procs.GRACE_S
 TICK_S = 0.2
 LEFTOVER_S = 2.0  # for a server outside the client's process group to end by itself
 _TAIL = 64 * 1024
-_STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+_STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # opens the log, points stdout and stderr at it and becomes the client: the output is on disk
 # while the client runs, and is kept when the run is cut short
 _WRAPPER = (
@@ -115,9 +115,9 @@ def _interrupt(signum: int, _frame: FrameType | None) -> None:
 
 @contextlib.contextmanager
 def _signals() -> Generator[None]:
-    """SIGINT, SIGTERM and SIGHUP all unwind the runner, so the client's group is stopped. By
-    default the last two would kill the runner and orphan the client. One already ignored (as
-    under `nohup`) stays ignored."""
+    """SIGINT, SIGTERM, SIGHUP and SIGQUIT all unwind the runner, so the client's group is
+    stopped. By default the last three would kill the runner and orphan the client. One already
+    ignored stays ignored."""
     handled = [s for s in _STOPS if signal.getsignal(s) != signal.SIG_IGN]
     previous = {s: signal.signal(s, _interrupt) for s in handled}
     try:
@@ -338,13 +338,14 @@ def _judge(
         return "stopped", watch.aborted
     if outside := _wrong_id(sessions, run.agent) or watch.aborted:
         return "client_failure", outside
+    # no token, no boundary: whatever it did, under whatever exit status
+    if not sessions:
+        why = _client_error(runner.factory, result, path)
+        return "client_failure", why or "the run ended without registering a session"
     if _succeeded(runner.con, run, before):
         return "ok", ""
     if why := _client_error(runner.factory, result, path):
         return "client_failure", why
-    # without a session there was no boundary; a client that just exits 0 only did nothing
-    if not sessions and result.exit_code != 0:
-        return "client_failure", "the run ended without registering a session"
     return "failed", "timed out" if result.ended == "timed_out" else "no progress"
 
 

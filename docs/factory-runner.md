@@ -43,6 +43,9 @@ registration, the run registers as another agent.
 
 ## Run
 
+Only you start it, at a terminal: without one, `run` and `run --reset` are refused (`RUN_NEEDS_OWNER`). `--dry-run`
+works anywhere. To leave it running, use a terminal multiplexer such as `tmux`.
+
 ```bash
 bifrost run --dry-run          # what would start and what is left out; starts and writes nothing
 bifrost run                    # until the queue offers nothing, `max_runs`, a stop or a client failure
@@ -56,15 +59,14 @@ The runner stops, without counting against the phase, on a client failure: the p
 the log matches what you listed, the run registers as another agent, or no session registers it within 120 seconds (or
 it ends with an error before registering). It then exits with status 1.
 
-A client that exits with status 0 without ever registering did nothing: it counts as a failed attempt, not as a client
-failure. So a client whose MCP server does not come up, and that still exits 0, parks phases instead of stopping the
-runner. Check a new configuration with `max_runs = 1`.
+A run that ends without having registered is a client failure whatever its exit status: without the token there was no
+phase or role limit. What it may have done before ending stays, so check a new configuration with `max_runs = 1`.
 
 Only one runner works on a repository at a time. A process started by a run cannot start another runner.
 
 ## Stop
 
-- Ctrl+C, `SIGTERM` or `SIGHUP` to the runner. A signal it was started ignoring (`nohup`) stays ignored.
+- Ctrl+C, Ctrl+\, `SIGTERM`, `SIGHUP` or `SIGQUIT` to the runner.
 - Create the stop file, `factory/stop` in the folder of the state database
   (`~/.local/state/bifrost/<name>-<hash>/` by default). The runner removes it once honoured. If it is there when you
   start, the runner refuses until you delete it.
@@ -83,5 +85,6 @@ are deleted. A log holds whatever the client printed.
   back when the claim expires (2 hours).
 - A process that leaves the client's process group (`setsid`) is out of reach, except a `bifrost-server` that registered
   the run.
+- A signal that lands in the instant the client is being started can still leave it running.
 - Spend is bounded by `max_runs` and `timeout_s`, not measured: bifrost does not see the client's usage.
 - The log of one run has no size limit.
