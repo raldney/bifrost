@@ -1,9 +1,9 @@
 """Connects bifrost to the MCP clients (Claude Code, Antigravity, Gemini CLI, Codex, opencode).
 
 Each client has its own `mcp add`, with its own flags and scopes; the five live here (opencode has
-no `mcp add`: the registration is the `mcp.bifrost` key of `opencode.json`), along with detection of
-what is installed and the diagnosis. Command execution is injectable (`Runner`) so it can be
-tested without touching anyone's real configuration."""
+no `mcp add`: the registration is the `mcp.servers.bifrost` key of `opencode.json`), along with
+detection of what is installed and the diagnosis. Command execution is injectable (`Runner`) so it
+can be tested without touching anyone's real configuration."""
 
 import asyncio
 import json
@@ -11,12 +11,14 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost import core
+from bifrost import config, core, policy
+from bifrost.errors import BifrostError
 from bifrost.log import log
 
 NAME = "bifrost"
@@ -26,6 +28,12 @@ DEFAULT_ID = {"claude": "claude-1", "agy": "gemini-1", "gemini": "gemini-1", "co
 CLIENT_NAME = {"claude": "claude-code", "agy": "agy", "gemini": "gemini-cli", "codex": "codex",
                     "opencode": "opencode"}  # fmt: skip
 LAUNCHER = Path(__file__).resolve().parent.parent / "bin" / "bifrost-server"
+
+# tool-call timeouts, from docs/runbooks/mcp-client-limits.md
+PROVED_S = 1800  # the highest value the runbook set and saw a long call return under
+MARGIN_S = 60  # what `request_review` does besides the gate
+# the default of a client whose registration sets none; claude and opencode survived 660 s
+DEFAULT_TIMEOUT_S = {"claude": 660, "codex": 300, "agy": 180, "gemini": 600, "opencode": 660}
 
 Runner = Callable[[Sequence[str], Path | None], tuple[int, str]]
 Lookup = Callable[[str], str | None]
@@ -112,36 +120,45 @@ def read_opencode(file: Path) -> dict[str, Any]:
     return cast(dict[str, Any], parsed)  # JSON object: keys are always strings
 
 
-def _opencode_entry(repo: Path, agent: str, launcher: Path) -> dict[str, Any]:
+def _opencode_entry(repo: Path, agent: str, launcher: Path, seconds: int) -> dict[str, Any]:
     return {
         "type": "local",
         "command": [str(launcher)],
         "environment": dict(e.split("=", 1) for e in _environment("opencode", repo, agent)),
         "enabled": True,
-        "timeout": 30000,
+        "timeout": {"execution": seconds * 1000},
     }
+
+
+def _opencode_registration(parsed: dict[str, Any], name: str = NAME) -> dict[str, Any]:
+    """The entry, in `mcp.servers` (the shape whose timeout opencode honours) or in the flat
+    `mcp.<name>` bifrost wrote before."""
+    mcp: dict[str, Any] = parsed.get("mcp", {})
+    return mcp.get("servers", {}).get(name) or mcp.get(name) or {}
 
 
 def _write_opencode(file: Path, parsed: dict[str, Any]) -> None:
     """Writes with a `.bifrost.bak` copy of the previous file (once), without touching the rest."""
     file.parent.mkdir(parents=True, exist_ok=True)
-    bak = file.with_name(file.name + ".bifrost.bak")
-    if file.exists() and not bak.exists():
-        bak.write_text(file.read_text(encoding="utf-8"), encoding="utf-8")
+    _backup(file)
     file.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _connect_opencode(repo: Path, agent: str, launcher: Path, force: bool) -> Result:
+def _connect_opencode(
+    repo: Path, agent: str, launcher: Path, force: bool, seconds: int
+) -> Result:
     file = opencode_file()
     log(f"reading {file} (opencode has no `mcp add`)", who="connect")
     try:
         parsed = read_opencode(file)
     except ValueError as e:
         return Result("opencode", "failed", str(e))
-    new = _opencode_entry(repo, agent, launcher)
-    if not force and parsed.get("mcp", {}).get(NAME) == new:
+    new = _opencode_entry(repo, agent, launcher, seconds)
+    mcp = parsed.setdefault("mcp", {})
+    if not force and mcp.get("servers", {}).get(NAME) == new and NAME not in mcp:
         return Result("opencode", "already_connected", f"agent {agent}")
-    parsed.setdefault("mcp", {})[NAME] = new
+    mcp.pop(NAME, None)
+    mcp.setdefault("servers", {})[NAME] = new
     _write_opencode(file, parsed)
     log(f"wrote mcp.{NAME} to {file} (copy in {file.name}.bifrost.bak)", who="connect")
     return Result("opencode", "connected", f"agent {agent} ({file})")
@@ -153,14 +170,165 @@ def _disconnect_opencode(name: str = NAME) -> Result:
         parsed = read_opencode(file)
     except ValueError as e:
         return Result("opencode", "not_registered", str(e))
-    if name not in parsed.get("mcp", {}):
+    if not _opencode_registration(parsed, name):
         return Result("opencode", "not_registered", f"{name} is not in mcp")
-    del parsed["mcp"][name]
+    parsed["mcp"].pop(name, None)
+    parsed["mcp"].get("servers", {}).pop(name, None)
     _write_opencode(file, parsed)
     return Result("opencode", "removed")
 
 
-def add_command(client: str, repo: Path, agent: str, launcher: Path) -> list[str]:
+def _bases(repo: Path, db_path: Path) -> list[str]:
+    """The bases whose gate a client here may run: those of the unmerged phases, else the one
+    checked out."""
+    if db_path.exists():
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                rows = con.execute(
+                    "SELECT DISTINCT base_branch FROM phases"
+                    " WHERE merged_sha IS NULL AND dropped_at IS NULL"
+                ).fetchall()
+            finally:
+                con.close()
+        except sqlite3.Error as e:  # `phase database` reports the database itself
+            log(f"cannot read the bases from {db_path}: {e}", who="connect")
+            rows = []
+        if rows:
+            return sorted(r[0] for r in rows)
+    r = subprocess.run(
+        ["git", "-C", str(repo), "symbolic-ref", "--short", "-q", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    return [r.stdout.strip()] if r.returncode == 0 else []
+
+
+@dataclass(frozen=True, slots=True)
+class _Gate:
+    deadline_s: int | None = None  # the longest `total_timeout_s` of the bases
+    problems: tuple[str, ...] = ()  # bases without a config, or differing from the checkout
+    error: str = ""
+
+
+def _gate(repo: Path, db_path: Path) -> _Gate:
+    """What the gate of this repository asks of a client, read as `request_review` reads it."""
+    if not (repo / ".git").exists():
+        return _Gate()
+    deadlines: list[int] = []
+    problems: list[str] = []
+    try:
+        here = config.load(repo)
+        for base in _bases(repo, db_path):
+            found = policy.read(repo, base)
+            if found.source == "checkout":
+                problems.append(f"{base} has no config: the main checkout's is used")
+            elif found.config != here:
+                problems.append(f"the config of {base} differs from the main checkout's")
+            gate = found.config.review_gate
+            if gate is not None and gate.total_timeout_s is not None:
+                deadlines.append(gate.total_timeout_s)
+    except (BifrostError, OSError) as e:
+        return _Gate(error=str(e)[:200])
+    return _Gate(max(deadlines, default=None), tuple(problems))
+
+
+def tool_timeout_s(client: str, deadline_s: int | None) -> int | None:
+    """The timeout `connect` writes for `client`, or None when it writes none."""
+    if client == "claude":  # no per-server setting
+        return None
+    if client == "gemini":  # nothing was measured: only what a deadline asks for, never
+        if deadline_s is None:  # less than its own default
+            return None
+        return max(DEFAULT_TIMEOUT_S[client], deadline_s + MARGIN_S)
+    return max(PROVED_S, (deadline_s or 0) + MARGIN_S)
+
+
+def _timeout_note(client: str, deadline_s: int | None) -> str:
+    seconds = tool_timeout_s(client, deadline_s)
+    if client == "claude":
+        return "bifrost sets no timeout for claude; it reads MCP_TOOL_TIMEOUT from its environment"
+    if client == "gemini":
+        if seconds is None:
+            return "no gate deadline: gemini keeps its own timeout (not measured)"
+        return f"tool timeout {seconds} s (gemini's setting was not measured)"
+    return f"tool timeout {seconds} s"
+
+
+def codex_file() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+
+
+def agy_file() -> Path:
+    return Path.home() / ".gemini" / "config" / "mcp_config.json"
+
+
+def gemini_file() -> Path:
+    return Path.home() / ".gemini" / "settings.json"
+
+
+def _backup(file: Path) -> None:
+    """A `.bifrost.bak` copy of the file as it was (once), with its permissions."""
+    bak = file.with_name(file.name + ".bifrost.bak")
+    if file.exists() and not bak.exists():
+        shutil.copy2(file, bak)
+
+
+def _with_codex_timeout(text: str, seconds: int) -> str | None:
+    """`text` with `tool_timeout_sec` in `[mcp_servers.bifrost]`, every other line as it was;
+    None when the table is not there under that header."""
+    lines = text.splitlines(keepends=True)
+    header = f"[mcp_servers.{NAME}]"
+    start = next((i for i, x in enumerate(lines) if x.strip() == header), None)
+    if start is None:
+        return None
+    end = next(
+        (i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")), len(lines)
+    )
+    setting = f"tool_timeout_sec = {seconds}\n"
+    for i in range(start + 1, end):
+        if lines[i].split("=")[0].strip() == "tool_timeout_sec":
+            lines[i] = setting
+            break
+    else:
+        if not lines[start].endswith("\n"):
+            lines[start] += "\n"
+        lines.insert(start + 1, setting)
+    return "".join(lines)
+
+
+def _set_codex_timeout(seconds: int) -> str:
+    """Writes the timeout; returns why not, or nothing."""
+    file = codex_file()
+    try:
+        text = file.read_text(encoding="utf-8")
+        new = _with_codex_timeout(text, seconds)
+        if new is None:
+            return f"no [mcp_servers.{NAME}] table in {file}"
+        tomllib.loads(new)  # never leave a file codex cannot read
+    except (OSError, ValueError) as e:
+        return f"{file}: {e}"
+    if new != text:
+        _backup(file)
+        file.write_text(new, encoding="utf-8")
+    return ""
+
+
+def _set_agy_timeout(seconds: int) -> str:
+    file = agy_file()
+    try:
+        parsed = json.loads(file.read_text(encoding="utf-8"))
+        entry = parsed["mcpServers"][NAME]
+        entry["timeoutSeconds"] = seconds
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return f"cannot edit {file}: {type(e).__name__}"
+    _backup(file)
+    file.write_text(json.dumps(parsed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return ""
+
+
+def add_command(
+    client: str, repo: Path, agent: str, launcher: Path, deadline_s: int | None = None
+) -> list[str]:
     """Each client's `mcp add` (the order of flags and name varies from one to another)."""
     env, bin_ = _environment(client, repo, agent), str(launcher)
     match client:
@@ -171,12 +339,13 @@ def add_command(client: str, repo: Path, agent: str, launcher: Path) -> list[str
         case "agy":  # "add or update": already idempotent
             return ["agy", "mcp", "add", *_flags("-e", env), NAME, bin_]
         case "gemini":
-            return ["gemini", "mcp", "add", NAME, bin_, "-s", "user", *_flags("-e", env),
-                    "--timeout", "30000"]  # fmt: skip
+            seconds = tool_timeout_s("gemini", deadline_s)
+            limit = [] if seconds is None else ["--timeout", str(seconds * 1000)]
+            return ["gemini", "mcp", "add", NAME, bin_, "-s", "user", *_flags("-e", env), *limit]
         case (
             "opencode"
         ):  # no `mcp add`: a description of what `_connect_opencode` writes to the JSON
-            return ["opencode.json", f"mcp.{NAME}", "<-", bin_, *env]
+            return ["opencode.json", f"mcp.servers.{NAME}", "<-", bin_, *env]
         case _:  # codex
             return ["codex", "mcp", "add", *_flags("--env", env), NAME, "--", bin_]
 
@@ -211,20 +380,55 @@ def _already_connected(client: str, repo: Path, agent: str, launcher: Path, runn
     )
 
 
+def _unconfirmed_codex_timeout(seconds: int, runner: Runner) -> str:
+    """Codex may run from another home than the one edited (an account wrapper sets `CODEX_HOME`
+    for it): what it shows is what counts."""
+    rc, output = runner(["codex", "mcp", "get", NAME], None)
+    if rc == 0 and f"tool_timeout_sec: {seconds}" in output:
+        return ""
+    return f"`codex mcp get` does not show it after writing {codex_file()}"
+
+
+def _with_timeout(result: Result, deadline_s: int | None, runner: Runner) -> Result:
+    """Writes the timeout where `mcp add` has no flag for it, and says what was done."""
+    client, seconds = result.client, tool_timeout_s(result.client, deadline_s)
+    why = ""
+    if client == "codex" and seconds is not None:
+        why = _set_codex_timeout(seconds) or _unconfirmed_codex_timeout(seconds, runner)
+    elif client == "agy" and seconds is not None:
+        why = _set_agy_timeout(seconds)
+    note = _timeout_note(client, deadline_s)
+    if why:
+        note = f"{note} not set ({why}); set it by hand"
+    return Result(client, result.action, f"{result.detail}; {note}", result.commands)
+
+
 def _connect_one(
-    client: str, repo: Path, agent: str, launcher: Path, runner: Runner, force: bool
+    client: str,
+    repo: Path,
+    agent: str,
+    launcher: Path,
+    runner: Runner,
+    force: bool,
+    deadline_s: int | None,
 ) -> Result:
     if client == "opencode":
-        return _connect_opencode(repo, agent, launcher, force)
-    if not force and _already_connected(client, repo, agent, launcher, runner):
-        return Result(client, "already_connected", f"agent {agent}")
-    cwd = client_cwd(client, repo)
-    removed = runner(remove_command(client), cwd)[0] == 0
-    rc, output = runner(add_command(client, repo, agent, launcher), cwd)
-    if rc != 0:
-        warning = " The previous registration was removed." if removed else ""
-        return Result(client, "failed", f"{output[:300]}{warning}".strip())
-    return Result(client, "connected", f"agent {agent}")
+        seconds = tool_timeout_s(client, deadline_s) or PROVED_S
+        result = _connect_opencode(repo, agent, launcher, force, seconds)
+    elif not force and _already_connected(client, repo, agent, launcher, runner):
+        result = Result(client, "already_connected", f"agent {agent}")
+    else:
+        cwd = client_cwd(client, repo)
+        rewritten = {"codex": codex_file, "agy": agy_file, "gemini": gemini_file}
+        if edited := rewritten.get(client):
+            _backup(edited())  # before the client's own `remove` and `add` rewrite it
+        removed = runner(remove_command(client), cwd)[0] == 0
+        rc, output = runner(add_command(client, repo, agent, launcher, deadline_s), cwd)
+        if rc != 0:
+            warning = " The previous registration was removed." if removed else ""
+            return Result(client, "failed", f"{output[:300]}{warning}".strip())
+        result = Result(client, "connected", f"agent {agent}")
+    return result if result.action == "failed" else _with_timeout(result, deadline_s, runner)
 
 
 def connect(
@@ -244,16 +448,22 @@ def connect(
     if agent and len(clients) != 1:
         raise ValueError("--agent only works with a single --client")
     find = _which(lookup)
+    db_path = Path(os.environ.get("BIFROST_DB") or core.state_path(repo))
+    gate = _gate(repo, db_path)
+    if gate.error:
+        log(f"gate deadline unknown: {gate.error}", who="connect")
+    deadline = gate.deadline_s
     output: list[Result] = []
     for c in clients:
         who = agent or DEFAULT_ID[c]
         if not find(c):
             output.append(Result(c, "missing", "client not installed"))
         elif simulate:
-            cmd = add_command(c, repo, who, launcher)
-            output.append(Result(c, "simulated", f"agent {who}", (" ".join(cmd),)))
+            cmd = add_command(c, repo, who, launcher, deadline)
+            detail = f"agent {who}; {_timeout_note(c, deadline)}"
+            output.append(Result(c, "simulated", detail, (" ".join(cmd),)))
         else:
-            output.append(_connect_one(c, repo, who, launcher, runner, force))
+            output.append(_connect_one(c, repo, who, launcher, runner, force, deadline))
     return output
 
 
@@ -286,7 +496,7 @@ def disconnect(
 def _registered(client: str, repo: Path, runner: Runner) -> Check:
     if client == "opencode":
         try:
-            entry: dict[str, Any] = read_opencode(opencode_file()).get("mcp", {}).get(NAME) or {}
+            entry = _opencode_registration(read_opencode(opencode_file()))
         except ValueError as e:
             return Check("opencode: registration", False, str(e)[:120])
         env: dict[str, Any] = entry.get("environment", {})
@@ -307,6 +517,52 @@ def _registered(client: str, repo: Path, runner: Runner) -> Check:
         return Check(name, False, "registered, but DISABLED", hint)
     hint = "" if found else f"bifrost connect --client {client}"
     return Check(name, found, "registered" if found else "not registered", hint)
+
+
+def _registered_timeout_s(client: str) -> float | None:
+    """The timeout the client's configuration sets for bifrost, or None when it sets none."""
+    try:
+        match client:
+            case "claude":
+                return int(os.environ["MCP_TOOL_TIMEOUT"]) / 1000
+            case "codex":
+                parsed = tomllib.loads(codex_file().read_text(encoding="utf-8"))
+                return float(parsed["mcp_servers"][NAME]["tool_timeout_sec"])
+            case "agy":
+                parsed = json.loads(agy_file().read_text(encoding="utf-8"))
+                return float(parsed["mcpServers"][NAME]["timeoutSeconds"])
+            case "gemini":
+                parsed = json.loads(gemini_file().read_text(encoding="utf-8"))
+                return parsed["mcpServers"][NAME]["timeout"] / 1000
+            case _:
+                limit = _opencode_registration(read_opencode(opencode_file()))["timeout"]
+                if isinstance(limit, dict):
+                    limit = cast(dict[str, Any], limit)["execution"]
+                return float(cast(float, limit)) / 1000
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _timeout_check(client: str, deadline_s: int) -> Check:
+    name = f"{client}: tool timeout"
+    written = _registered_timeout_s(client)
+    seconds = DEFAULT_TIMEOUT_S[client] if written is None else written
+    if written is not None:
+        source = "registered"
+    elif client in ("claude", "opencode"):  # their default was not reached
+        source = f"none set; a {seconds} s call returned"
+    else:
+        source = "the client's default"
+    ok = seconds > deadline_s
+    shown = "no timeout" if written is None else f"{seconds:g} s"
+    detail = f"{shown} ({source}); the gate takes up to {deadline_s} s"
+    if client == "claude":
+        hint = f"set MCP_TOOL_TIMEOUT above {deadline_s * 1000} where claude runs"
+        if written is None and not ok:  # this is doctor's environment, not claude's
+            return Check(name, True, f"{detail}; {hint}", warning=True)
+    else:
+        hint = f"bifrost connect --client {client}"
+    return Check(name, ok, detail, "" if ok else hint)
 
 
 def diagnose(
@@ -333,7 +589,15 @@ def diagnose(
     v.append(_db(db_path))
     if db_path.exists():  # without a database, `phase database` already fails
         v.append(_open_reviews(db_path))
-    v.extend(_registered(c, repo, runner) for c in detect(find))
+    gate = _gate(repo, db_path)
+    if gate.error:
+        v.append(Check("gate policy", False, gate.error, "fix the config of the base"))
+    elif gate.problems:
+        v.append(Check("gate policy", True, "; ".join(gate.problems)[:200], warning=True))
+    for c in detect(find):
+        v.append(registered := _registered(c, repo, runner))
+        if gate.deadline_s is not None and registered.ok:
+            v.append(_timeout_check(c, gate.deadline_s))
     return v
 
 

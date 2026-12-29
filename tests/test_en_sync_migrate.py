@@ -18,6 +18,12 @@ OLD_LATEST = {
 }  # fmt: skip
 
 
+@pytest.fixture(autouse=True)
+def _own_codex_home(monkeypatch):
+    """conftest moves HOME; a `CODEX_HOME` from the shell would still point at the real one."""
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+
+
 @pytest.fixture
 def db(tmp_path: Path):
     c = core.open_db(tmp_path / "local" / "state.db")
