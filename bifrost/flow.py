@@ -1,7 +1,9 @@
 """Where the time of each plan goes: waiting for review, rework or waiting for the merge.
 
-Read from the events. Averages take only the phases that went through the flow and have a known
-merge date (`measured`); the others are counted under `apart`, never guessed. Reads only."""
+Read from the events. Averages take only `measured` phases: merged through the flow, with a known
+merge date and all stage times. The others (`outside_flow`, `unknown_merge_date`,
+`no_stage_times`) are counted under `apart`, never guessed; `unreadable_size` and
+`merged_before_approval` are measured phases left out of one number each. Reads only."""
 
 import json
 import re
@@ -77,8 +79,8 @@ class _Plan:
             0,
         )
 
-    def add(self, stat: str | None, events: list[tuple[str, float, str, dict[str, Any]]]) -> None:
-        """A merged phase: `stat` of its first review, if it has one."""
+    def add(self, lines: int | None, events: list[tuple[str, float, str, dict[str, Any]]]) -> None:
+        """A merged phase: the changed lines of its first review, if they can be told."""
         self.merged += 1
         recorded: dict[str, Any] = {}
         for kind, _, _, data in events:
@@ -97,11 +99,11 @@ class _Plan:
         started = [ts for kind, ts, _, _ in events if kind == "phase_started"]
         asked = [ts for kind, ts, _, _ in events if kind == "review_requested"]
         verdicts = [
-            (ts, data["verdict"])
+            (ts, data.get("verdict"))
             for kind, ts, agent, data in events
             # a conflict bifrost returned is not a round, and `merged` closes one already counted
             if kind == "review_decided" and agent != core.SYSTEM_REVIEWER
-            and data["verdict"] != "merged"
+            and data.get("verdict") not in (None, "merged")
         ]  # fmt: skip
         approved = [ts for ts, verdict in verdicts if verdict == "approved"]
         if not (started and asked and approved):
@@ -116,7 +118,6 @@ class _Plan:
         else:  # merged by hand before the verdict: there was no wait to measure
             self.apart["merged_before_approval"] += 1
         self.rounds.append(len(verdicts))
-        lines = changed_lines(stat or "")
         if lines is None:
             self.apart["unreadable_size"] += 1
             return
@@ -144,9 +145,15 @@ class _Plan:
 
 def flow_stats(con: sqlite3.Connection) -> dict[str, Any]:
     """Flow numbers per `phases.plan`; dropped phases are left out."""
-    first_stat: dict[str, str] = {}
-    for r in con.execute("SELECT phase_id, stat FROM reviews ORDER BY id"):
-        first_stat.setdefault(r["phase_id"], r["stat"])
+    first_size: dict[str, int | None] = {}
+    # a superseded review was never reviewed; reviews older than `changed_lines` have only `stat`
+    for r in con.execute(
+        "SELECT phase_id, stat, changed_lines AS counted FROM reviews"
+        " WHERE status<>'SUPERSEDED' ORDER BY id"
+    ):
+        counted = r["counted"]
+        lines = changed_lines(r["stat"]) if counted is None else counted
+        first_size.setdefault(r["phase_id"], lines)
     events = _events(con)
     plans: dict[str, _Plan] = {}
     for f in con.execute(
@@ -156,5 +163,5 @@ def flow_stats(con: sqlite3.Connection) -> dict[str, Any]:
         plan = plans.setdefault(f["plan"], _Plan())
         plan.phases += 1
         if f["merged_sha"]:
-            plan.add(first_stat.get(f["id"]), events.get(f["id"], []))
+            plan.add(first_size.get(f["id"]), events.get(f["id"], []))
     return {name: plan.result() for name, plan in plans.items()}
