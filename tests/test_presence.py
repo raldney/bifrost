@@ -58,8 +58,8 @@ def test_dead_process_is_lost_even_with_recent_signal(con):
 
 
 def test_tool_call_counts_as_signal_of_life(con):
-    core.agent_connect(con, "g1", pid=os.getpid(), now=T0)
-    core.agent_touch(con, "g1", T0 + 85)
+    s = core.agent_connect(con, "g1", pid=os.getpid(), now=T0)
+    core.agent_touch(con, s, T0 + 85)
     assert [a["agent"] for a in core.agents_online(con, T0 + 120)] == ["g1"]
 
 
@@ -165,8 +165,10 @@ def test_one_server_tool_call_renews_signal_of_life(repo, tmp_path):
 
     asyncio.run(runbook())
     con = core.open_db(db)
-    last = con.execute("SELECT last_seen FROM agents WHERE session=?", (old,)).fetchone()
-    assert last["last_seen"] > time.time() - 10
+    # the call renews the server's own session; another one of the same name is not touched
+    rows = dict(con.execute("SELECT session = ?, last_seen - started_at FROM agents", (old,)))
+    assert rows[1] == 0
+    assert rows[0] > 0
 
 
 def test_launcher_preserves_client_work_directory(repo, tmp_path):
@@ -309,11 +311,12 @@ def test_wait_ready_without_work_times_out(repo, tmp_path, capsys):
 
 def test_heartbeat_keeps_lease_of_live_agent_without_tool_call(con, repo):
     phase(con, "a")
-    core.start_phase(con, repo, "g1", "a", now=T0)
     s = core.agent_connect(con, "g1", pid=os.getpid(), now=T0)
-    after = T0 + core.PHASE_LEASE_S + 600  # longer than the lease passed, without any tool call
+    core.start_phase(con, repo, "g1", "a", now=T0, session=s)
+    after = T0 + core.PHASE_LEASE_S + 600  # longer than the lease, without any tool call
     assert core.phase_status(con, "a", after) == "ABANDONED"
-    core.agent_heartbeat(con, s, after)
+    for beat in range(int(T0), int(after) + 1, 60):
+        core.agent_heartbeat(con, s, beat)
     assert core.phase_status(con, "a", after + 60) == "IN_PROGRESS"
 
 
