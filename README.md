@@ -732,14 +732,16 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
   `bifrost doctor` warns about the disagreement.
 - **A merge conflict or a failed check:** `bifrost merge` returns the phase to its author
   (`CHANGES_REQUESTED`), without counting against `max_rounds`. `bifrost stats` shows what holds the queue.
-- **Hand a phase to another agent:** `bifrost reassign <phase> <agent>` (owner only, CLI). The holder's
+- **Hand a phase to another agent:** `bifrost reassign <phase> <agent>` (CLI only). The holder's
   heartbeats keep its claim alive while its session is open, so the claim would never expire. Keeps branch,
   worktree and commits. Allowed from `IN_PROGRESS`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused
   while a review is open or approved.
-- **Hit the return limit:** the owner allows another round with `bifrost grant-round <phase> [--n 1]`.
+- **Hit the return limit:** `bifrost grant-round <phase> [--n 1]` allows another round.
 - **A phase leaves the plan for good:** `bifrost abandon <phase> --reason "<text>"` marks it `DROPPED`.
   Allowed from `OPEN`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused while someone works on it or
   while a live phase depends on it. `plan sync` never brings it back.
+- **Who runs these three:** the owner, or an agent when necessary. `reassign`, `grant-round` and `abandon` need no
+  terminal; merging and recording a merge do.
 - **Starting over:** delete `~/.local/state/bifrost/<name>-<hash>/` and run `plan sync`. Branches and
   worktrees are not touched; remove them with `git worktree remove` and `git branch -D`.
 
