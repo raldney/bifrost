@@ -212,7 +212,7 @@ def test_gate_missing_command_refuses_with_clear_message(con, repo):
     cfg = Config(review_gate=ReviewGate(commands=("comando-que-nao-existe-xyz {files}",)))
     with pytest.raises(BifrostError) as e:
         deliver(con, repo, "g1", "a", "x.py", config=cfg)
-    assert e.value.code == "REVIEW_GATE_FAILED" and "comando-que-nao-existe-xyz" in str(e.value)
+    assert e.value.code == "REVIEW_GATE_ERROR" and "comando-que-nao-existe-xyz" in str(e.value)
 
 
 def test_gate_runs_all_commands_and_lists_each_failure(con, repo, tmp_path):

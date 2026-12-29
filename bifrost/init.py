@@ -41,7 +41,9 @@ _DESCRIPTIONS: dict[str, str] = {
     "review_gate": (
         "Quality gate run by request_review over the changed files: a table with `commands` "
         "(each with {files}), `verify` (commands run as written, their result kept with the "
-        "review), `cwd`, `extensions`, `timeout_s`, `tests_glob` (what counts as a test when "
+        "review), `cwd`, `extensions`, `timeout_s` (each command), "
+        "`total_timeout_s` (the whole gate; none by default), "
+        "`tests_glob` (what counts as a test when "
         "one is removed). Absent = runs nothing."
     ),
     "merge": (
