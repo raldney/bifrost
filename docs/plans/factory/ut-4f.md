@@ -13,6 +13,7 @@ touches = [
   "bifrost/connect.py",
   "tests/test_connect.py",
   "tests/test_en_sync_migrate.py",
+  "tests/test_migrate.py",
 ]
 created_at = "2026-12-28"
 updated_at = "2026-12-29"
