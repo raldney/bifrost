@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from bifrost import policy, procs
+from bifrost import gitproof, policy, procs
 from bifrost.config import (
     FILES_PLACEHOLDER,
     Config,
@@ -1360,12 +1360,8 @@ def _claim_unchanged(
 def _claimable(
     con: sqlite3.Connection, f: sqlite3.Row, agent: str, session: str | None, now: float
 ) -> tuple[Any, ...]:
-    """Refuses a dropped phase and a claim that is not the caller's; returns the claim."""
-    if f["dropped_at"] is not None and not f["merged_sha"]:
-        raise BifrostError(
-            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
-            code="PHASE_DROPPED",
-        )
+    """Refuses a closed phase and a claim that is not the caller's; returns the claim."""
+    _refuse_closed(f)
     if f["claimed_by"] != agent:
         raise BifrostError(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
@@ -1488,6 +1484,7 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
         """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
            JOIN phases p ON p.id = r.phase_id
            WHERE r.verdict IS NULL AND (r.status='PENDING' OR r.claim_until < ?)
+             AND p.merged_sha IS NULL AND p.dropped_at IS NULL
            ORDER BY r.id""",
         (now,),
     ).fetchall()
@@ -1569,6 +1566,20 @@ def _reviewer_refusal(
     return None
 
 
+def _refuse_closed(f: sqlite3.Row) -> None:
+    """A merged or dropped phase takes no more reviews."""
+    if f["merged_sha"]:
+        raise BifrostError(
+            f"phase '{f['id']}' is already merged; it takes no more reviews",
+            code="PHASE_ALREADY_MERGED",
+        )
+    if f["dropped_at"] is not None:
+        raise BifrostError(
+            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
+            code="PHASE_DROPPED",
+        )
+
+
 def claim_review(
     con: sqlite3.Connection,
     agent: str,
@@ -1586,6 +1597,7 @@ def claim_review(
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
             raise BifrostError(f"review {review_id} does not exist", code="REVIEW_NOT_FOUND")
+        _refuse_closed(_phase(con, r["phase_id"]))
         refusal = _reviewer_refusal(con, agent, r["phase_id"], config=config, session=session)
         if refusal is not None:
             raise refusal
@@ -1774,6 +1786,9 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
         )
     f = _phase(con, r["phase_id"])
     checked_findings = _check_verdict(r, f, repo, verdict, notes, findings, user_ok, fetch)
+    merged_at = None
+    if verdict == "merged":
+        merged_at = merge_date(con, repo, f, r["head_sha"])
     with transaction(con):
         condition = (
             "verdict IN ('approved','changes_requested')"
@@ -1793,7 +1808,10 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
                 code="REVIEW_CHANGED",
             )
         if verdict == "merged":
-            con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
+            set_merged(
+                con, f["id"], r["head_sha"], via="submit_review", merged_at=merged_at,
+                agent=agent, now=now,
+            )  # fmt: skip
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
     return {"review": review_id, "phase": f["id"], "verdict": verdict}
 
@@ -2165,6 +2183,81 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
 # ── administration: merge already done, export and seed ─────────────────────────────────────────
 
 
+def _heads(con: sqlite3.Connection, repo: Path, f: sqlite3.Row) -> set[str]:
+    """What is known to be a head of the phase: every reviewed head and the branch's tip."""
+    rows = con.execute("SELECT head_sha FROM reviews WHERE phase_id=?", (f["id"],))
+    heads = {str(r["head_sha"]) for r in rows}
+    for ref in (f"refs/heads/{f['branch']}", f"refs/remotes/origin/{f['branch']}"):
+        heads.add(_git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip())
+    return heads
+
+
+def merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
+    """The date of the merge commit that brought `sha` into the phase's base, or None when git
+    does not say. `sha` is that commit or the head it merged; the date of a head never counts.
+    It only informs: nothing that goes wrong here may stop a merge from being recorded."""
+    try:
+        return _find_merge_date(con, repo, f, sha)
+    except Exception as e:  # a push may already be out: the record matters, the date does not
+        log(f"merge date of {f['id']} unknown: {type(e).__name__}: {e}")
+        return None
+
+
+def _find_merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
+    """What `merge_date` returns, when git and the database answer."""
+    history = gitproof.read_history(repo, _base_ref(repo, f["base_branch"]))
+    full = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
+    wanted = full.stdout.strip()
+    commits = history.commits
+    by_sha = {c.sha: c for c in commits}
+    line: set[str] = set()  # the base's own commits, following first parents from its tip
+    tip = by_sha.get(commits[0].sha)
+    while tip is not None:
+        line.add(tip.sha)
+        tip = by_sha.get(tip.parents[0]) if tip.parents else None
+    merges = [c for c in commits if c.parents[1:2] == (wanted,)]
+    if not merges and wanted in line and wanted not in _heads(con, repo, f):
+        merges = [c for c in (by_sha[wanted],) if len(c.parents) > 1]  # `sha` is the merge
+    # a reverted merge proves nothing, and one made on the base counts before one made inside
+    # some branch
+    standing = [c for c in merges if c.sha not in history.reverted]
+    if not standing:
+        return None
+    return min(standing, key=lambda c: (c.sha not in line, c.date)).date
+
+
+def note_merged(
+    con: sqlite3.Connection,
+    phase_id: str,
+    sha: str,
+    *,
+    via: str,
+    merged_at: float | None,
+    agent: str | None = None,
+    now: float | None = None,
+) -> None:
+    """The one `phase_merged` of a phase. `merged_at` None = the date is unknown. The caller
+    holds the transaction that set `merged_sha`."""
+    _event(con, "phase_merged", agent, phase_id, now, via=via, sha=sha, merged_at=merged_at)
+
+
+def set_merged(
+    con: sqlite3.Connection,
+    phase_id: str,
+    sha: str,
+    *,
+    via: str,
+    merged_at: float | None,
+    agent: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Stores `merged_sha`; the first time, also the event. The caller holds the transaction."""
+    first = _phase(con, phase_id)["merged_sha"] is None
+    con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+    if first:
+        note_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent=agent, now=now)
+
+
 def mark_merged(
     con: sqlite3.Connection,
     repo: Path,
@@ -2173,6 +2266,7 @@ def mark_merged(
     *,
     fetch: bool = True,
     verify: bool = True,
+    via: str = "mark_merged",
 ) -> None:
     """Marks the phase as merged. By default (`verify=True`) the SHA only counts if it is an
     ancestor of the phase's base: the same test as `submit_review(merged)`. Pass `verify=False`
@@ -2180,8 +2274,9 @@ def mark_merged(
     f = _phase(con, phase_id)
     if verify:
         _verify_merge(repo, f["base_branch"], sha, fetch)
+    merged_at = None if f["merged_sha"] else merge_date(con, repo, f, sha)
     with transaction(con):
-        con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+        set_merged(con, phase_id, sha, via=via, merged_at=merged_at)
 
 
 _MARKABLE = ("OPEN", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED", "APPROVED")
@@ -2288,7 +2383,7 @@ def seed(
     marked: list[str] = []
     for f in phases:
         if f.get("merged_sha"):
-            mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch)
+            mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch, via="seed")
             marked.append(f["id"])
     return {"phases": len(phases), "merged_verified": marked}
 

@@ -61,6 +61,11 @@ def _insert(con: sqlite3.Connection, table: str, d: dict[str, Any]) -> bool:
     )
 
 
+def _imported_as_merged(con: sqlite3.Connection, phase: dict[str, Any]) -> None:
+    """The mirror carries no date of the merge, and there is no repository here to ask."""
+    core.note_merged(con, phase["id"], phase["merged_sha"], via="state_import", merged_at=None)
+
+
 def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     """Adds to the database what is missing; never overwrites an existing phase, edge or review."""
     if not file.exists():
@@ -75,6 +80,8 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
                     con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
                 ):
                     added[order] += 1
+                    if order == "phase" and d.get("merged_sha"):
+                        _imported_as_merged(con, d)
                 elif order == "phase":
                     if d.get("merged_sha"):
                         n = con.execute(
@@ -82,6 +89,8 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
                             (d["merged_sha"], d["id"]),
                         ).rowcount
                         added["merged_sha"] += n
+                        if n:
+                            _imported_as_merged(con, d)
                     if d.get("pr_url"):
                         con.execute(
                             "UPDATE phases SET pr_url=?, pr_sha=? WHERE id=? AND pr_url IS NULL",

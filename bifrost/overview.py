@@ -50,7 +50,9 @@ _QUEUE_PHASE_COLUMNS = frozenset(
      "dropped_at", "lease_until"}
 )  # fmt: skip
 _REVIEW_COLUMNS = frozenset({"id", "phase_id", "verdict"})
-_PENDING_PHASE_COLUMNS = frozenset({"id", "title", "branch", "base_branch"})
+_PENDING_PHASE_COLUMNS = frozenset(
+    {"id", "title", "branch", "base_branch", "merged_sha", "dropped_at"}
+)
 _PENDING_REVIEW_COLUMNS = frozenset(
     {"id", "phase_id", "verdict", "status", "claim_until", "implemented_by", "head_sha",
      "summary", "tests", "changed_files", "stat", "criticality"}
