@@ -106,9 +106,23 @@ def test_flow_numbers_match_the_hand_worked_fixture(worked):
                 "unknown_merge_date": 2,  # c, e
                 "no_stage_times": 1,  # h
                 "unreadable_size": 1,  # g
+                "merged_before_approval": 0,
             },
         }
     }
+
+
+@pytest.mark.parametrize(("merged_at", "n", "apart"), [(99.5, 1, 0), (38.0, 0, 1)])
+def test_a_merge_older_than_the_approval_is_not_a_wait_of_zero(con, merged_at, n, apart):
+    phase(con, "a")
+    event(con, "phase_started", "a", T0)
+    review(con, "a", SMALL)
+    event(con, "review_requested", "a", T0 + 10)
+    decided(con, "a", T0 + 100, "approved")
+    merged(con, "a", T0 + 120, T0 + merged_at)
+    stats = flow.flow_stats(con)["t"]
+    assert stats["approval_to_merge_s"]["n"] == n and stats["measured"] == 1
+    assert stats["apart"]["merged_before_approval"] == apart
 
 
 def test_a_plan_with_nothing_merged_has_no_averages(con):

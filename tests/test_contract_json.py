@@ -239,7 +239,8 @@ def test_flow_stats_json_keys_are_stable(con):
     assert _ks(sizes) == ["large", "medium", "small"]
     assert _ks(sizes["small"]) == ["per_phase", "phases", "returns"]
     assert _ks(stats["apart"]) == [
-        "no_stage_times", "outside_flow", "unknown_merge_date", "unreadable_size",
+        "merged_before_approval", "no_stage_times", "outside_flow", "unknown_merge_date",
+        "unreadable_size",
     ]  # fmt: skip
 
 

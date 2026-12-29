@@ -72,7 +72,9 @@ class _Plan:
         self.weeks: dict[str, int] = {}
         self.sizes = {s: {"phases": 0, "returns": 0} for s in SIZES}
         self.apart = dict.fromkeys(
-            ("outside_flow", "unknown_merge_date", "no_stage_times", "unreadable_size"), 0
+            ("outside_flow", "unknown_merge_date", "no_stage_times", "unreadable_size",
+             "merged_before_approval"),
+            0,
         )
 
     def add(self, stat: str | None, events: list[tuple[str, float, str, dict[str, Any]]]) -> None:
@@ -108,7 +110,11 @@ class _Plan:
         self.measured += 1
         self.to_review.append(min(asked) - min(started))
         # git dates are whole seconds: a merge right after the approval can read as before it
-        self.to_merge.append(max(0.0, merged_at - approved[-1]))
+        waited = merged_at - approved[-1]
+        if waited > -1:
+            self.to_merge.append(max(0.0, waited))
+        else:  # merged by hand before the verdict: there was no wait to measure
+            self.apart["merged_before_approval"] += 1
         self.rounds.append(len(verdicts))
         lines = changed_lines(stat or "")
         if lines is None:
