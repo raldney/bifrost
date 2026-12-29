@@ -119,6 +119,7 @@ stateDiagram-v2
     BLOCKED --> IN_REVIEW: request_review once unblocked
     IN_REVIEW --> APPROVED: approved
     APPROVED --> MERGED: owner merges, verified in git
+    APPROVED --> CHANGES_REQUESTED: merge conflict or failed merge check
     OPEN --> DROPPED: bifrost abandon
     ABANDONED --> DROPPED: bifrost abandon
     CHANGES_REQUESTED --> DROPPED: bifrost abandon
@@ -156,7 +157,7 @@ sequenceDiagram
         Note over B: after max_rounds the owner must run grant-round
     else approved
         O->>B: bifrost merge (interactive terminal, y/N, --user-ok if critical)
-        Note over B: head check, [merge].checks, merge --no-ff, push, ancestor check
+        Note over B: head check, merge --no-ff, [merge].checks on the result, push, ancestor check
         B-->>I: phase MERGED, dependents unblock
     end
 ```
@@ -286,7 +287,9 @@ bifrost plan show docs/plans/units        # only prints the state table
 > branch, always pass `--base-branch` (and `--plan`), or merges start being verified against `origin/main`.
 
 **Front matter fields:** `id` and `title` (required), `lane`, `priority` (1 first), `depends_on`, `touches`
-(file patterns the phase may change), `branch`, `critical`, `plan_file` (path of the plan file), `absorbs`, plus
+(file patterns the phase may change), `branch`, `critical`, `checks` (commands `request_review` runs
+for this phase), `stack_on` (start from that dependency once it is `APPROVED`, see [stacked phases](#66-stacked-phases)),
+`plan_file` (path of the plan file), `absorbs`, plus
 the document fields of the [docs check](#10-docs-check) (`kind`, `status`, `owner`, `area`, `created_at`,
 `updated_at`, `plan`). Keys are English. The old Portuguese spellings still read as aliases (the list is in the
 [migration guide](docs/migrating-from-ponte.md#renamed-in-english)). Writing a field in both spellings is an error.
@@ -363,11 +366,14 @@ bifrost doctor --probe        # also starts the server and lists its tools
 
 `connect` detects which clients exist (`claude`, `agy`, `gemini`, `codex`, `opencode`), uses each one's
 default agent id (`claude-1`, `gemini-1` for `agy` and `gemini`, `codex-1`, `opencode-1`) and the repository
-of the current directory. It is idempotent; `--force` redoes a registration. Options: `--client X`
+of the current directory. So that a long gate is not cut off, it also sets the tool timeout of `codex`, `agy` and
+`opencode` (1800 s, more if `total_timeout_s` needs it), and of `gemini` only when `total_timeout_s` is set.
+Claude Code reads `MCP_TOOL_TIMEOUT`, which `connect` does not write; `doctor` checks it. It is idempotent; `--force` redoes a registration. Options: `--client X`
 (repeatable), `--agent <id>` (with a single client), `--repo <path>`. `bifrost disconnect` undoes it.
 
 `doctor` shows, line by line, what is up (launcher, `uv`, `origin`, database, open reviews, sync, each
-client's registration, leftovers of the old `ponte` name) and the command that fixes each failure. A
+client's registration, queue against git, leftovers of the old `ponte` name) and the command that fixes each
+failure. A
 registration **disabled** by an untrusted folder (Gemini CLI) shows up too.
 
 Each agent needs **its own** registration with a **different `BIFROST_AGENT`**: the id is how bifrost knows
@@ -398,13 +404,13 @@ Do not use `-s project`: it writes your machine's paths into a versioned `.mcp.j
 
 ```bash
 gemini mcp add bifrost "$HOME/code/bifrost/bin/bifrost-server" -s user \
-  -e BIFROST_REPO="$HOME/code/my-app" -e BIFROST_AGENT=gemini-1 --timeout 30000
+  -e BIFROST_REPO="$HOME/code/my-app" -e BIFROST_AGENT=gemini-1 --timeout 600000
 ```
 
 `--trust` skips Gemini's per-tool confirmation. Every bifrost guard still applies, but the human confirmation
 is gone.
 
-**opencode** has no `mcp add`: `bifrost connect --client opencode` writes `mcp.bifrost` into
+**opencode** has no `mcp add`: `bifrost connect --client opencode` writes `mcp.servers.bifrost` into
 `~/.config/opencode/opencode.json`, keeps the rest of the file and one copy in `opencode.json.bifrost.bak`.
 A file with comments (JSONC) is never rewritten: register by hand.
 
@@ -421,6 +427,9 @@ the environment.
 | `BIFROST_AGENT` | Agent id (`gemini-1`, `claude-1`…). **Required** for the server. |
 | `BIFROST_DB` | Database path. Default `<state root>/<name>-<hash>/state.db`; the state root is `$XDG_STATE_HOME/bifrost` when the variable holds an absolute path, else `~/.local/state/bifrost`. A database already in `~/.local/state/bifrost` keeps being used until the XDG root has one for the repository. |
 | `BIFROST_ADMIN` | `1` also exposes `upsert_phase`. Only for whoever registers phases. |
+| `BIFROST_FAMILY` | Model family of this agent (`claude`, `qwen`…), for `review_other_family`. It wins over the family told by the client or the id. |
+| `BIFROST_ONLY_PHASE` · `BIFROST_ROLE` | Set together by whoever starts an unattended run: the session may only act on that phase, as `impl` (`start_phase`, `request_review`, `ack`) or `rev` (`claim_review`, `submit_review`). Half set, or another role, refuses every tool that writes. Enforced by the MCP server, not by the CLI. |
+| `BIFROST_RUN_TOKEN` | Id of that run, stored with the session and shown nowhere. Set without the two above, writes are refused too. |
 | `BIFROST_CLIENT` | Client name shown in `agents` (`claude-code`, `gemini-cli`…). |
 | `BIFROST_HEARTBEAT_S` | Seconds between presence heartbeats (default 20). |
 | `BIFROST_LOG_FILE` | Log file; `BIFROST_QUIET=1` turns logging off. |
@@ -448,13 +457,16 @@ bifrost never ignores one silently.
 | `branch_pattern` | `"feat/[a-z0-9]+-(?P<phase>.+)"` | Phase branch regex; the `phase` group is passed to the legacy script. |
 | `max_agents` | `3` | Active phases at the same time (`IN_PROGRESS`, `IN_REVIEW`, `CHANGES_REQUESTED`, `APPROVED`). |
 | `max_rounds` | `3` | Returns per phase before the owner is called. |
+| `max_changed_files` · `max_changed_lines` | `0` | A review with more changed files, or more added plus removed lines, is refused (`REVIEW_TOO_LARGE`). `0` = no limit. |
+| `review_other_family` | `false` | The reviewer must be of a different model family than every author of the phase. A family that cannot be told is refused. |
+| `stalled_after_minutes` | `120` | A phase `IN_PROGRESS` with no commit for this long shows as `stalled` in `status`. |
 | `empty_touches` | `"refuse"` | A phase without `touches` and with changed files: `"refuse"` refuses the review (safe), `"allow"` skips the scope check. |
 | `review_gate` | absent | Quality gate run by `request_review` (below). |
 | `merge` | `{}` | Native `bifrost merge` (see [6.3](#63-owner-the-merge)). |
 | `sync` | absent | Backup and hand-off of the state database (see [9.1](#91-sync-the-database-across-machines)). |
 | `docs` | `{}` | Globs of `bifrost docs check` (see [10](#10-docs-check)). |
 | `specs` | `{}` | Project rules of `bifrost specs check` (see [3.2](#32-checking-units-and-specs-bifrost-specs-check)). |
-| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id. `BIFROST_AGENT` is always there and cannot be set here. |
+| `phase_env` | `{}` | Extra environment variables `start_phase` returns to the agent, as `NAME = "value"`; `{agent}` becomes the agent's id, `{phase}` the phase id, `{slot}` the lowest number no other running phase holds and `{slot+N}` that number plus N (a port or database name per worktree). `[review_gate].verify` and the unit's `checks` receive them too; `commands` does not. `BIFROST_AGENT` is always there and cannot be set here. |
 
 ```toml
 critical_paths = ["db/migrations/", ".github/workflows/", "Dockerfile"]
@@ -467,13 +479,34 @@ commands = ["ruff check {files}", "ruff format --check {files}"]
 cwd = "backend"
 ```
 
+A `[factory]` table does not belong in this file and is an error here: it goes in the user config
+(`~/.config/bifrost/config.toml`), so a branch cannot choose what runs unattended on your machine. `doctor`
+warns when that file is open to group or others.
+
 Whatever the config says, changing `.bifrost/config.toml`, `.bifrost/state.jsonl`,
 `.bifrost/memory.jsonl` or the `integration_script` script always makes a review critical.
 
 **`[review_gate]`.** `request_review` runs each command in `commands` over the files the phase changed against
 its base (filtered by `extensions`, default `[".py"]`, and by `cwd`, default `.`). `{files}` becomes those
-paths as separate arguments (no shell). A failing, missing or slow command (`timeout_s`, default 300) refuses
-the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no matching file, nothing runs.
+paths as separate arguments (no shell). With no matching file, those commands do not run.
+
+| `[review_gate]` key | Default | Effect |
+|---|---|---|
+| `commands` | `[]` | Run over the changed files; each must contain `{files}`. |
+| `verify` | `[]` | Run as written on every request (the test suite). `commands` may be left out when this is set. |
+| `tests_glob` | usual test file names | A deleted file that matches is reported to the reviewer as a removed test. |
+| `timeout_s` | `300` | Limit of each command. |
+| `total_timeout_s` | no limit | Limit of the whole gate, `verify` and the unit's `checks` included. |
+
+- A command that fails refuses the request with `REVIEW_GATE_FAILED` and the end of its output. One that could
+  not run or timed out is `REVIEW_GATE_ERROR`. One gate runs per phase at a time (`REVIEW_GATE_BUSY`).
+- For `verify` and the unit's `checks`, the command, exit code and end of the output are stored with the review
+  as `evidence`, which `list_pending` shows, together with removed tests, added test skips and changes to check
+  settings found in the diff.
+- The gate, `critical_paths` and `empty_touches` are read from the **base** branch, not from the phase's: a
+  phase cannot loosen its own checks.
+- Asking again for the same commit, while your review of it is open and unclaimed, rewrites `summary` and
+  `tests` without running the gate again.
 
 ---
 
@@ -505,7 +538,11 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
    [`[phase_env]`](#44-per-repository-configuration-bifrostconfigtoml)).
    - An existing worktree is reused.
    - If git fails (missing base, say), the claim is **returned** and the phase goes back to its previous state.
-   - If only `git fetch` fails, the phase starts from the local ref and the answer carries an `warning`.
+   - If only `git fetch` fails, the phase starts from the local ref and the answer carries a `warning`.
+   - Taking a phase over from another agent, the answer carries `handover` (the previous agent and the number
+     of reviews).
+   - The claim belongs to the session that took it. A disconnect or a dead client process makes the phase
+     `ABANDONED` at once; call `start_phase` again to resume.
 3. **Works inside the worktree**, only on `touches`, and **commits** everything.
 4. **`request_review(summary, tests, cwd=<worktree>)`**. `summary` says what changed; `tests` says what ran
    and the result. bifrost refuses when `summary` or `tests` is empty, the tree is dirty, there is no new
@@ -523,8 +560,11 @@ the request with `REVIEW_GATE_FAILED` and the last lines of its output. With no 
 
 1. **`list_pending`** shows reviews waiting, with summary, files and stat (never the whole diff: use
    `git diff`).
-2. **`claim_review(review_id)`** claims atomically. Refused for the phase's author.
-3. Reviews the branch (`git diff <base>...<branch>`, tests, scope). The claim lasts 2 h.
+2. **`claim_review(review_id)`** claims atomically. Refused for anyone who wrote any round of the phase or
+   holds it now; with `review_other_family`, also for a reviewer of an author's family.
+3. Reviews the branch (`git diff <compare_with>...<head_sha>`, tests, scope). `compare_with` comes from
+   `list_pending`: use `origin/<compare_with>` for a base, and the local branch for a stacked phase's parent.
+   The claim lasts 2 h.
 4. **`submit_review(review_id, verdict, notes, findings)`**:
    - `changes_requested` needs `findings`, each with `file`, `line`, `problem`, `expected` and an optional
      `severity` (`BLOCKER`, `MAJOR`, `MINOR`; without it, a `"BLOCKER: ..."` prefix in `problem`
@@ -552,22 +592,35 @@ bifrost merge app-1.4             # add --user-ok for a critical phase
 
 With neither `integration_script` nor `--script`, the merge is **native**:
 
-1. The phase branch's HEAD must equal the approved review's `head_sha` (`MERGE_HEAD_DIVERGED`).
-2. Each `[merge].checks` command runs in the phase's worktree (`MERGE_CHECK_FAILED`).
-3. In the integration checkout, which must be clean and on the phase's `base_branch` (`MERGE_WRONG_BASE`),
-   bifrost fast-forwards the base, runs `git merge --no-ff` of the approved sha (`MERGE_CONFLICT` aborts it)
-   and pushes, with up to 3 attempts (`MERGE_PUSH_FAILED`).
-4. git must confirm the sha is an ancestor of `origin/<base>`. The phase becomes `MERGED` and the review's
-   verdict becomes `merged`.
-5. Each `[merge].after` command runs in the integration checkout with `BIFROST_PHASE`, `BIFROST_BRANCH`,
+1. The phase branch's HEAD must equal the approved review's `head_sha` (`MERGE_HEAD_DIVERGED`). What you saw
+   when you confirmed is checked again before the merge and before the push (`MERGE_CONFIRMATION_STALE`).
+2. In the integration checkout, which must be clean and on the phase's `base_branch` (`MERGE_WRONG_BASE`),
+   bifrost fast-forwards the base and runs `git merge --no-ff` of the approved sha. A conflict is aborted and
+   the phase returns to its author. A local base with unpushed commits is refused (`MERGE_LOCAL_AHEAD`).
+3. Each `[merge].checks` command runs on the **merged result**, under `cwd` in the integration checkout. If
+   the checks fail there and pass on the base alone, the merge is undone and the phase returns to its author.
+   A check that could not run is `MERGE_CHECK_ERROR` and returns nobody.
+4. bifrost pushes. A refused push undoes the merge, takes the new `origin/<base>` and checks again, up to 3
+   times (`MERGE_PUSH_FAILED`).
+5. git must confirm the sha is on `origin/<base>`. The phase becomes `MERGED`.
+6. Each `[merge].after` command runs in the integration checkout with `BIFROST_PHASE`, `BIFROST_BRANCH`,
    `BIFROST_BASE_BRANCH` and `BIFROST_REVIEW` in the environment (`MERGE_HOOK_FAILED`; the phase is already
    merged).
+
+`checks`, `cwd` and `after` come from the base commit, so the phase being merged cannot change them. Set
+`[merge].worktree` to a checkout of its own: without it, the repository's current checkout holds merged and
+unpushed code while the checks run. One merge runs per repository at a time (`MERGE_IN_PROGRESS`).
+
+**Several at once.** `bifrost merge --queue` merges every `APPROVED` phase, parents first, after one answer;
+critical phases are listed and left out. `bifrost merge --queue --batch` merges them together, checks the
+combined result once and pushes once. It needs `[merge].checks` (`MERGE_NO_CHECKS`), and finds by bisection the
+phase that breaks the result and returns it.
 
 ```toml
 [merge]
 worktree = "../integration"          # checkout of the base; relative to the repo
-checks = ["make check"]              # run in the phase's worktree
-cwd = "backend"                      # optional, relative to the worktree
+checks = ["make check"]              # run on the merged result
+cwd = "backend"                      # optional, relative to the checkout
 after = ["./tools/notify.sh"]       # optional hooks after the merge
 
 [merge.worktrees]                    # optional: one checkout per base
@@ -609,6 +662,13 @@ bifrost submit <review_id> --agent claude-1 --verdict merged --user-ok
 When `app-1.4` becomes `MERGED`, the phases that depended only on it appear in `ready_work`, and its lane is
 free for the next phase of that lane.
 
+### 6.6 Stacked phases
+
+A unit with `stack_on = "app-1.4"` may start once `app-1.4` is `APPROVED`, from its branch. `base_branch` stays
+the integration branch; `start_phase` returns `stacked_on` and `stacked_branch`, `list_pending` says what to
+diff against in `compare_with`, and `status` shows `parent_moved` when the parent has commits the child lacks
+(merge them in). The parent is merged first (`MERGE_PARENT_PENDING`).
+
 ---
 
 ## 7. Day-to-day operation
@@ -619,9 +679,16 @@ free for the next phase of that lane.
 bifrost status                       # every phase and its status
 bifrost pending                      # reviews waiting for a reviewer
 bifrost agents                       # who is connected right now
-bifrost stats                        # per agent: phases, merged, returns, findings by severity
+bifrost stats                        # per agent and per plan (see below)
+bifrost reconcile                    # phases merged in git that the queue still has open
 bifrost prime                        # memory and queue state, for opening a session
 ```
+
+**Flow numbers.** `bifrost stats` also prints, per plan, the time from start to the first review request and
+from approval to merge (mean and median), review rounds, merges per ISO week and returns by the size of the
+first review. Only phases merged through the flow with known dates enter the averages; the rest are counted
+apart. When the merge commit is built before the approval, there is no
+approval-to-merge wait, and the phase is counted apart from that number.
 
 ### 7.1 Presence
 
@@ -633,7 +700,7 @@ unregisters on exit. A session is **lost** when its pid dies or 90 s pass withou
 ```bash
 bifrost watch                        # follows events in real time (Ctrl+C exits)
 bifrost watch --notify               # also a desktop notification (notify-send)
-bifrost wait --reviews               # blocks until a pending review exists
+bifrost wait --reviews [AGENT]       # blocks until a pending review exists (that AGENT may claim)
 bifrost wait --inbox gemini-1        # blocks until a verdict reaches gemini-1
 bifrost wait --ready gemini-1        # blocks until new work enters gemini-1's queue
 bifrost wait --reviews --timeout 1800   # exit 2 if nothing arrives in time
@@ -649,9 +716,16 @@ Claude Code session waits without polling. Inside MCP, `wait_for(what, timeout_s
 
 - **A phase does not show up in `ready_work`:** read `waiting`, which carries the reason (`waits for
   app-1.1`, `same lane B as app-1.1`, `no slot`, `files contested with …`).
-- **An agent vanished mid-phase:** the 30 min claim renews on every tool call and every heartbeat. Once the
-  session drops, the phase becomes `ABANDONED` 30 minutes later and shows up for another agent; the worktree
-  and branch are reused.
+- **An agent vanished mid-phase:** the claim renews with its session's heartbeats. A disconnect or a dead
+  process makes the phase `ABANDONED` at once; a live but silent session keeps the 30 min lease. It then shows
+  up for another agent, and the worktree and branch are reused.
+- **The queue disagrees with git** (someone merged by hand): `bifrost reconcile` lists what git proves merged
+  and why not the rest; `--apply` records it after your answer at a terminal (`RECONCILE_NEEDS_OWNER`
+  otherwise); `--no-fetch` reads the local refs. Proof is the approved head or the merge subject
+  `(<branch> -> <base>)`; squash and rebase merges need `bifrost mark-merged <phase> --sha <sha>`.
+  `bifrost doctor` warns about the disagreement.
+- **A merge conflict or a failed check:** `bifrost merge` returns the phase to its author
+  (`CHANGES_REQUESTED`), without counting against `max_rounds`. `bifrost stats` shows what holds the queue.
 - **Hand a phase to another agent:** `bifrost reassign <phase> <agent>` (owner only, CLI). The holder's
   heartbeats keep its claim alive while its session is open, so the claim would never expire. Keeps branch,
   worktree and commits. Allowed from `IN_PROGRESS`, `ABANDONED`, `CHANGES_REQUESTED` and `BLOCKED`; refused
@@ -719,7 +793,16 @@ code changed after the server started ("restart the client session").
 | `BRANCH_WITHOUT_PHASE` · `BRANCH_PROTECTED` | the `cwd` branch is no phase's · is protected or an integration branch |
 | `REVIEW_DATA_REQUIRED` | empty `summary` or `tests` |
 | `TOUCHES_EMPTY` · `SCOPE_VIOLATION` | phase without `touches` · files outside `touches` |
-| `REVIEW_GATE_FAILED` | a `[review_gate]` command failed |
+| `REVIEW_GATE_FAILED` · `REVIEW_GATE_ERROR` · `REVIEW_GATE_BUSY` | a gate command failed · could not run or timed out · a gate is already running for the phase |
+| `REVIEW_TOO_LARGE` · `INVALID_CHECKS` | over `max_changed_files`/`max_changed_lines` · bad `checks` in a unit |
+| `CLAIM_LOST` · `CLAIM_CHANGED` | the phase changed hands while its worktree was prepared · while the checks ran |
+| `REVIEWER_SAME_FAMILY` · `REVIEWER_FAMILY_UNKNOWN` | `review_other_family`: same family as an author · family cannot be told |
+| `STACK_PARENT_MISSING` · `MERGE_PARENT_PENDING` | stacked phase: parent branch missing · parent not merged yet |
+| `RUN_PHASE_MISMATCH` · `RUN_ROLE_MISMATCH` · `RUN_BOUNDARY_INVALID` | a limited run: another phase · another role · limits half set |
+| `RECONCILE_NEEDS_OWNER` · `BASE_NOT_FOUND` · `GIT_FAILED` | `reconcile --apply` without a terminal · the base does not exist · git could not read it |
+| `MERGE_CHECK_ERROR` · `MERGE_NO_CHECKS` | a merge check could not run · `--batch` without `[merge].checks` |
+| `MERGE_CONFIRMATION_STALE` · `MERGE_IN_PROGRESS` · `MERGE_LOCAL_AHEAD` | changed since you confirmed · another merge is running · the local base has unpushed commits |
+| `MERGE_WARNING` | in `merge --queue` output: merged and recorded, but look at it |
 | `RETURN_LIMIT_REACHED` · `REVIEW_IN_PROGRESS` | `max_rounds` reached · a reviewer holds the review |
 | `REVIEW_NOT_FOUND` · `REVIEW_UNAVAILABLE` · `REVIEWER_IS_AUTHOR` | no such review · already claimed or decided · reviewer is the author |
 | `REVIEW_NOT_CLAIMED` · `CLAIM_EXPIRED` · `REVIEW_CHANGED` | not claimed · claim expired · changed since validation |
@@ -746,8 +829,8 @@ repository of the current directory (also from inside a worktree).
 |---|---|
 | Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
-| Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
-| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
+| Follow | `reconcile [--apply] [--no-fetch]` · `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews [A]] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
+| Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE [--user-ok] [--message M] [--script S]` · `merge --queue [--batch]` · `mark-merged PHASE --sha S [--no-fetch]` · `pr open\|sync\|mark-merged` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` |
 | State | `sync status\|push\|pull [--force]` · `state export\|import [--file F]` · `remember TEXT [--tag T]` · `forget ID` · `prime` |
 | Brain | `brain init\|log\|search\|digest\|reindex` (see [9.4](#94-second-brain-bifrost-brain)) |
 
@@ -763,7 +846,8 @@ repository of the current directory (also from inside a worktree).
 | A failed worktree creation returns the claim | `start_phase` |
 | A critical phase needs `--user-ok`, from the CLI, at an interactive terminal, with `y` | `submit`, `merge` |
 | Any merge needs the owner at an interactive terminal | `bifrost merge` |
-| The reviewer is never the author | `claim_review` |
+| The reviewer is never an author of any round (nor, with `review_other_family`, of an author's family) | `claim_review` |
+| What is pushed was checked as merged, and is what the owner confirmed | `bifrost merge` |
 | A verdict leaves the inbox only on `ack` | `inbox`, `ack` |
 
 ### 8.5 Layout
@@ -773,6 +857,12 @@ bifrost/core.py      rules and state (no MCP SDK): phases, reviews, guards, seed
 bifrost/server.py    MCP server (stdio), a thin shell over the core
 bifrost/cli.py       CLI
 bifrost/merge.py   native merge
+bifrost/procs.py   runs a command with a deadline and leaves no process behind
+bifrost/policy.py  reads the policy from the base commit
+bifrost/evidence.py  test skips and loosened checks in a diff
+bifrost/gitproof.py  proof from git that a phase is on its base
+bifrost/reconcile.py  queue against git
+bifrost/flow.py    flow numbers per plan
 bifrost/plan.py     plan sync: units and specs into the queue, state into the plan table
 bifrost/guard.py    pre-commit guard and hook installer
 bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guards
@@ -934,7 +1024,7 @@ comes from bifrost's state and git.
 | `request_review` says the branch belongs to no phase | Without `cwd` it uses the server's directory. Pass `cwd=<the phase's worktree>`. |
 | Only *"Error executing tool …"*, no message | Should not happen; run the equivalent CLI command to see the real error, and report it. |
 | `ModuleNotFoundError: mcp` | Started without the extra. Use `bin/bifrost-server`, or `uv sync --extra server`. |
-| Timeout on the first call | `uv` is syncing. Run `uv sync --extra server` once; in Gemini, `--timeout 30000`. |
+| Timeout on the first call | `uv` is syncing. Run `uv sync --extra server` once; in Gemini, `--timeout 600000`. |
 | `base 'X' does not exist (nor origin/X)` | The integration branch is not published: `git push -u origin X`. |
 | `0 commits in origin/X..HEAD` · `there are uncommitted files` | Commit on the phase branch first. |
 | `files outside the phase's scope (touches)` | Revert the file, or widen `touches` in the unit and `plan sync`. |
@@ -971,10 +1061,11 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
   expire automatically; today the implementer resolves it with a new `request_review`, or the owner hands it
   to another agent with `bifrost reassign <phase> <agent>` (allowed outside open/approved reviews).
 - **The owner sets the pace.** `APPROVED` phases keep their agent slot, and merges go one at a time at a
-  terminal. There is no merge queue and no batch merge.
+  terminal (`merge --queue` takes them all after one answer).
 - **No push into an agent's session.** `wait`, `wait_for` and `watch` cover waiting; nothing wakes an idle
   agent from inside MCP.
-- **No branch stacking.** A phase starts only after its dependencies are merged.
+- **Stacking is opt-in.** A phase starts before a dependency is merged only with `stack_on`. After
+  a squash merge of the parent, a child that was not rebased shows the parent's changes.
 - **One writer at a time** for the synced database.
 - `touches` uses segment globs: `*` and `?` never cross `/`, `**` does; a lone `*` matches only root files.
 
@@ -1020,7 +1111,6 @@ Quirks of SDK 2.x:
 - An ordinary exception in a tool reaches the client only as "Error executing tool …". That is why
   `server._state` turns `BifrostError` into `ToolError`, which the SDK forwards with its text.
 
-Possible next steps: a merge queue, batch merge, branch stacking, active delivery of
-verdicts into agent sessions.
+Possible next step: active delivery of verdicts into agent sessions.
 
 <p align="center"><sub>ᛒ ᛁ ᚠ ᚱ ᛟ ᛊ ᛏ</sub></p>

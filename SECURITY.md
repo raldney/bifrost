@@ -32,7 +32,11 @@ Out of scope (bifrost cannot defend against these):
 - **Criticality:** files matching `critical_paths` in `.bifrost/config.toml` make a review critical. These
   are always critical and cannot be removed by the config: `.bifrost/config.toml`,
   `.bifrost/state.jsonl`, `.bifrost/memory.jsonl` and the script named by `integration_script`.
-- **Reviewer is not the author.**
+- **Reviewer is not the author** of any round of the phase.
+- **The phase cannot change its own checks:** the review gate, `critical_paths` and the merge checks are read
+  from the base branch.
+- **A limited run stays in its phase and role** (`BIFROST_ONLY_PHASE`, `BIFROST_ROLE`), in the MCP server only:
+  an agent with a shell can still call the CLI.
 - **Merges are verified in git**, not taken from the agent's word.
 - **Human OK on critical phases:** approving or merging a critical phase requires an interactive
   terminal and a `y` answered by the person at the prompt. This stops agents that call the CLI without a

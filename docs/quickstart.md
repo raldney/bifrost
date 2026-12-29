@@ -72,5 +72,5 @@ Agents drive it through MCP tools (the CLI has `claim` and `submit` for the revi
 4. **Implementer:** `inbox` for the verdict, then `ack(review_id)`. On `changes_requested`, fix, commit, and call
    `request_review` again.
 5. **You (the owner):** `bifrost merge demo-1.1` in your own terminal (it asks `y/N`). bifrost checks the approved
-   head, merges with `--no-ff`, pushes, verifies the merge in git and marks the phase `MERGED`, which unblocks its
+   head, merges with `--no-ff`, checks the merged result, pushes, verifies the merge in git and marks the phase `MERGED`, which unblocks its
    dependents. See the README for `[merge]` checks and hooks.

@@ -27,13 +27,16 @@ No `bifrost` tools? The client is not registered, or the session started before 
 6. `request_review(summary="...", tests="<commands and the results you saw>", cwd="<worktree>")`.
 7. `wait_for(what="inbox", timeout_s=25)`, again while `found` is `false`. Then `ack(review_id=<id>)`.
    - `changes_requested`: fix every `BLOCKER` and `MAJOR`, commit, go back to 6. Do not call `start_phase` again.
-   - `approved`: stop. Do not touch the branch; the owner merges it.
+   - `approved`: stop. Do not touch the branch; the owner merges it. If the merge conflicts or its checks fail, the
+     phase comes back as `changes_requested`: merge `origin/<base_branch>` into the branch, fix, commit, ask again.
    - `blocked`: read `notes` and tell the owner.
 
 ## 3. Reviewer
 1. `list_pending()`, or `wait_for(what="reviews", timeout_s=25)`.
 2. `claim_review(review_id=<id>)` **before** you start. The claim lasts 2 hours.
-3. Read the unit, then the change at the reviewed head: `git diff origin/<base_branch>...<head_sha>`. Edit nothing.
+3. Read the unit, then the change at the reviewed head: `git diff origin/<compare_with>...<head_sha>`, with
+   `compare_with` from `list_pending`. For a stacked phase it is the parent's local branch, without `origin/`. Edit
+   nothing.
 4. Run the gates yourself, in the phase's worktree. Check each acceptance criterion against the code.
 5. `submit_review(review_id=<id>, verdict="...", notes="...", findings=[...])`:
    - `approved`: refused while there is a `BLOCKER` or `MAJOR` finding.
@@ -49,17 +52,24 @@ No `bifrost` tools? The client is not registered, or the session started before 
 | `PHASE_BLOCKED`, `AGENT_LIMIT` | Not available yet; the message says why. Take another from `ready_work`. |
 | `PHASE_RESERVED_BY_OTHER_AGENT` | It is not yours. If it should be, the owner runs `bifrost reassign`. |
 | `REVIEW_GATE_FAILED` | Read the output, fix, commit, ask again. Never weaken the check. |
+| `REVIEW_GATE_ERROR` | A gate command could not run or timed out. Tell the owner if it is not your code. |
+| `REVIEW_GATE_BUSY` | A gate is already running for the phase. Wait, then ask again. |
+| `REVIEW_TOO_LARGE` | Over the repository's size limit. Tell the owner: the unit may need splitting. |
+| `CLAIM_LOST`, `CLAIM_CHANGED` | The phase changed hands meanwhile. Check `ready_work` and `status`. |
+| `REVIEWER_SAME_FAMILY`, `REVIEWER_FAMILY_UNKNOWN` | Leave the review to an agent of another family. |
 | `REVIEW_IN_PROGRESS` | A reviewer has it. Wait for the verdict. |
-| `REVIEWER_IS_AUTHOR` | Leave it to another agent. |
+| `REVIEWER_IS_AUTHOR` | You wrote a round of this phase. Leave it to another agent. |
 | `CLAIM_EXPIRED`, `REVIEW_CHANGED` | Call `list_pending`, claim and read it again. |
 | `RETURN_LIMIT_REACHED` | Stop and report. Only the owner can run `bifrost grant-round`. |
 
 Tell the owner when a rule blocks you. Do not work around it by editing the database, the config or the hooks.
 
 ## 5. Lost session
-Your claim is renewed while your session is alive and lasts 30 minutes after it dies. Commit often: the branch and the
-worktree stay. When you come back, call `whoami()`: your number may have changed (`claude-1` to `claude-2`). An `ABANDONED`
-phase shows up in `ready_work` as `take_over`, and `start_phase` resumes it with its commits.
+Your claim belongs to your session. A disconnect or a dead client process makes the phase `ABANDONED` at once, so a
+`/mcp reconnect` in the middle of a phase needs `start_phase` again. A live but silent session keeps the claim for 30
+minutes. Commit often: the branch and the worktree stay. When you come back, call `whoami()`: your number may have
+changed (`claude-1` to `claude-2`). An `ABANDONED` phase shows up in `ready_work` as `take_over`, and `start_phase`
+resumes it with its commits.
 
 A phase in `CHANGES_REQUESTED` stays with the old id, so under a new one neither `ready_work` nor `inbox` shows it. See it
 in `status()` and ask the owner to run `bifrost reassign <phase> <your new id>`.
