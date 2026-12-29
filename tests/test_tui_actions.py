@@ -292,6 +292,30 @@ def test_plan_sync_preview_says_what_is_kept(tmp_path: Path) -> None:
     assert "stay" in preview.effect and "--prune" in preview.effect
 
 
+def test_merge_preview_of_a_critical_phase_asks_for_its_id_and_user_ok(tmp_path: Path) -> None:
+    db, repo = tmp_path / "s.db", tmp_path / "repo"
+    review = {"id": 3, "head_sha": "abcdef0123"}
+
+    normal = actions.merge_preview(db, repo, "a", "t", "integ", review)
+    critical = actions.merge_preview(db, repo, "a", "t", "integ", review, critical=True)
+
+    assert normal.typed == "" and "--user-ok" not in normal.command
+    assert "critical" not in normal.effect
+    assert critical.typed == "a"
+    assert critical.command.endswith("merge a --user-ok") and "critical" in critical.effect
+
+
+def test_pr_preview_of_a_critical_phase_asks_for_its_id_and_user_ok(tmp_path: Path) -> None:
+    db, repo = tmp_path / "s.db", tmp_path / "repo"
+    review = {"id": 3, "head_sha": "abcdef0123"}
+
+    normal = actions.pr_preview(db, repo, "a", "t", "integ", review)
+    critical = actions.pr_preview(db, repo, "a", "t", "integ", review, critical=True)
+
+    assert normal.typed == "" and "--user-ok" not in normal.command
+    assert critical.typed == "a" and critical.command.endswith("pr open a --user-ok")
+
+
 # ── checks and boundaries ────────────────────────────────────────────────────────────────────
 
 

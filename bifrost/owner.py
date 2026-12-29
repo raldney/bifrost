@@ -69,6 +69,12 @@ def require_owner(
         raise core.BifrostError("not confirmed; nothing was stored")
 
 
+def is_critical(phase_row: sqlite3.Row, review_row: sqlite3.Row) -> bool:
+    """A phase is critical by its own flag, or because its approved review is (a critical path)."""
+    level = core._criticality(review_row["criticality"])  # pyright: ignore[reportPrivateUsage]
+    return bool(phase_row["critical"]) or level == "critical"
+
+
 def merge_gate(
     con: sqlite3.Connection, phase_id: str, *, user_ok: bool
 ) -> tuple[sqlite3.Row, sqlite3.Row]:
@@ -84,8 +90,7 @@ def merge_gate(
         "SELECT * FROM reviews WHERE phase_id=? AND verdict='approved' ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
-    critical = f["critical"] or core._criticality(r["criticality"]) == "critical"  # pyright: ignore[reportPrivateUsage]
-    if critical and not user_ok:
+    if is_critical(f, r) and not user_ok:
         raise core.BifrostError(
             "critical phase: the merge requires --user-ok (the owner's go-ahead)"
         )

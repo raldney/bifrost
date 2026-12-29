@@ -56,10 +56,13 @@ class Done:
 
 @dataclass(frozen=True)
 class Preview:
-    """The exact effect in words, and the command that does the same thing from a terminal."""
+    """The exact effect in words, and the command that does the same thing from a terminal.
+    `typed` is the text the owner must type before `y` counts (the phase id of a critical phase);
+    empty when `y` alone is the go-ahead."""
 
     effect: str
     command: str
+    typed: str = ""
 
 
 def claim(
@@ -219,17 +222,23 @@ def merge(
     opener: Opener = core.open_db,
     log: Log = lambda _text: None,
 ) -> Done:
-    """`bifrost merge PHASE` (native), in the CLI's order: the gate (exists, APPROVED, not critical
-    without `--user-ok`), the head check in git, the owner's answer through `ask`, then the core's
-    merge. Refusals are the core's `BifrostError`s; nothing is recorded before a yes."""
+    """`bifrost merge PHASE` (native), in the CLI's order: the gate (exists, APPROVED), the head
+    check in git, the owner's answer through `ask`, then the core's merge. A critical phase is
+    offered too: its preview asks for the phase id typed before the yes (`typed`), and its CLI
+    line has `--user-ok`. Every path that asks the owner needs `ask` to return True, else nothing
+    is recorded (`confirm_merge`). Refusals are the core's `BifrostError`s."""
     cfg = config_module.load(repo)
     with closing(opener(db)) as con:
         is_pr = cfg.merge.strategy == "pr"
-        f, r = owner.merge_gate(con, phase, user_ok=is_pr and not cfg.merge.pr_require_owner)
+        # the owner's answer below is the go-ahead a critical phase needs: the gate lets it pass
+        f, r = owner.merge_gate(con, phase, user_ok=True)
+        critical = owner.is_critical(f, r)
         log(f"gate ok: {phase} is APPROVED by review {r['id']}")
         if is_pr:
             if cfg.merge.pr_require_owner:
-                preview = pr_preview(db, repo, phase, f["title"], core.pr_base(con, f), r)
+                preview = pr_preview(
+                    db, repo, phase, f["title"], core.pr_base(con, f), r, critical=critical
+                )
                 owner.confirm_merge(
                     con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
                     confirm=lambda question: ask(question, preview),
@@ -243,7 +252,9 @@ def merge(
             return Done(f"PR opened for {phase}: {res['pr_url']}", load.ALL_TABS)
         with native_merge.lock(repo):
             native_merge.check_parent(con, f, r)  # refuse before asking the owner
-            preview = merge_preview(db, repo, phase, f["title"], f["base_branch"], r)
+            preview = merge_preview(
+                db, repo, phase, f["title"], f["base_branch"], r, critical=critical
+            )
             owner.confirm_merge(
                 con, repo, phase, r["id"], interactive=owner.interactive_terminal(),
                 confirm=lambda question: ask(question, preview), system_user=owner.system_user(),
@@ -286,8 +297,21 @@ def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db)
     return Done(f"phase {phase} dropped: no review and no merge", load.ALL_TABS)
 
 
+CRITICAL_NOTE = (
+    "This phase is critical: to confirm, type its id exactly, then press y. The CLI needs "
+    "--user-ok for it."
+)
+
+
 def merge_preview(
-    db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
+    db: Path,
+    repo: Path,
+    phase: str,
+    title: str,
+    base: str,
+    review: sqlite3.Row,
+    *,
+    critical: bool = False,
 ) -> Preview:
     head = str(review["head_sha"])[:8]
     effect = (
@@ -297,11 +321,21 @@ def merge_preview(
         "marked MERGED only after git confirms the commit is in the base. A conflict or a failed "
         "check changes nothing."
     )
-    return Preview(effect, _cli_line(db, repo, "merge", phase))
+    args = ["merge", phase, "--user-ok"] if critical else ["merge", phase]
+    if critical:
+        effect += f"\n{CRITICAL_NOTE}"
+    return Preview(effect, _cli_line(db, repo, *args), typed=phase if critical else "")
 
 
 def pr_preview(
-    db: Path, repo: Path, phase: str, title: str, base: str, review: sqlite3.Row
+    db: Path,
+    repo: Path,
+    phase: str,
+    title: str,
+    base: str,
+    review: sqlite3.Row,
+    *,
+    critical: bool = False,
 ) -> Preview:
     head = str(review["head_sha"])[:8]
     effect = (
@@ -310,7 +344,10 @@ def pr_preview(
         f"Runs [merge].checks, pushes the phase branch and opens a PR into {base} via gh. "
         "The phase moves to PR_OPEN and frees its slot, lane and blockers."
     )
-    return Preview(effect, _cli_line(db, repo, "pr", "open", phase))
+    args = ["pr", "open", phase, "--user-ok"] if critical else ["pr", "open", phase]
+    if critical:
+        effect += f"\n{CRITICAL_NOTE}"
+    return Preview(effect, _cli_line(db, repo, *args), typed=phase if critical else "")
 
 
 def abandon_preview(db: Path, repo: Path | None, phase: str, reason: str) -> Preview:

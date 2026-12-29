@@ -53,15 +53,15 @@ def make_repo(root: Path) -> Path:
     return clone
 
 
-def build(root: Path, db: Path, *, stage: str = "approved") -> Path:
+def build(root: Path, db: Path, *, stage: str = "approved", critical: bool = False) -> Path:
     """A repository with phase `a` on base `integ`, and an integration checkout (a worktree of
     `integ`) configured for the merge. `stage` says how far the phase got: "open" (no worktree, so
-    the repository is unknown), "review" (requested, not decided) or "approved". Returns the
-    repository."""
+    the repository is unknown), "review" (requested, not decided) or "approved". `critical` sets
+    the phase's own flag. Returns the repository."""
     repo = make_repo(root)
     con = core.open_db(db)
     try:
-        phase(con, "a", touches=("a.txt",))
+        phase(con, "a", touches=("a.txt",), critical=critical)
         if stage == "open":
             return repo
         integ = root / "integracao"
@@ -375,6 +375,177 @@ def test_merge_is_refused_with_the_reason_when_the_repository_is_unknown(tmp_pat
             return str(app.query_one("#action-state").content)
 
     assert "repository path is unknown" in run(scenario)
+
+
+# ── a critical phase: the owner types its id, then y ──────────────────────────────────────────
+
+
+def critical_world(tmp_path: Path, *, by_review: bool = False) -> tuple[Path, Path, Path]:
+    """An approved critical phase. `by_review`: the phase's flag is off and its approved review
+    carries the criticality (a critical path). Returns (repository, placed db, state dir)."""
+    db = tmp_path / "source.db"
+    repo = build(tmp_path, db, critical=not by_review)
+    if by_review:
+        con = core.open_db(db)
+        try:
+            con.execute("UPDATE reviews SET criticality='critical' WHERE phase_id='a'")
+            con.commit()
+        finally:
+            con.close()
+    state = tmp_path / "state"
+    return repo, place(db, state), state
+
+
+def test_critical_phase_merges_once_the_id_is_typed_then_y(tmp_path):
+    repo, placed, state = critical_world(tmp_path)
+
+    async def scenario() -> None:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            await pilot.press("a", "enter")
+            await pilot.press("y")
+            await finished(app, pilot)
+
+    run(scenario)
+    after = snapshot(repo, placed)
+    assert after["status"] == "MERGED"
+    assert after["verdicts"] == ["merged"]  # the approved review's verdict becomes merged
+    assert "merge_confirmed" in after["kinds"]
+
+
+def test_critical_phase_is_criticality_from_the_review_too(tmp_path):
+    repo, placed, state = critical_world(tmp_path, by_review=True)
+
+    async def scenario() -> bool:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            has_field = len(app.screen.query("Input")) == 1
+            await pilot.press("a", "enter")
+            await pilot.press("y")
+            await finished(app, pilot)
+            return has_field
+
+    assert run(scenario) is True
+    assert snapshot(repo, placed)["status"] == "MERGED"
+
+
+def test_critical_dialog_names_the_phase_and_the_user_ok_cli_line(tmp_path):
+    _, _, state = critical_world(tmp_path)
+
+    async def scenario() -> tuple[str, str]:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            texts = (dialog_text(app, "#dialog-effect"), dialog_text(app, "#dialog-command"))
+            await pilot.press("escape")
+            await finished(app, pilot)
+            return texts
+
+    effect, command = run(scenario)
+    assert "critical" in effect
+    assert command.endswith("merge a --user-ok")
+
+
+@pytest.mark.parametrize("typed", ["", "A", "ab"])
+def test_critical_merge_with_a_wrong_id_and_y_writes_nothing(tmp_path, typed):
+    repo, placed, state = critical_world(tmp_path)
+    before = snapshot(repo, placed)
+
+    async def scenario() -> tuple[bool, str]:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            if typed:
+                await pilot.press(*typed)
+            await pilot.press("enter")
+            await pilot.pause()
+            error = dialog_text(app, "#dialog-error")
+            # with the field still focused, `y` is typed into it: take the focus off it first,
+            # so that the `y` binding itself is what gets checked
+            app.screen.set_focus(None)
+            await pilot.press("y")
+            await pilot.pause()
+            still_open = is_dialog(app)
+            await pilot.press("escape")
+            await finished(app, pilot)
+            return still_open, error
+
+    still_open, error = run(scenario)
+    assert still_open is True
+    assert error == "type a exactly to confirm the merge"
+    assert snapshot(repo, placed) == before
+
+
+@pytest.mark.parametrize("cancel_key", ["escape", "enter_then_escape"])
+def test_critical_merge_cancelled_writes_nothing(tmp_path, cancel_key):
+    repo, placed, state = critical_world(tmp_path)
+    before = snapshot(repo, placed)
+
+    async def scenario() -> str:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            if cancel_key == "enter_then_escape":
+                await pilot.press("a", "enter")
+            await pilot.press("escape")
+            await finished(app, pilot)
+            return pane(app)
+
+    text = run(scenario)
+    assert "not confirmed; nothing was stored" in text
+    assert snapshot(repo, placed) == before
+
+
+def test_critical_merge_without_a_yes_from_the_owner_writes_nothing(tmp_path):
+    db = tmp_path / "source.db"
+    repo = build(tmp_path, db, critical=True)
+    before = snapshot(repo, db)
+    asked: list[actions.Preview] = []
+
+    def ask(_question: str, preview: actions.Preview) -> bool:
+        asked.append(preview)
+        return False
+
+    with pytest.raises(core.BifrostError, match="not confirmed"):
+        actions.merge(db, repo, "a", ask=ask)
+    assert [p.typed for p in asked] == ["a"]
+    assert snapshot(repo, db) == before
+
+
+def test_a_normal_phase_has_no_field_and_y_alone_merges(tmp_path):
+    db = tmp_path / "source.db"
+    repo = build(tmp_path, db)
+    state = tmp_path / "state"
+    placed = place(db, state)
+
+    async def scenario() -> tuple[int, str]:
+        app = make_app(state)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(app, pilot)
+            await pilot.press("m")
+            await until(pilot, lambda: is_dialog(app))
+            fields = len(app.screen.query("Input"))
+            command = dialog_text(app, "#dialog-command")
+            await pilot.press("y")
+            await finished(app, pilot)
+            return fields, command
+
+    fields, command = run(scenario)
+    assert fields == 0
+    assert "--user-ok" not in command
+    assert snapshot(repo, placed)["status"] == "MERGED"
 
 
 # ── abandon ───────────────────────────────────────────────────────────────────────────────────
