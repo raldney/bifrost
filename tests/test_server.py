@@ -41,8 +41,9 @@ async def _session(env: dict[str, str], runbook) -> Any:
         return await runbook(s)
 
 
-def run_session(repo, db, agent, runbook, admin=False):
+def run_session(repo, db, agent, runbook, admin=False, extra_env=None):
     env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": agent}
+    env.update(extra_env or {})
     if admin:
         env["BIFROST_ADMIN"] = "1"
     return asyncio.run(_session(env, runbook))

@@ -94,7 +94,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     claimed_by TEXT, claim_until REAL,
     verdict TEXT, notes TEXT, findings TEXT,
     acked INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    family TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_phase ON reviews(phase_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
@@ -104,7 +105,7 @@ CREATE TABLE IF NOT EXISTS agents (
     session TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
     pid INTEGER NOT NULL,
-    cwd TEXT, client TEXT,
+    cwd TEXT, client TEXT, family TEXT,
     started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_agents_open ON agents(agent) WHERE ended_at IS NULL;
@@ -203,6 +204,7 @@ def _migrate(con: sqlite3.Connection) -> None:
     if "slot" not in columns:
         con.execute("ALTER TABLE phases ADD COLUMN slot INTEGER")
     _migrate_sessions(con, columns)
+    _migrate_family(con)
     _drop_legacy_indexes(con)
     _index_one_open(con)
     repair_stacked_bases(con)
@@ -214,6 +216,14 @@ def _migrate_sessions(con: sqlite3.Connection, phase_columns: set[str]) -> None:
         con.execute("ALTER TABLE phases ADD COLUMN claimed_session TEXT")
     if "pid_start" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
         con.execute("ALTER TABLE agents ADD COLUMN pid_start TEXT")
+
+
+def _migrate_family(con: sqlite3.Connection) -> None:
+    """The model family of a session and of a review's author. Older rows stay NULL and are
+    resolved when read: a server still running the old code keeps writing them."""
+    for table in ("agents", "reviews"):
+        if "family" not in {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN family TEXT")
 
 
 def repair_stacked_bases(con: sqlite3.Connection) -> None:
@@ -735,13 +745,14 @@ def ready_work(
             lanes[f["id"]] = f["lane"]
     slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
-    merged = sum(1 for f in board.phases if f["merged_sha"])
+    alive = [f for f in board.phases if board.status[f["id"]] != "DROPPED"]
+    merged = sum(1 for f in alive if board.status[f["id"]] == "MERGED")
     return {
         "agent": agent,
         "queue": p1 + p2,
         "waiting": (waiting + deferred)[:10],
         "active": [f["id"] for f in board.active],
-        "merged": f"{merged}/{len(board.phases)}",
+        "merged": f"{merged}/{len(alive)}",
     }
 
 
@@ -1129,11 +1140,15 @@ def _evidence(
 
 
 def _write_request(
-    con: sqlite3.Connection, f: sqlite3.Row, agent: str, data: tuple[Any, ...], now: float
+    con: sqlite3.Connection,
+    f: sqlite3.Row,
+    author: tuple[str, str | None],
+    data: tuple[Any, ...],
+    now: float,
 ) -> int:
     """Inside the transaction: keeps 1 open review per phase and returns its id."""
     open_rows = con.execute(
-        "SELECT id, status, claimed_by, claim_until FROM reviews"
+        "SELECT id, status, claimed_by, claim_until, implemented_by FROM reviews"
         " WHERE phase_id=? AND verdict IS NULL ORDER BY created_at, id",
         (f["id"],),
     ).fetchall()
@@ -1149,27 +1164,32 @@ def _write_request(
                 code="REVIEW_IN_PROGRESS",
             )
     open_review = open_rows[-1] if open_rows else None
-    _supersede(con, [o["id"] for o in open_rows[:-1]])
+    agent, family = author
+    # a review another name opened is closed, not rewritten: its author stays on record
+    if open_review is not None and open_review["implemented_by"] != agent:
+        open_review = None
+        _supersede(con, [o["id"] for o in open_rows])
+    else:
+        _supersede(con, [o["id"] for o in open_rows[:-1]])
     # asking again proves the author read the earlier verdicts of this phase: they leave the inbox
     con.execute(
-        "UPDATE reviews SET acked=1 WHERE phase_id=? AND implemented_by=?"
-        " AND verdict IS NOT NULL AND acked=0",
-        (f["id"], agent),
+        "UPDATE reviews SET acked=1 WHERE phase_id=? AND verdict IS NOT NULL AND acked=0",
+        (f["id"],),
     )
     if open_review is not None:
         con.execute(
             """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
-               stat=?, criticality=?, evidence=?, status='PENDING', claimed_by=NULL,
+               stat=?, criticality=?, evidence=?, family=?, status='PENDING', claimed_by=NULL,
                claim_until=NULL WHERE id=?""",
-            (*data, open_review["id"]),
+            (*data, family, open_review["id"]),
         )
         review_id = open_review["id"]
     else:
         review_id = con.execute(
             """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
-               changed_files, commits, stat, criticality, evidence, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (f["id"], agent, *data, now),
+               changed_files, commits, stat, criticality, evidence, family, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f["id"], agent, *data, family, now),
         ).lastrowid
     return int(review_id or 0)
 
@@ -1306,7 +1326,8 @@ def request_review(
     with transaction(con):
         now = _now(fixed)  # the gate takes minutes
         _claim_unchanged(con, f["id"], claim, now)
-        review_id = _write_request(con, f, agent, data, now)
+        author = (agent, _family_of(con, agent, session))
+        review_id = _write_request(con, f, author, data, now)
         if session is not None:
             con.execute("UPDATE phases SET claimed_session=? WHERE id=?", (session, f["id"]))
         _renew(con, agent, session, now)
@@ -1371,12 +1392,53 @@ def claimable_reviews(
     pending = list_pending(con, now)
     if agent is None:
         return pending
-    family = agent_family(agent) if _cfg(config).review_other_family else None
+    return [
+        r for r in pending if _reviewer_refusal(con, agent, r["phase"], config=config) is None
+    ]
 
-    def may(author: str) -> bool:
-        return author != agent and (family is None or family != agent_family(author))
 
-    return [r for r in pending if may(r["implemented_by"])]
+def _reviewer_refusal(
+    con: sqlite3.Connection,
+    agent: str,
+    phase_id: str,
+    *,
+    config: Config | None,
+    session: str | None = None,
+) -> BifrostError | None:
+    """Why `agent` may not review the phase, or None. Its authors are whoever asked for any round
+    of it and whoever holds it now; with `review_other_family`, none of them may share the
+    reviewer's family, and a family nobody can tell refuses too."""
+    f = _phase(con, phase_id)
+    authors: list[tuple[str, str | None]] = [
+        (r["implemented_by"], r["family"])
+        for r in con.execute(
+            "SELECT implemented_by, family FROM reviews WHERE phase_id=? ORDER BY id", (phase_id,)
+        )
+    ]
+    if f["claimed_by"]:
+        authors.append((f["claimed_by"], _family_of(con, f["claimed_by"], f["claimed_session"])))
+    if any(agent == name for name, _ in authors):
+        return BifrostError("the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR")
+    if not _cfg(config).review_other_family:
+        return None
+    mine = _family_of(con, agent, session)
+    known = {name: family or _family_of(con, name) for name, family in authors}
+    same = next((name for name, family in known.items() if mine and family == mine), None)
+    if same is not None:
+        return BifrostError(
+            f"{agent} and the author {same} are both '{mine}': this repository asks for a "
+            "reviewer of another agent family (review_other_family)",
+            code="REVIEWER_SAME_FAMILY",
+        )
+    unknown = [agent] if mine is None else [name for name, family in known.items() if not family]
+    if unknown:
+        return BifrostError(
+            f"the agent family of {', '.join(unknown)} is unknown, and this repository asks for "
+            "a reviewer of another one (review_other_family): set BIFROST_FAMILY in the MCP "
+            "client configuration",
+            code="REVIEWER_FAMILY_UNKNOWN",
+        )
+    return None
 
 
 def claim_review(
@@ -1386,30 +1448,19 @@ def claim_review(
     now: float | None = None,
     *,
     config: Config | None = None,
+    session: str | None = None,
 ) -> None:
-    """Claims the review atomically; refuses when the reviewer is the author and, with
-    `review_other_family`, when both are of the same agent family (the same model reviewing
+    """Claims the review atomically; refuses who worked on any round of the phase and, with
+    `review_other_family`, a reviewer of an author's agent family (the same model reviewing
     itself keeps the author's blind spots)."""
     now = _now(now)
     with transaction(con):
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
             raise BifrostError(f"review {review_id} does not exist", code="REVIEW_NOT_FOUND")
-        if r["implemented_by"] == agent:
-            raise BifrostError(
-                "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
-            )
-        family = agent_family(agent)
-        if (
-            _cfg(config).review_other_family
-            and family is not None
-            and family == agent_family(r["implemented_by"])
-        ):
-            raise BifrostError(
-                f"{agent} and the author {r['implemented_by']} are both '{family}': this "
-                "repository asks for a reviewer of another agent family (review_other_family)",
-                code="REVIEWER_SAME_FAMILY",
-            )
+        refusal = _reviewer_refusal(con, agent, r["phase_id"], config=config, session=session)
+        if refusal is not None:
+            raise refusal
         available = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < now
         )
@@ -1660,11 +1711,11 @@ def return_to_author(
         review_id = con.execute(
             """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
                changed_files, commits, stat, criticality, status, claimed_by, verdict, notes,
-               findings, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?)""",
+               findings, family, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?, ?)""",
             (phase_id, r["implemented_by"], r["head_sha"], r["summary"], r["tests"],
              r["changed_files"], r["commits"], r["stat"], r["criticality"], SYSTEM_REVIEWER,
-             notes, json.dumps(findings), now),
+             notes, json.dumps(findings), r["family"], now),
         ).lastrowid  # fmt: skip
         _returned_now(con, phase_id, now)
         _event(con, "review_decided", SYSTEM_REVIEWER, phase_id, now, review=review_id,
@@ -1698,8 +1749,9 @@ def inbox(
         with transaction(con):
             _renew(con, agent, session, _now(now))
     lines = con.execute(
-        "SELECT * FROM reviews WHERE implemented_by=? AND verdict IS NOT NULL AND acked=0"
-        " ORDER BY id",
+        "SELECT r.* FROM reviews r JOIN phases p ON p.id = r.phase_id"
+        " WHERE COALESCE(p.claimed_by, r.implemented_by)=?"
+        " AND r.verdict IS NOT NULL AND r.acked=0 ORDER BY r.id",
         (agent,),
     ).fetchall()
     return [
@@ -1711,7 +1763,9 @@ def inbox(
 
 def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
     n = con.execute(
-        "UPDATE reviews SET acked=1 WHERE id=? AND implemented_by=? AND verdict IS NOT NULL",
+        "UPDATE reviews SET acked=1 WHERE id=? AND verdict IS NOT NULL AND ? ="
+        " (SELECT COALESCE(p.claimed_by, reviews.implemented_by) FROM phases p"
+        " WHERE p.id = reviews.phase_id)",
         (review_id, agent),
     ).rowcount
     if n == 0:
@@ -1935,6 +1989,9 @@ def reassign(
             " WHERE id=?",
             (name, now + PHASE_LEASE_S, phase_id),
         )
+        if st in ("CHANGES_REQUESTED", "BLOCKED") and (last := _last_review(con, phase_id)):
+            # the previous holder may have read it: the new one has not
+            con.execute("UPDATE reviews SET acked=0 WHERE id=?", (last["id"],))
         _event(con, "phase_reassigned", "owner", phase_id, now, previous=f["claimed_by"], to=name)
     return {
         "phase": phase_id,
@@ -2146,12 +2203,15 @@ def agent_connect(
     pid: int,
     cwd: str | None = None,
     client: str | None = None,
+    family: str | None = None,
     now: float | None = None,
 ) -> str:
     """Opens an agent session (the MCP server calls this on startup) and returns its id."""
     now = _now(now)
     with transaction(con):
-        return _insert_session(con, agent, pid=pid, cwd=cwd, client=client, now=now)
+        return _insert_session(
+            con, agent, pid=pid, cwd=cwd, client=client, family=family, now=now
+        )
 
 
 def _insert_session(
@@ -2161,21 +2221,52 @@ def _insert_session(
     pid: int,
     cwd: str | None,
     client: str | None,
+    family: str | None,
     now: float,
 ) -> str:
     """Inserts the session and its event. The caller must already hold the write lock."""
     session = uuid.uuid4().hex[:12]
     stat = _proc_stat(pid)
+    family = _resolve_family(agent, client, family)
     con.execute(
-        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, started_at, last_seen)"
-        " VALUES (?,?,?,?,?,?,?,?)",
-        (session, agent, pid, stat[1] if stat else None, cwd, client, now, now),
+        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, family, started_at,"
+        " last_seen) VALUES (?,?,?,?,?,?,?,?,?)",
+        (session, agent, pid, stat[1] if stat else None, cwd, client, family, now, now),
     )
     _event(con, "agent_connected", agent, session, now, pid=pid, client=client)
     return session
 
 
 _FAMILY = re.compile(r"(?P<base>.+)-(?P<n>\d+)")
+
+# `BIFROST_CLIENT` as `connect` writes it (and the client's own id) -> family of its models
+_CLIENT_FAMILY = {"claude-code": "claude", "claude": "claude", "codex": "codex",
+                  "gemini-cli": "gemini", "gemini": "gemini", "agy": "gemini",
+                  "opencode": "opencode"}  # fmt: skip
+
+
+def _resolve_family(agent: str, client: str | None, declared: str | None = None) -> str | None:
+    """Declared (`BIFROST_FAMILY`), else the client's, else the name's numeric suffix."""
+    if declared and declared.strip():
+        return declared.strip().lower()
+    if known := _CLIENT_FAMILY.get(client or ""):
+        return known
+    base = agent_family(agent)
+    return base.lower() if base else None
+
+
+def _family_of(con: sqlite3.Connection, agent: str, session: str | None = None) -> str | None:
+    """The family of `agent`: what its session recorded (by id, else the newest of the name, an
+    open one first), else what its name says."""
+    where, key = ("session", session) if session else ("agent", agent)
+    row = con.execute(
+        f"SELECT client, family FROM agents WHERE {where}=?"
+        " ORDER BY ended_at IS NOT NULL, started_at DESC LIMIT 1",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return _resolve_family(agent, None)
+    return row["family"] or _resolve_family(agent, row["client"])
 
 
 def agent_family(value: str) -> str | None:
@@ -2197,6 +2288,7 @@ def agent_connect_slot(
     pid: int,
     cwd: str | None = None,
     client: str | None = None,
+    family: str | None = None,
     now: float | None = None,
 ) -> tuple[str, str]:
     """Opens a session in the family `base` under the lowest free number (`base-1`, `base-2`...)
@@ -2206,7 +2298,9 @@ def agent_connect_slot(
     now = _now(now)
     with transaction(con):
         name = _free_name(base, _busy_names(con, base, now))
-        session = _insert_session(con, name, pid=pid, cwd=cwd, client=client, now=now)
+        session = _insert_session(
+            con, name, pid=pid, cwd=cwd, client=client, family=family, now=now
+        )
     return name, session
 
 
@@ -2252,7 +2346,11 @@ def agent_wake(
         name = agent
         if base is not None and agent in (busy := _busy_names(con, base, now)):
             name = _free_name(base, busy)
-        new = _insert_session(con, name, pid=pid, cwd=cwd, client=client, now=now)
+        old = con.execute("SELECT family FROM agents WHERE session=?", (session,)).fetchone()
+        new = _insert_session(
+            con, name, pid=pid, cwd=cwd, client=client,
+            family=old["family"] if old else None, now=now,
+        )  # fmt: skip
         con.execute(
             "UPDATE phases SET claimed_session=?, claimed_by=? WHERE claimed_session=?"
             " AND started=1 AND merged_sha IS NULL AND lease_until>=?",
