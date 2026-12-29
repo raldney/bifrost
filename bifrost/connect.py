@@ -11,13 +11,14 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import time
 import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost import config, core, policy
+from bifrost import config, core, policy, reconcile
 from bifrost.errors import BifrostError
 from bifrost.log import log
 
@@ -565,6 +566,58 @@ def _timeout_check(client: str, deadline_s: int) -> Check:
     return Check(name, ok, detail, "" if ok else hint)
 
 
+def _fetch_age(repo: Path) -> str:
+    """How old the refs `doctor` reads are."""
+    r = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        capture_output=True, text=True, check=False,
+    )  # fmt: skip
+    if r.returncode != 0:
+        return "no fetch recorded"
+    common = Path(r.stdout.strip())
+    # a fetch writes FETCH_HEAD in the worktree it ran in
+    heads = [common / "FETCH_HEAD", *common.glob("worktrees/*/FETCH_HEAD")]
+    fetched = [x.stat().st_mtime for x in heads if x.is_file()]
+    if not fetched:
+        return "no fetch recorded"
+    seconds = max(0.0, time.time() - max(fetched))
+    for size, unit in ((86400, "days"), (3600, "hours")):
+        if seconds >= size:
+            return f"last fetch {int(seconds // size)} {unit} ago"
+    return f"last fetch {int(seconds // 60)} minutes ago"
+
+
+def _first(names: list[str]) -> str:
+    return ", ".join(names[:8]) + (", ..." if len(names) > 8 else "")
+
+
+def _queue_and_git(repo: Path, db_path: Path) -> Check | None:
+    """Phases git shows as merged that the queue still has open. Local refs only, never a fetch,
+    and only a warning: `bifrost reconcile` is what fixes it."""
+    if not db_path.exists() or not (repo / ".git").exists():
+        return None
+    name, hint = "queue and git", "bifrost reconcile"
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            items = reconcile.report(con, repo)
+        finally:
+            con.close()
+        age = _fetch_age(repo)
+    except (sqlite3.Error, BifrostError, ValueError, OSError, IndexError) as e:  # old schema
+        return Check(name, True, f"cannot compare: {e}"[:200], hint, warning=True)
+    parts: list[str] = []
+    if merged := [x.phase for x in items if x.proof is not None]:
+        parts.append(f"{len(merged)} phase(s) merged in git, open in the queue: {_first(merged)}")
+    unread = ("base_missing", "history_unreadable")
+    if blind := [x.phase for x in items if x.reason in unread]:
+        parts.append(f"cannot compare {len(blind)} phase(s), base unreadable: {_first(blind)}")
+    if not parts:
+        return Check(name, True, f"they agree ({age})")
+    return Check(name, True, f"({age}) {'; '.join(parts)}", hint, warning=True)
+
+
 def diagnose(
     repo: Path,
     *,
@@ -589,6 +642,8 @@ def diagnose(
     v.append(_db(db_path))
     if db_path.exists():  # without a database, `phase database` already fails
         v.append(_open_reviews(db_path))
+    if compared := _queue_and_git(repo, db_path):
+        v.append(compared)
     gate = _gate(repo, db_path)
     if gate.error:
         v.append(Check("gate policy", False, gate.error, "fix the config of the base"))
