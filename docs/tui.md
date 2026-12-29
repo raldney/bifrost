@@ -173,6 +173,9 @@ Status glyphs always come with a word in the table and the detail view, so the m
 color. Without Unicode, `NO_COLOR` and `TERM=dumb` give the ASCII set: `o` ready, `*` working, `~` in review,
 `<` changes requested, `^` approved, `x` blocked, `!` abandoned, `+` merged, `.` dropped.
 
+The phase detail also shows the gate evidence of the last review (command, exit code, output) and a note
+when a phase in progress is stalled.
+
 ## Projects
 
 A project is a folder under the state root (`$XDG_STATE_HOME/bifrost/`, else `~/.local/state/bifrost/`) that

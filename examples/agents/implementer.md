@@ -43,9 +43,9 @@ You claim unblocked phases, implement them in an isolated git worktree, run test
 | `SCOPE_VIOLATION` | You modified a file outside `touches`. `touches` uses segment globs (`*` does not cross `/`; use `**` for subtrees). Revert or ask the owner to widen `touches` + `plan sync`. |
 | `BRANCH_PROTECTED` | You passed `cwd` on `main`/integration branch instead of `<worktree>`. Always pass `cwd=<worktree>`. |
 | Dirty tree / 0 commits | `request_review` refuses uncommitted files or a branch with no new commits ahead of `base_branch`. |
-| `REVIEW_GATE_FAILED` | `[review_gate]` commands in `.bifrost/config.toml` failed on your changed files. Fix and commit before re-requesting. |
+| `REVIEW_GATE_FAILED` | A `[review_gate]` command or a unit `check` failed. Fix and commit before re-requesting; `REVIEW_GATE_ERROR` means it could not run or timed out. |
 | `RETURN_LIMIT_REACHED` | Hit `max_rounds` (default 3). Stop and ask the owner to run `bifrost grant-round <phase>`. |
-| 30-min claim lease | Your claim renews on heartbeats/tool calls. If your session dies for 30 min, the phase becomes `ABANDONED`. |
+| Claim and session | The claim belongs to your session. A disconnect or dead process makes the phase `ABANDONED` at once: call `start_phase` again. A silent live session keeps it 30 min. |
 | `APPROVED` keeps its slot | An approved phase still counts toward `max_agents` and holds its `lane` until the owner merges it. |
 
 ## Memory vs. Second Brain
