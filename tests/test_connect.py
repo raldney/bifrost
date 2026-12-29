@@ -359,7 +359,9 @@ def test_codex_timeout_is_set_and_the_rest_kept(repo, deadline, seconds):
         set_deadline(repo, deadline)
     codex_file().write_text(CODEX_TOML)
     codex_file().chmod(0o600)
-    r = connect.connect(repo, ["codex"], runner=Falso(), lookup=FIND)
+    shown = Falso({"codex mcp get": (0, f"  tool_timeout_sec: {seconds}\n")})
+    r = connect.connect(repo, ["codex"], runner=shown, lookup=FIND)
+    assert "not set" not in r[0].detail
     assert f"{seconds} s" in r[0].detail
     assert codex_file().read_text() == CODEX_TOML.replace(
         "tool_timeout_sec = 30", f"tool_timeout_sec = {seconds}"
@@ -378,10 +380,46 @@ def test_codex_timeout_is_added_when_absent(repo):
     }
 
 
+def test_codex_timeout_goes_into_bifrosts_table_only(repo):
+    other = '[mcp_servers.other]\ntool_timeout_sec = 5\n'
+    codex_file().write_text('[mcp_servers.bifrost]\ncommand = "/old"\n\n' + other)
+    connect.connect(repo, ["codex"], runner=Falso(), lookup=FIND)
+    servers = tomllib.loads(codex_file().read_text())["mcp_servers"]
+    assert servers["bifrost"]["tool_timeout_sec"] == 1800
+    assert servers["other"] == {"tool_timeout_sec": 5}
+
+
+def test_codex_config_is_backed_up_before_codex_rewrites_it(repo):
+    codex_file().write_text(CODEX_TOML)
+
+    def codex_writes(cmd, cwd=None):
+        if cmd[2] == "add":
+            codex_file().write_text('[mcp_servers.bifrost]\ncommand = "/new"\n')
+        return 0, ""
+
+    connect.connect(repo, ["codex"], runner=codex_writes, lookup=FIND)
+    bak = codex_file().with_name("config.toml.bifrost.bak")
+    assert bak.read_text() == CODEX_TOML
+
+
 def test_codex_without_the_table_is_left_alone_and_said(repo):
     codex_file().write_text('model = "x"\n')
     r = connect.connect(repo, ["codex"], runner=Falso(), lookup=FIND)
     assert codex_file().read_text() == 'model = "x"\n' and "not set" in r[0].detail
+
+
+def test_codex_that_does_not_show_the_timeout_is_said(repo):
+    codex_file().write_text(CODEX_TOML)
+    r = connect.connect(repo, ["codex"], runner=Falso(), lookup=FIND)
+    assert "does not show it" in r[0].detail
+
+
+def test_gemini_settings_are_backed_up_before_the_client_rewrites_them(repo):
+    file = connect.gemini_file()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('{"theme": "x"}')
+    connect.connect(repo, ["gemini"], runner=Falso(), lookup=FIND)
+    assert file.with_name("settings.json.bifrost.bak").read_text() == '{"theme": "x"}'
 
 
 def test_agy_timeout_is_set_and_the_rest_kept(repo):
@@ -401,11 +439,13 @@ def test_gemini_gets_only_a_configured_deadline(repo):
     ex = Falso()
     r = connect.connect(repo, ["gemini"], runner=ex, lookup=FIND)
     assert ex.commands()[-1].endswith("--timeout 960000") and "not measured" in r[0].detail
+    set_deadline(repo, 100)  # below gemini's own default: never lowered to 160 s
+    assert connect.add_command("gemini", repo, "g", LANC, 100)[-1] == "600000"
 
 
 def test_claude_has_no_setting_and_is_told_so(repo):
     r = connect.connect(repo, ["claude"], runner=Falso(), lookup=FIND)
-    assert "MCP_TOOL_TIMEOUT" in r[0].detail and "nothing changed" in r[0].detail
+    assert "MCP_TOOL_TIMEOUT" in r[0].detail and "sets no timeout" in r[0].detail
 
 
 def test_opencode_moves_the_old_entry_to_the_shape_with_a_timeout(repo):
@@ -454,8 +494,16 @@ def test_doctor_flags_a_timeout_below_the_deadline(repo, tmp_path, con, monkeypa
     git(repo, "commit", "-qm", "gate")
     git(repo, "push", "-q", "origin", "HEAD:integ")
     name = f"{client}: tool timeout"
+    if client == "opencode":
+        connect.opencode_file().write_text(
+            json.dumps({"mcp": {"bifrost": {"environment": {"BIFROST_REPO": str(repo)}}}})
+        )
     low = doctor(repo, tmp_path, client)[name]
-    assert not low.ok and "900" in low.detail and low.hint
+    assert "900" in low.detail
+    if client == "claude":  # unset here says nothing about claude's own environment
+        assert low.ok and low.warning
+    else:
+        assert not low.ok and low.hint
     if client == "claude":
         monkeypatch.setenv("MCP_TOOL_TIMEOUT", "1800000")
     else:
@@ -467,6 +515,50 @@ def test_doctor_flags_a_timeout_below_the_deadline(repo, tmp_path, con, monkeypa
             '{"mcpServers": {"bifrost": {"timeout": 960000}}}'
         )
     assert doctor(repo, tmp_path, client)[name].ok
+
+
+def register_30_s(client: str, repo: Path, monkeypatch, *, flat: bool = False) -> None:
+    if client == "claude":
+        monkeypatch.setenv("MCP_TOOL_TIMEOUT", "30000")
+    elif client == "codex":
+        codex_file().write_text("[mcp_servers.bifrost]\ntool_timeout_sec = 30\n")
+    elif client == "agy":
+        agy_file().write_text('{"mcpServers": {"bifrost": {"timeoutSeconds": 30}}}')
+    elif client == "gemini":
+        connect.gemini_file().parent.mkdir(parents=True, exist_ok=True)
+        connect.gemini_file().write_text('{"mcpServers": {"bifrost": {"timeout": 30000}}}')
+    else:
+        entry = {"environment": {"BIFROST_REPO": str(repo)}}
+        entry["timeout"] = 30000 if flat else {"execution": 30000}
+        mcp = {"bifrost": entry} if flat else {"servers": {"bifrost": entry}}
+        connect.opencode_file().write_text(json.dumps({"mcp": mcp}))
+
+
+@pytest.mark.parametrize(
+    ("client", "flat"),
+    [("claude", False), ("codex", False), ("agy", False), ("gemini", False),
+     ("opencode", False), ("opencode", True)],
+)  # fmt: skip
+def test_doctor_flags_a_registered_timeout_below_the_deadline(
+    repo, tmp_path, con, monkeypatch, client, flat
+):
+    set_deadline(repo, 100)
+    register_30_s(client, repo, monkeypatch, flat=flat)
+    check = doctor(repo, tmp_path, client)[f"{client}: tool timeout"]
+    assert not check.ok and "30 s (registered)" in check.detail and check.hint
+
+
+def test_doctor_checks_no_timeout_of_a_client_not_registered(repo, tmp_path, con):
+    set_deadline(repo, 900)
+    v = doctor(repo, tmp_path, "opencode")
+    assert not v["opencode: registration"].ok and "opencode: tool timeout" not in v
+
+
+def test_doctor_reports_a_base_config_it_cannot_read(repo, tmp_path, con):
+    (repo / ".bifrost").mkdir()
+    (repo / ".bifrost" / "config.toml").write_text("not toml [")
+    v = doctor(repo, tmp_path)["gate policy"]
+    assert not v.ok and v.hint
 
 
 def test_doctor_warns_when_the_base_config_differs_from_the_checkout(repo, tmp_path, con):

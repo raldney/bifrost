@@ -3,8 +3,16 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from bifrost import cli, connect, core, guard, migrate
 from tests.conftest import commit_file, git, phase
+
+
+@pytest.fixture(autouse=True)
+def _own_codex_home(monkeypatch):
+    """conftest moves HOME; a `CODEX_HOME` from the shell would still point at the real one."""
+    monkeypatch.delenv("CODEX_HOME", raising=False)
 
 
 class Falso:
