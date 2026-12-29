@@ -1422,15 +1422,16 @@ def _reviewer_refusal(
     if not _cfg(config).review_other_family:
         return None
     mine = _family_of(con, agent, session)
-    known = {name: family or _family_of(con, name) for name, family in authors}
-    same = next((name for name, family in known.items() if mine and family == mine), None)
+    # pairs, not a dict: one name may have had another family in an earlier round
+    known = [(name, family or _family_of(con, name)) for name, family in authors]
+    same = next((name for name, family in known if mine and family == mine), None)
     if same is not None:
         return BifrostError(
             f"{agent} and the author {same} are both '{mine}': this repository asks for a "
             "reviewer of another agent family (review_other_family)",
             code="REVIEWER_SAME_FAMILY",
         )
-    unknown = [agent] if mine is None else [name for name, family in known.items() if not family]
+    unknown = [agent] if mine is None else sorted({n for n, family in known if not family})
     if unknown:
         return BifrostError(
             f"the agent family of {', '.join(unknown)} is unknown, and this repository asks for "
@@ -2241,8 +2242,8 @@ _FAMILY = re.compile(r"(?P<base>.+)-(?P<n>\d+)")
 
 # `BIFROST_CLIENT` as `connect` writes it (and the client's own id) -> family of its models
 _CLIENT_FAMILY = {"claude-code": "claude", "claude": "claude", "codex": "codex",
-                  "gemini-cli": "gemini", "gemini": "gemini", "agy": "gemini",
-                  "opencode": "opencode"}  # fmt: skip
+                  "gemini-cli": "gemini", "gemini": "gemini", "agy": "gemini"}  # fmt: skip
+# `opencode` is left out on purpose: it runs the models of several providers
 
 
 def _resolve_family(agent: str, client: str | None, declared: str | None = None) -> str | None:

@@ -157,6 +157,24 @@ def test_the_family_of_every_round_counts(con, repo):
     core.claim_review(con, "gemini-1", review, T0, config=OTHER)
 
 
+def test_one_name_under_two_clients_keeps_both_families(con, repo):
+    phase(con, "a")
+    wt = start(con, repo, "dev")
+    first = session(con, "dev", "claude-code")
+    send_back(con, repo, ask(con, wt, "dev"))
+    core.agent_disconnect(con, first, now=T0)
+    core.agent_connect(con, "dev", pid=os.getpid(), client="codex", now=T0 + 1)
+    review = ask(con, wt, "dev", content="fixed\n")
+    assert refusal(con, "claude-9", review, OTHER) == "REVIEWER_SAME_FAMILY"
+
+
+def test_opencode_says_nothing_about_the_model(con, repo):
+    phase(con, "a")
+    review = ask(con, start(con, repo, "claude-1"), "claude-1")
+    session(con, "claude-2", "opencode")
+    assert refusal(con, "claude-2", review, OTHER) == "REVIEWER_SAME_FAMILY"
+
+
 @pytest.mark.parametrize(("author", "reviewer"), [("claude-1", "alice"), ("alice", "claude-1")])
 def test_an_unknown_family_is_refused_only_when_another_one_is_asked_for(
     con, repo, author, reviewer
@@ -213,7 +231,8 @@ def test_ready_work_and_status_count_the_same_phases(con, repo):
 # ── the server ───────────────────────────────────────────────────────────────────────────────
 
 
-def test_the_server_stores_the_declared_family(repo, tmp_path):
+@pytest.mark.parametrize("agent", ["alice", "codex-1"])
+def test_the_server_stores_the_declared_family(repo, tmp_path, agent):
     db = tmp_path / "s.db"
     con = core.open_db(db)
     phase(con, "a")
@@ -224,7 +243,7 @@ def test_the_server_stores_the_declared_family(repo, tmp_path):
         commit_file(wt, "a.txt")
         await s.call_tool("request_review", {"summary": "r", "tests": "ok", "cwd": str(wt)})
 
-    run_session(repo, db, "alice", script, extra_env={"BIFROST_FAMILY": "Qwen"})
+    run_session(repo, db, agent, script, extra_env={"BIFROST_FAMILY": "Qwen"})
     con = sqlite3.connect(db)
     assert con.execute("SELECT DISTINCT family FROM agents").fetchall() == [("qwen",)]
     assert con.execute("SELECT family FROM reviews").fetchall() == [("qwen",)]

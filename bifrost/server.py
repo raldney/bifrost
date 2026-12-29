@@ -8,6 +8,8 @@ Configured through the MCP client's environment (each agent has its own):
   BIFROST_CLIENT client name (optional, shown in `agents`), for example `gemini-cli`
   BIFROST_HEARTBEAT_S  seconds between heartbeats (default 20; the old name BIFROST_BATIMENTO_S
                  still works)
+  BIFROST_FAMILY  model family of this agent (optional), for `review_other_family` when the
+                 client and the id do not tell it, for example `claude` or `qwen`
 
 Presence: on startup the server registers the agent's session, beats every BIFROST_HEARTBEAT_S and
 unregisters on exit. If the process dies without saying goodbye, the session is considered lost
@@ -676,8 +678,9 @@ def _register_reviewer(server: MCPServer) -> None:
 
     @server.tool(annotations=_WRITES)
     def claim_review(review_id: int) -> Claim:
-        """Claims the review atomically. Refused if the reviewer is the phase's author (or of
-        the author's agent family, when the repository asks for another one)."""
+        """Claims the review atomically. Refused if the reviewer worked on any round of the
+        phase. When the repository asks for another agent family, also refused if the reviewer
+        shares the family of any author, or if a family cannot be told."""
         with _state() as (con, repo, agent):
             core.claim_review(
                 con, agent, review_id, config=config.load(repo), session=_session()
