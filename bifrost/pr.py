@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost import core, env, merge
+from bifrost import core, env, merge, signals
 from bifrost.config import Config
 from bifrost.errors import BifrostError
 
@@ -118,7 +118,11 @@ def open_pr(
 ) -> dict[str, Any]:
     f, r = merge.prepare(con, repo, phase_id)
     base, sha, branch = core.pr_base(con, f), r["head_sha"], f["branch"]
-    merge._checks(repo, cfg, branch)
+    # by the rules of the phase's base, even for a PR stacked on another branch
+    core._update_base(repo, f["base_branch"])
+    gate, _ = merge._gate(cfg, repo, f["base_branch"])
+    with signals.unwinding():
+        merge._checks(repo, gate, branch)
     _push_branch(repo, branch)
     pr_url = _find_open_pr(repo, branch)
     created = pr_url is None
@@ -150,7 +154,7 @@ def open_pr(
         "BIFROST_REVIEW": str(r["id"]),
         "BIFROST_PR_URL": pr_url,
     }
-    for cmd in cfg.merge.after:
+    for cmd in gate.merge.after:
         res = merge._run_command(cmd, repo, hook_env)
         if res.returncode != 0:
             raise merge._failure("PR_HOOK_FAILED", cmd, res, repo)
@@ -259,8 +263,11 @@ def sync_prs(con: sqlite3.Connection, repo: Path) -> dict[str, Any]:
     }
 
 
-def mark_pr_merged(con: sqlite3.Connection, phase_id: str, *, sha: str = "") -> dict[str, Any]:
-    """Manual fallback when a PR was squash/rebase-merged without `gh pr sync`."""
+def mark_pr_merged(
+    con: sqlite3.Connection, repo: Path, phase_id: str, *, sha: str = ""
+) -> dict[str, Any]:
+    """Manual fallback when a PR was squash/rebase-merged without `gh pr sync`. The commit must
+    exist here; it need not be in the base, where a squash leaves another one."""
     f = core._phase(con, phase_id)
     st = core.phase_status(con, phase_id)
     if st not in ("PR_OPEN", "APPROVED"):
@@ -280,10 +287,18 @@ def mark_pr_merged(con: sqlite3.Connection, phase_id: str, *, sha: str = "") -> 
         raise BifrostError(
             f"phase '{phase_id}' has no approved SHA; pass --sha", code="MERGE_SHA_REQUIRED"
         )
-    # the worktree is the one way to the repository here; without it the date stays unknown
-    merged_at = None
-    if f["worktree"] and Path(f["worktree"]).is_dir():
-        merged_at = core.merge_date(con, Path(f["worktree"]), f, chosen_sha)
+    core._update_base(repo, f["base_branch"])  # a failure is fine: the commit may be here already
+    found = core._git(
+        repo, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{chosen_sha}^{{commit}}",
+        check=False,
+    )  # fmt: skip
+    if found.returncode != 0:
+        raise BifrostError(
+            f"{chosen_sha} is not a commit of {repo}; pass the merge commit with --sha",
+            code="MERGE_SHA_UNKNOWN",
+        )
+    chosen_sha = found.stdout.strip()
+    merged_at = core.merge_date(con, repo, f, chosen_sha)
     review_id = _close_as_merged(
         con, phase_id, chosen_sha, via="pr_manual", merged_at=merged_at, pr_url=f["pr_url"]
     )

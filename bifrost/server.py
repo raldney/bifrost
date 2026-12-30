@@ -4,7 +4,8 @@ Configured through the MCP client's environment (each agent has its own):
   BIFROST_REPO   path of the target repository (required)
   BIFROST_AGENT  agent id, for example `gemini-1` or `claude-1` (required)
   BIFROST_DB     database path (optional; default `core.state_path(repo)`)
-  BIFROST_ADMIN  `1` also exposes `upsert_phase` (only for whoever registers phases)
+  BIFROST_ADMIN  `1` also exposes `upsert_phase` (only for whoever registers phases; never in a
+                 run of the runner)
   BIFROST_CLIENT client name (optional, shown in `agents`), for example `gemini-cli`
   BIFROST_HEARTBEAT_S  seconds between heartbeats (default 20; the old name BIFROST_BATIMENTO_S
                  still works)
@@ -43,7 +44,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import brain, config, core, env, memory, sync
+from bifrost import brain, config, core, env, memory, signals, sync
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
@@ -292,12 +293,16 @@ _ROLE_TOOLS = {
 }
 
 
+def _is_run() -> bool:
+    return any(os.environ.get(f"BIFROST_{x}") for x in ("ONLY_PHASE", "ROLE", "RUN_TOKEN"))
+
+
 def _run_limit() -> tuple[str, str] | None:
     """(phase, role) of the runner's run; None for an ordinary session. Read from the environment,
     which the agent cannot change. An empty value counts as absent."""
     phase = os.environ.get("BIFROST_ONLY_PHASE", "")
     role = os.environ.get("BIFROST_ROLE", "")
-    if not (phase or role or os.environ.get("BIFROST_RUN_TOKEN")):
+    if not _is_run():
         return None
     if not phase or role not in _ROLE_TOOLS:
         raise core.BifrostError(
@@ -486,7 +491,8 @@ def create_server() -> MCPServer:
     _register_memory(server)
     _register_diagnostics(server)
     _register_read(server)
-    if os.environ.get("BIFROST_ADMIN") == "1":
+    # a limited run may write one phase, and not what that phase is judged by: no admin tools
+    if os.environ.get("BIFROST_ADMIN") == "1" and not _is_run():
         _register_admin(server)
     return server
 
@@ -515,6 +521,7 @@ def _register_implementer(server: MCPServer) -> None:
         you are working on)."""
         with _state() as (con, repo, agent):
             where = Path(cwd) if cwd else core.review_cwd(con, Path(repo), agent)
+            core.check_same_repository(repo, where)
             cfg = config.load(repo)
             # the phase of the branch there, not what the caller says
             _within_run("request_review", lambda: core.review_phase(con, where, cfg)["id"])
@@ -813,6 +820,8 @@ def main() -> None:
     ):
         os.environ["BIFROST_LOG_FILE"] = str(default_log_file(Path(repo)))
     log(f"MCP server started (agent {os.environ.get('BIFROST_AGENT', '?')}, repo {repo})")
+    # the client ends its server with a signal: a gate still running must not outlive it
+    signals.stop_commands_first()
     create_server().run("stdio")
 
 

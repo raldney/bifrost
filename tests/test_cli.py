@@ -278,7 +278,8 @@ def test_merge_passes_phase_branch_and_base_to_script_via_env(repo, tmp_path, mo
     assert review.isdigit()
 
 
-def test_mark_merged_records_work_done_outside_the_flow(repo, tmp_path, capsys):
+def test_mark_merged_records_work_done_outside_the_flow(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     db = tmp_path / "s.db"
     assert (
         run(repo, db, "seed", seed_json(tmp_path, [phase("a"), phase("b", blocked_by=["a"])])) == 0
@@ -292,7 +293,8 @@ def test_mark_merged_records_work_done_outside_the_flow(repo, tmp_path, capsys):
     assert core.phase_status(con, "b", T0) == "OPEN"  # unblocked
 
 
-def test_mark_merged_refuses_sha_outside_the_base(repo, tmp_path, capsys):
+def test_mark_merged_refuses_sha_outside_the_base(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     db = tmp_path / "s.db"
     assert run(repo, db, "seed", seed_json(tmp_path, [phase("a")])) == 0
     git(repo, "checkout", "-q", "-b", "loose")
@@ -304,7 +306,8 @@ def test_mark_merged_refuses_sha_outside_the_base(repo, tmp_path, capsys):
     assert core.phase_status(core.open_db(db), "a", T0) == "OPEN"
 
 
-def test_mark_merged_refuses_a_dropped_or_merged_phase(repo, tmp_path, capsys):
+def test_mark_merged_refuses_a_dropped_or_merged_phase(repo, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     db = tmp_path / "s.db"
     assert run(repo, db, "seed", seed_json(tmp_path, [phase("a"), phase("b")])) == 0
     sha = git(repo, "rev-parse", "origin/integ")

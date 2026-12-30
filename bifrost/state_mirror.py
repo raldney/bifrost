@@ -75,7 +75,7 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     with core.transaction(con):
         for order in ("phase", "edge", "review"):
             for d in (x for x in lines if x["t"] == order):
-                d = {k: v for k, v in d.items() if k not in ("t", "slot", "claimed_session")}
+                d = {k: v for k, v in d.items() if k != "t" and k not in _LOCAL}
                 if _insert(
                     con, {"phase": "phases", "edge": "edges", "review": "reviews"}[order], d
                 ):

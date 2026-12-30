@@ -26,7 +26,7 @@ from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from bifrost import core, factory_queue, procs
+from bifrost import core, factory_queue, procs, signals
 from bifrost.config import Config
 from bifrost.factory_config import Factory
 from bifrost.log import log
@@ -36,7 +36,6 @@ GRACE_S = procs.GRACE_S
 TICK_S = 0.2
 LEFTOVER_S = 2.0  # for a server outside the client's process group to end by itself
 _TAIL = 64 * 1024
-_STOPS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 # opens the log, points stdout and stderr at it and becomes the client: the output is on disk
 # while the client runs, and is kept when the run is cut short
 _WRAPPER = (
@@ -107,24 +106,6 @@ def locked(home: Path) -> Generator[None]:
                 "a runner is already active for this repository", code="RUN_ALREADY_ACTIVE"
             ) from e
         yield
-
-
-def _interrupt(signum: int, _frame: FrameType | None) -> None:
-    raise KeyboardInterrupt(signal.Signals(signum).name)
-
-
-@contextlib.contextmanager
-def _signals() -> Generator[None]:
-    """SIGINT, SIGTERM, SIGHUP and SIGQUIT all unwind the runner, so the client's group is
-    stopped. By default the last three would kill the runner and orphan the client. One already
-    ignored stays ignored."""
-    handled = [s for s in _STOPS if signal.getsignal(s) != signal.SIG_IGN]
-    previous = {s: signal.signal(s, _interrupt) for s in handled}
-    try:
-        yield
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
 
 
 def _has_attempts(con: sqlite3.Connection) -> bool:
@@ -243,8 +224,10 @@ class _Watch:
 
 def _environment(runner: _Runner, run: factory_queue.Run, token: str) -> dict[str, str]:
     role = getattr(runner.factory, run.command)
+    # the admin tools write any phase: a run is limited to one
+    inherited = {k: v for k, v in os.environ.items() if k != "BIFROST_ADMIN"}
     return {
-        **os.environ,
+        **inherited,
         "BIFROST_AGENT": run.agent,
         "BIFROST_FAMILY": role.family,
         "BIFROST_ONLY_PHASE": run.phase,
@@ -285,17 +268,6 @@ def _end_leftovers(sessions: list[sqlite3.Row]) -> None:
         if not core._dead(s) and s["pid"] != os.getpid():
             with contextlib.suppress(OSError):
                 os.kill(s["pid"], signal.SIGKILL)
-
-
-@contextlib.contextmanager
-def _held_back() -> Generator[None]:
-    """A signal that arrives meanwhile is delivered afterwards, so it cannot leave the clean-up
-    half done."""
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _STOPS)
-    try:
-        yield
-    finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def _clean_up(runner: _Runner, run: factory_queue.Run, token: str) -> None:
@@ -370,7 +342,7 @@ def _one(runner: _Runner, run: factory_queue.Run) -> Done:
     try:
         result = _launch(runner, run, watch, path)
     finally:
-        with _held_back():
+        with signals.held_back():
             _clean_up(runner, run, token)
             _prune(runner)
     outcome, detail = _judge(runner, run, result, watch, path, before)
@@ -435,7 +407,7 @@ def run(
         GRACE_S if grace_s is None else grace_s,
     )  # fmt: skip
     report = Report()
-    with locked(home), _signals():
+    with locked(home), signals.unwinding():
         if (home / "stop").exists():
             raise core.BifrostError(
                 f"the stop file is there: delete {home / 'stop'} to run again", code="RUN_STOPPED"

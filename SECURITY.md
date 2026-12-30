@@ -12,7 +12,7 @@ agents; it does not stop a hostile process that runs as your user.
 In scope (bifrost tries to prevent or surface these):
 
 - An AI agent writing to the repository outside the scope (`touches`) of its phase.
-- An agent approving or merging its own work, or touching critical files without a human.
+- An agent approving or merging its own work, or merging critical files without a human.
 - Prompt injection through text bifrost hands to agents (`instructions`, durable memory, plan files):
   treat that text as untrusted input to the agent, not as a security control.
 
@@ -34,12 +34,12 @@ Out of scope (bifrost cannot defend against these):
   `.bifrost/state.jsonl`, `.bifrost/memory.jsonl` and the script named by `integration_script`.
 - **Reviewer is not the author** of any round of the phase.
 - **The phase cannot change its own checks:** the review gate, `critical_paths` and the merge checks are read
-  from the base branch.
+  from the base branch of the repository the server was started for, never from another clone.
 - **A limited run stays in its phase and role** (`BIFROST_ONLY_PHASE`, `BIFROST_ROLE`), in the MCP server only:
   an agent with a shell can still call the CLI.
 - **Merges are verified in git**, not taken from the agent's word.
-- **Human OK on critical phases:** approving or merging a critical phase requires an interactive
-  terminal and a `y` answered by the person at the prompt. This stops agents that call the CLI without a
+- **Human OK on critical phases:** merging a critical phase, or recording its merge, requires an interactive
+  terminal and a `y` answered by the person at the prompt. An agent may still approve its review. This stops agents that call the CLI without a
   terminal; it does not stop a same-user process that fakes one.
 - **Owner-only `bifrost merge`:** any phase needs an interactive terminal and a `y` at the prompt
   (`MERGE_NEEDS_OWNER` otherwise), and a legacy integration script gets `BIFROST_MERGE_CONFIRMED`. This blocks naive
