@@ -53,20 +53,21 @@ WIDE_FROM = 80  # below this the project list is a picker (`p`) and statuses sho
 STRIP_FROM = 100  # below this the event strip is hidden; the Events tab stays
 AGE_TICK_SECONDS = 5.0  # relative ages refresh on this tick, from the rows already read
 TOO_SMALL = f"terminal too small (needs {MIN_WIDTH}x{MIN_HEIGHT})"
-TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain", "dash")
+TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain", "dash", "live")
 # Keys that belong to one tab without a write (for the help screen).
 _VIEW_TABS: dict[str, str] = {
     "filter": "queue, docs, brain",
     "clear_filter": "queue, docs, brain",
-    "reload_docs": "docs, brain, dash, agents",
+    "reload_docs": "docs, brain, dash, agents, live",
     "jump_to_queue": "docs",
     "toggle_history": "queue",
     "new_brain_note": "brain",
-    "toggle_brain_scope": "brain, dash",
+    "toggle_brain_scope": "brain, dash, live",
     "cycle_brain_kind": "brain",
     "open_dash": "all tabs",
+    "open_live": "all tabs",
 }
-_RELOAD_TABS = frozenset({"docs", "brain", "dash", "agents"})  # where `r` reads again
+_RELOAD_TABS = frozenset({"docs", "brain", "dash", "agents", "live"})  # where `r` reads again
 DISCONNECTED = "disconnected: the state database cannot be read; retrying"
 
 
@@ -82,6 +83,7 @@ class BifrostApp(WritesMixin):
         Binding("f", "jump_to_queue", "to queue"),
         Binding("h", "toggle_history", "history"),
         Binding("d", "open_dash", "dash"),
+        Binding("l", "open_live", "live"),
         Binding("n", "new_brain_note", "new note"),
         Binding("v", "toggle_brain_scope", "all/proj"),
         Binding("i", "cycle_brain_kind", "kind"),
@@ -200,6 +202,20 @@ class BifrostApp(WritesMixin):
                             )
                             yield Table(id="dash-stats-table", cursor_type="row")
                     yield Table(id="dash-projects-table", cursor_type="row")
+                with (
+                    TabPane(themes.label(self.theme, "live"), id="live"),
+                    Vertical(classes="pane", id="live-pane"),
+                ):
+                    yield Static("", id="live-state", classes="state")
+                    with Vertical(id="live-worktrees"):
+                        yield Static(
+                            "ACTIVE WORKTREES", id="live-wt-heading", classes="heading"
+                        )
+                        yield Table(id="live-wt-table", cursor_type="row")
+                        yield Static("", id="live-wt-detail")
+                    with Vertical(id="live-logs"):
+                        yield Static("LIVE LOG", id="live-log-heading", classes="heading")
+                        yield RichLog(id="live-log-view", wrap=True, markup=False, max_lines=500)
         yield Static(DISCONNECTED, id="link-state")
         yield Static("", id="event-strip")
         yield RichLog(id="action-log", wrap=True, markup=False, max_lines=500)
@@ -372,7 +388,7 @@ class BifrostApp(WritesMixin):
             return self._docs_active() and len(self.screen_stack) == 1
         if action == "reload_docs":
             return self._active_tab() in _RELOAD_TABS and len(self.screen_stack) == 1
-        if action in ("toggle_history", "open_dash"):
+        if action in ("toggle_history", "open_dash", "open_live"):
             return len(self.screen_stack) == 1
         if action not in WRITE_TAB:
             return super().check_action(action, parameters)
@@ -393,6 +409,9 @@ class BifrostApp(WritesMixin):
         elif group == "docs":
             self._docs_loading = False
             self._set_state("docs", f"error: {message}", error=True)
+        elif group == "live":
+            self._live_loading = False
+            self.query_one("#live-state", Static).update(f"error: {message}")
         elif group == "write":
             self._write_failed(message)
         elif group == "side-write":
@@ -412,13 +431,18 @@ class BifrostApp(WritesMixin):
             self._render_dash()
             if self._dash_read is None:
                 self._load_dash()
+        if event.pane.id == "live":
+            self._render_live()
+            self._load_live()
 
     def action_toggle_brain_scope(self) -> None:
-        """`v`: this project or all of them, on the Dash and Brain tabs."""
+        """`v`: this project or all of them (Dash/Brain), or switch log source on Live."""
         if self._dash_active():
             self._toggle_dash_scope()
         elif self._brain_active():
             self._toggle_brain_scope()
+        elif self._live_active():
+            self._cycle_live_source()
 
     def action_reload_docs(self) -> None:
         if self._docs_active() and self.selected is not None:
@@ -429,6 +453,8 @@ class BifrostApp(WritesMixin):
             self._load_dash()
         elif self._active_tab() == "agents":
             self._load_clients()
+        elif self._live_active():
+            self._load_live()
 
     def _relabel(self) -> None:
         name = self.theme

@@ -345,7 +345,7 @@ def test_the_help_screen_lists_the_two_keys_with_their_tab(world: dict[str, Path
     listed = {(key, action, tabs) for key, action, tabs in app.help_rows()}
     assert ("o", "connect a client", "agents") in listed
     assert ("x", "disconnect a client", "agents") in listed
-    assert ("r", "reload", "docs, brain, dash, agents") in listed
+    assert ("r", "reload", "docs, brain, dash, agents, live") in listed
 
 
 # ── N: a project from a task ─────────────────────────────────────────────────────────────────

@@ -22,7 +22,7 @@ from textual.worker import Worker
 from bifrost import connect, core, overview
 from bifrost.brain import index as brain_index
 from bifrost.errors import BifrostError
-from bifrost.tui import actions, clients, load, norse, themes
+from bifrost.tui import actions, activity, clients, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.bridge import Bridge
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, Appearance
@@ -95,6 +95,11 @@ class AppBase(App[None]):
         self._clients: tuple[clients.ClientRow, ...] | None = None  # None: not asked yet
         self._clients_loading = False
         self._clients_seq: int = 0  # the newest check of the clients: an older answer is dropped
+        self._live_snapshot: activity.LiveSnapshot | None = None
+        self._live_loading = False
+        self._live_source: str = "auto"
+        self._live_log_signature: tuple[object, ...] | None = None
+        self._live_selected_phase: str | None = None
         # How the clients' command lines are run and found; tests put fakes here.
         self._client_runner: connect.Runner = clients.quiet_runner
         self._client_lookup: connect.Lookup | None = None

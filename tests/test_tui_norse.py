@@ -33,6 +33,7 @@ def test_each_panel_has_one_elder_futhark_rune():
         "docs": "\u16a8",  # ᚨ ansuz
         "brain": "\u16d7",  # ᛗ mannaz
         "dash": "ᛇ",
+        "live": "\u16b2",  # kaunan
     }
 
 

@@ -15,9 +15,10 @@ from bifrost.tui.bridge import Bridge
 from bifrost.tui.clients_tab import ClientsMixin
 from bifrost.tui.dash_tab import DashMixin
 from bifrost.tui.docs_tab import DocsMixin
+from bifrost.tui.live_tab import LiveTabMixin
 
 
-class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin):
+class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin, LiveTabMixin):
     def _load_projects(self) -> None:
         try:
             projects = overview.discover(self._state_dir, self._project_registry)
@@ -69,6 +70,7 @@ class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin):
         self._reset_brain()
         self._reset_dash()
         self._reset_clients()
+        self._reset_live()
         self._set_link(False)
         self._render_strip(self.size.width)
         self._render_bridge()
@@ -109,6 +111,8 @@ class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin):
         self._render_tabs(load.ALL_TABS)
 
     def _tick_poll(self) -> None:
+        if self._live_active() and self.selected is not None:
+            self._load_live(quiet=True)
         worker = self._poll_worker
         if worker is not None and not worker.is_finished:
             return  # the last read has not come back yet: never two polls at once

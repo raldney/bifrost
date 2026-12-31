@@ -181,6 +181,34 @@ Screen.-narrow #brain-table {
     display: none;
 }
 
+/* The Live tab: active worktrees on top, live log stream below. */
+#live-worktrees {
+    height: auto;
+    max-height: 50%;
+    border-bottom: solid $primary;
+}
+
+#live-wt-table {
+    height: auto;
+    max-height: 8;
+}
+
+#live-wt-detail {
+    height: auto;
+    max-height: 10;
+    padding: 0 1;
+    color: $text-muted;
+}
+
+#live-logs {
+    height: 1fr;
+}
+
+#live-log-view {
+    height: 1fr;
+    padding: 0 1;
+}
+
 Screen.-no-strip #dash-body {
     layout: vertical;
 }

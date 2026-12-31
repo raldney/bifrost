@@ -63,6 +63,9 @@ class TablesMixin(AppBase):
         self._table("#dash-projects-table").add_columns(
             "PROJECT", "PROGRESS", "PEND", "APPR", "BLK", "ON", "EVENT"
         )
+        self._table("#live-wt-table").add_columns(
+            "PHASE", "AGENT", "STATUS", "COMMITS", "DIRTY", "DIFF"
+        )
         self._docs_tree().show_root = False
 
     def _setup_verdict_columns(self) -> None:
