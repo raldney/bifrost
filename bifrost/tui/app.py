@@ -41,7 +41,7 @@ from bifrost.tui import actions, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.base import DATA_KEYS, WRITE_TAB
 from bifrost.tui.bridge import Bridge
-from bifrost.tui.screens import HelpScreen, PhaseScreen
+from bifrost.tui.screens import AgentScreen, HelpScreen, PhaseScreen
 from bifrost.tui.tables import is_header
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, NEUTRAL, NORDIC, Appearance
 from bifrost.tui.widgets import Table
@@ -257,6 +257,7 @@ class BifrostApp(WritesMixin):
             ("", "groups: approved, review, working, ready, blocked; history last", "queue")
         )
         rows.append(("enter", "open the selected phase or review", "queue, reviews"))
+        rows.append(("enter", "open the selected agent's review outcomes", "agents, dash"))
         rows.append(("enter", "show the selected document", "docs"))
         rows.append(("n", "new note for the phase", "phase"))
         rows.append(("o", "show the phase's document", "phase"))
@@ -358,6 +359,22 @@ class BifrostApp(WritesMixin):
     @on(DataTable.RowSelected, "#verdicts-table")
     def _open_verdict_phase(self, event: DataTable.RowSelected) -> None:
         self._open_review_phase("#verdicts-table", event.row_key)
+
+    @on(DataTable.RowSelected, "#agents-table")
+    def _open_session_agent(self, event: DataTable.RowSelected) -> None:
+        row = self._table("#agents-table").get_row(event.row_key)
+        if row:
+            self._open_agent(str(row[0].plain))
+
+    @on(DataTable.RowSelected, "#dash-stats-table")
+    def _open_dash_agent(self, event: DataTable.RowSelected) -> None:
+        if event.row_key.value is not None:
+            self._open_agent(str(event.row_key.value))
+
+    def _open_agent(self, agent: str) -> None:
+        if self.selected is None or not agent:
+            return
+        self.push_screen(AgentScreen(self.selected, agent))
 
     def _open_review_phase(self, selector: str, row_key: RowKey) -> None:
         # Review rows carry their phase in the second column.

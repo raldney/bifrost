@@ -181,6 +181,66 @@ class PhaseScreen(Screen[str | None]):
         self.dismiss(self._phase_id)
 
 
+class AgentScreen(Screen[None]):
+    """Read-only view of one agent's review outcomes (authored and reviewed). `esc` pops it."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "back", "back"),
+        Binding("r", "refresh_now", "refresh"),
+    ]
+
+    def __init__(self, project: overview.Project, agent: str) -> None:
+        super().__init__()
+        self._project = project
+        self._agent = agent
+        self._last_text: str | None = None
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        yield Static(f"agent · {self._agent}", id="agent-detail-title", classes="heading")
+        with VerticalScroll(id="agent-detail-scroll"):
+            yield Static(Text("loading..."), id="agent-detail-text")
+        yield Footer()
+
+    async def on_mount(self) -> None:
+        await self._refresh_once()
+
+    def _host(self) -> App[object]:
+        return cast(App[object], self.app)  # pyright: ignore[reportUnknownMemberType]
+
+    def action_refresh_now(self) -> None:
+        self.run_worker(self._read_and_post, thread=True, group="agent-detail", exclusive=True)
+
+    def _read_and_post(self) -> None:
+        text = self._read()
+        with contextlib.suppress(RuntimeError):
+            self._host().call_from_thread(self._show, text)
+
+    async def _refresh_once(self) -> None:
+        worker = self.run_worker(self._read, thread=True, group="agent-detail", exclusive=True)
+        try:
+            text = await worker.wait()
+        except WorkerCancelled:
+            return
+        self._show(text)
+
+    def _read(self) -> str:
+        try:
+            data = overview.agent_reviews(self._project, self._agent)
+        except (BifrostError, sqlite3.Error) as exc:
+            return f"error: {exc}"
+        return fmt.agent_review_text(data)
+
+    def _show(self, text: str) -> None:
+        if text == self._last_text:
+            return
+        self._last_text = text
+        self.query_one("#agent-detail-text", Static).update(Text(text))
+
+    def action_back(self) -> None:
+        self.dismiss(None)
+
+
 class HelpScreen(ModalScreen[None]):
     """The `?` screen: one row per key, from the app's own bindings (see `BifrostApp.help_rows`),
     so it cannot drift from what the keys do. `?` or `esc` closes it."""

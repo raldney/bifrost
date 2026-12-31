@@ -175,8 +175,66 @@ def _missing_paths(repo: Path, text: str) -> list[str]:
     return missing
 
 
-def prime(con: sqlite3.Connection, repo: Path) -> str:
-    """The context for opening a session: the facts by tag and the queue state."""
+def _format_finding_line(finding: dict[str, Any]) -> str:
+    sev = core.finding_severity(finding)
+    where = f"{finding.get('file', '-')}:{finding.get('line', '-')}"
+    problem = str(finding.get("problem", "")).strip()
+    expected = str(finding.get("expected", "")).strip()
+    tail = f" -> {expected}" if expected else ""
+    return f"  - [{sev}] {where}: {problem}{tail}"
+
+
+def _agent_review_outcomes(con: sqlite3.Connection, agent: str, *, limit: int = 5) -> list[str]:
+    """Recent review outcomes for `agent` (as author and as reviewer), for session priming."""
+    try:
+        summary = core.agent_reviews(con, agent, limit=limit)
+    except sqlite3.Error, core.BifrostError:
+        return []
+    authored: list[dict[str, Any]] = summary["authored"]
+    reviewed: list[dict[str, Any]] = summary["reviewed"]
+    if not authored and not reviewed:
+        return []
+    a_stats = summary["stats"]["authored"]
+    r_stats = summary["stats"]["reviewed"]
+    lines = ["", f"## Review outcomes ({agent})"]
+    if authored:
+        f_counts = a_stats["findings"]
+        lines.append(
+            f"- authored: {a_stats['reviews']} "
+            f"(merged {a_stats['merged']}, approved {a_stats['approved']}, "
+            f"changes_requested {a_stats['changes_requested']}, blocked {a_stats['blocked']}; "
+            f"findings: BLOCKER {f_counts['BLOCKER']}, MAJOR {f_counts['MAJOR']}, "
+            f"MINOR {f_counts['MINOR']})"
+        )
+        for item in authored:
+            unacked = " [unacked]" if not item["acked"] else ""
+            reviewer = f" by {item['reviewer']}" if item["reviewer"] else ""
+            note = f" — {item['notes']}" if item["notes"] else ""
+            lines.append(
+                f"- {item['phase']} review #{item['review']}: {item['verdict']}{reviewer}"
+                f"{unacked}{note}"
+            )
+            for finding in item["findings"][:5]:
+                lines.append(_format_finding_line(finding))
+    if reviewed:
+        lines.append(
+            f"- reviewed: {r_stats['reviews']} "
+            f"(merged {r_stats['merged']}, approved {r_stats['approved']}, "
+            f"changes_requested {r_stats['changes_requested']}, blocked {r_stats['blocked']})"
+        )
+        for item in reviewed[:3]:
+            n_find = len(item["findings"])
+            suffix = f" ({n_find} finding(s))" if n_find else ""
+            lines.append(
+                f"- reviewed {item['phase']} #{item['review']} (by {item['implemented_by']}): "
+                f"{item['verdict']}{suffix}"
+            )
+    return lines
+
+
+def prime(con: sqlite3.Connection, repo: Path, *, agent: str | None = None) -> str:
+    """The context for opening a session: the facts by tag, the queue state and (when `agent` is
+    given) that agent's recent review outcomes."""
     synchronize(con, repo)
     lines = ["# Project memory", ""]
     current: str | None = "\0"
@@ -194,5 +252,7 @@ def prime(con: sqlite3.Connection, repo: Path) -> str:
         lines.append('_No facts stored yet (`bifrost remember "..."`)._')
     st = core.status(con)
     lines += ["", "## Queue", f"- merged: {st['merged']}"]
+    if agent:
+        lines += _agent_review_outcomes(con, agent)
     lines += _recent_journal(repo)
     return "\n".join(lines)

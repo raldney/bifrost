@@ -19,6 +19,7 @@ ESPERADO = {
     "status": (True, None, None, False),
     "agents": (True, None, None, False),
     "list_pending": (True, None, None, False),
+    "review_history": (True, None, None, False),
     "whoami": (True, None, None, False),
     "wait_for": (True, None, None, False),
     "ready_work": (False, False, False, False),  # its news are told once: not repeatable

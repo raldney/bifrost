@@ -151,6 +151,7 @@ class Finding:
     severity: str
     where: str
     problem: str
+    expected: str = ""
 
 
 @dataclass(frozen=True)
@@ -172,6 +173,8 @@ class LastReview:
     summary: str
     findings: tuple[Finding, ...]
     evidence: tuple[str, ...] = ()  # what the gate saw: one line per check run or test removed
+    reviewer: str | None = None
+    notes: str = ""
 
 
 @dataclass(frozen=True)
@@ -195,6 +198,7 @@ class PhaseDetail:
     # what `bifrost status` adds for this phase, one line each: stalled, waiting for an answer,
     # the plan's state, the phase it stacks on, a person as the reviewer
     notes: tuple[str, ...] = ()
+    reviews: tuple[LastReview, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -652,13 +656,14 @@ def _reviewer_sql(con: sqlite3.Connection) -> str:
 
 
 def phase_detail(project: Project, phase_id: str, now: float | None = None) -> PhaseDetail:
-    """One phase for the detail screen: `core.phase_card` (a pure read) plus its last review."""
+    """One phase for the detail screen: `core.phase_card` (a pure read) plus all its reviews."""
     if not project.has_db:
         raise BifrostError(f"{project.name} is not initialized", code="NOT_INITIALIZED")
     con = open_read_only(project.db)
     try:
         card = core.phase_card(con, phase_id, now, config=_config(project))
-        last = _last_review(con, phase_id)
+        reviews = _phase_reviews(con, phase_id)
+        last = reviews[-1] if reviews else None
         plan_path = _plan_path(con, phase_id)
         pr_url, stacked_on = _pr_meta(con, phase_id)
         notes = _status_notes(con, project, phase_id, now)
@@ -670,8 +675,36 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
         instructions=card["instructions"], last_review=last, plan_path=plan_path,
-        pr_url=pr_url, stacked_on=stacked_on, notes=notes,
+        pr_url=pr_url, stacked_on=stacked_on, notes=notes, reviews=reviews,
     )  # fmt: skip
+
+
+def agent_reviews(project: Project, agent: str, *, limit: int = 20) -> dict[str, Any]:
+    """Read-only review outcomes for `agent` (authored and reviewed), for the TUI."""
+    if not project.has_db:
+        raise BifrostError(f"{project.name} is not initialized", code="NOT_INITIALIZED")
+    con = open_read_only(project.db)
+    try:
+        if not _has(con, "reviews", {"id", "phase_id", "implemented_by", "claimed_by", "verdict"}):
+            return {
+                "agent": agent,
+                "stats": {
+                    "authored": {
+                        "reviews": 0, "approved": 0, "merged": 0, "changes_requested": 0,
+                        "blocked": 0, "unacked": 0,
+                        "findings": {"BLOCKER": 0, "MAJOR": 0, "MINOR": 0},
+                    },
+                    "reviewed": {
+                        "reviews": 0, "approved": 0, "merged": 0, "changes_requested": 0,
+                        "blocked": 0,
+                    },
+                },
+                "authored": [],
+                "reviewed": [],
+            }
+        return core.agent_reviews(con, agent, limit=limit)
+    finally:
+        con.close()
 
 
 _STATUS_TABLES = {
@@ -740,22 +773,31 @@ def _pr_meta(con: sqlite3.Connection, phase_id: str) -> tuple[str | None, str | 
     )
 
 
-def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
+def _phase_reviews(con: sqlite3.Connection, phase_id: str) -> tuple[LastReview, ...]:
     if not _has(con, "reviews", _DETAIL_REVIEW_COLUMNS):
-        return None
-    evidence = "evidence" if _has(con, "reviews", {"evidence"}) else "NULL AS evidence"
-    r = con.execute(
-        f"SELECT id, verdict, implemented_by, summary, findings, {evidence} FROM reviews"
-        " WHERE phase_id=? ORDER BY id DESC LIMIT 1",
+        return ()
+    cols = _columns(con, "reviews")
+    evidence = "r.evidence" if "evidence" in cols else "NULL AS evidence"
+    notes = "r.notes" if "notes" in cols else "NULL AS notes"
+    reviewer = _reviewer_sql(con) if "claimed_by" in cols else "NULL AS reviewer"
+    rows = con.execute(
+        f"SELECT r.id, r.verdict, r.implemented_by, r.summary, r.findings, {evidence},"
+        f" {notes}, {reviewer} FROM reviews r WHERE r.phase_id=? ORDER BY r.id",
         (phase_id,),
-    ).fetchone()
-    if r is None:
-        return None
-    return LastReview(
-        review=r["id"], verdict=r["verdict"], implemented_by=r["implemented_by"],
-        summary=str(r["summary"] or ""), findings=_findings(r["findings"]),
-        evidence=_evidence(r["evidence"]),
-    )  # fmt: skip
+    ).fetchall()
+    return tuple(
+        LastReview(
+            review=r["id"],
+            verdict=r["verdict"],
+            implemented_by=r["implemented_by"],
+            summary=str(r["summary"] or ""),
+            findings=_findings(r["findings"]),
+            evidence=_evidence(r["evidence"]),
+            reviewer=r["reviewer"],
+            notes=str(r["notes"] or ""),
+        )
+        for r in rows
+    )
 
 
 def _evidence(raw: str | None) -> tuple[str, ...]:
@@ -786,6 +828,7 @@ def _findings(raw: str | None) -> tuple[Finding, ...]:
             severity=core.finding_severity(a),
             where=f"{a.get('file', '-')}:{a.get('line', '-')}",
             problem=str(a.get("problem", "")),
+            expected=str(a.get("expected", "")),
         )
         for a in decoded
         if _is_table(a)

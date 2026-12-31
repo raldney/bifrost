@@ -48,13 +48,17 @@ from bifrost import brain, config, core, env, memory, plans, requests, signals, 
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
-Implementer: ready_work -> start_phase (returns worktree, branch and the `touches` scope) ->
-work only inside the scope -> commit -> request_review (summary + tests) -> inbox until the
-verdict arrives -> ack.
+Implementer: prime -> ready_work -> start_phase (returns worktree, branch, `touches` scope and
+any `prior_reviews`) -> work only inside the scope -> commit -> request_review (summary + tests)
+-> inbox until the verdict arrives -> ack.
 Waiting for your plan's verdict or for the owner's answer: wait_for("queue"); the verdict
 arrives as `plan_approved` or `fix_plan`, the answer as `read_answer`.
-Reviewer: list_pending -> claim_review -> submit_review. A `review_plan` item in ready_work
-is another agent's plan waiting for your verdict: read it in plans_status, then review_plan.
+Reviewer: list_pending (includes `prior_reviews` on subsequent rounds) -> claim_review ->
+submit_review. A `review_plan` item in ready_work is another agent's plan waiting for your
+verdict: read it in plans_status, then review_plan.
+Review outcomes: call review_history(phase_id=...) for every verdict/finding on a task, or
+review_history() with no phase_id for your own review outcomes and stats (also summarized in
+prime).
 No agent merges: the project owner merges and bifrost verifies it in git.
 journal: record a non-obvious trade-off, rejected alternative or pitfall in the private diary
 (never what `git log` already says); recall: search it before deciding again."""
@@ -567,6 +571,16 @@ def _register_implementer(server: MCPServer) -> None:
         with _state() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
 
+    @server.tool(annotations=_READ_ONLY)
+    def review_history(phase_id: str | None = None, limit: int = 10) -> dict[str, Any]:
+        """Review outcomes (verdicts, reviewer notes, structured findings and ack state).
+        Pass `phase_id` to inspect every review round of a task; omit `phase_id` to see your own
+        review outcomes (stats, verdicts on your work and reviews you decided)."""
+        with _state() as (con, _repo, agent):
+            if phase_id is not None:
+                return {"phase": phase_id, "reviews": core.phase_reviews(con, phase_id)}
+            return core.agent_reviews(con, agent, limit=max(1, min(limit, 50)))
+
 
 def _register_diagnostics(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
@@ -615,8 +629,8 @@ def _register_read(server: MCPServer) -> None:
 
     @server.prompt(name="prime", description="The project memory and the queue state.")
     def prime_prompt() -> str:
-        with _state() as (con, repo, _agent):
-            return memory.prime(con, repo)
+        with _state() as (con, repo, agent):
+            return memory.prime(con, repo, agent=agent)
 
     @server.resource("bifrost://status", mime_type="application/json")
     def status_resource() -> str:
@@ -670,7 +684,10 @@ def _attribution(con: Connection, repo: Path, agent: str) -> tuple[str, str]:
 
 
 def _hit_dict(hit: Any) -> dict[str, Any]:
-    return {**dataclasses.asdict(hit), "tags": list(hit.tags)}
+    raw = dataclasses.asdict(hit)
+    raw.pop("phase", None)
+    raw.pop("branch", None)
+    return {**raw, "tags": list(hit.tags)}
 
 
 def _register_requests(server: MCPServer) -> None:
@@ -751,9 +768,10 @@ def _register_memory(server: MCPServer) -> None:
 
     @server.tool(annotations=_RENEWS)
     def prime() -> str:
-        """The project memory and the queue state: read it when opening a session."""
-        with _state() as (con, repo, _agent):
-            return memory.prime(con, repo)
+        """The project memory, queue state and your recent review outcomes: read when opening a
+        session."""
+        with _state() as (con, repo, agent):
+            return memory.prime(con, repo, agent=agent)
 
     @server.tool(annotations=_WRITES)
     def journal(

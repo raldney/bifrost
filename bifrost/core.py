@@ -1053,6 +1053,9 @@ def start_phase(
     }
     if handover is not None:
         output["handover"] = handover
+    prior = _prior_reviews(con, phase_id)
+    if prior:
+        output["prior_reviews"] = prior
     if parent is not None:
         output["stacked_on"] = parent["id"]
         output["stacked_branch"] = parent["branch"]
@@ -1731,6 +1734,10 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
             return {"compare_with": base}
         return {"compare_with": parent["branch"], "stacked_on": parent["id"]}
 
+    def prior_extra(phase_id: str, review_id: int) -> dict[str, Any]:
+        prior = _prior_reviews(con, phase_id, exclude_review_id=review_id)
+        return {"prior_reviews": prior} if prior else {}
+
     return [
         {"review": r["id"], "phase": r["phase_id"], "title": r["title"],
          "implemented_by": r["implemented_by"], "branch": r["branch"],
@@ -1738,7 +1745,8 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
          "criticality": _criticality(r["criticality"]),
          "evidence": _stored_evidence(r), "reviewer": modes[r["phase_id"]],
-         **comparison(r["phase_id"], r["base_branch"])}
+         **comparison(r["phase_id"], r["base_branch"]),
+         **prior_extra(r["phase_id"], r["id"])}
         for r in lines
     ]  # fmt: skip
 
@@ -2298,6 +2306,110 @@ def blocking(
     return {"phases": phases, "paths": paths}
 
 
+def _review_outcome(r: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "review": r["id"],
+        "phase": r["phase_id"],
+        "implemented_by": r["implemented_by"],
+        "reviewer": r["claimed_by"],
+        "status": r["status"],
+        "verdict": r["verdict"],
+        "summary": r["summary"] or "",
+        "notes": r["notes"] or "",
+        "findings": _read_findings(r["findings"]),
+        "acked": bool(r["acked"]),
+        "created_at": r["created_at"],
+    }
+
+
+def _prior_reviews(
+    con: sqlite3.Connection, phase_id: str, *, exclude_review_id: int | None = None
+) -> list[dict[str, Any]]:
+    """Decided, non-superseded reviews of `phase_id` (oldest first), for task continuity."""
+    clauses = ["phase_id=?", "verdict IS NOT NULL", "verdict<>'superseded'"]
+    args: list[Any] = [phase_id]
+    if exclude_review_id is not None:
+        clauses.append("id<>?")
+        args.append(exclude_review_id)
+    rows = con.execute(
+        f"SELECT * FROM reviews WHERE {' AND '.join(clauses)} ORDER BY id", args
+    ).fetchall()
+    return [
+        {
+            "review": r["id"],
+            "implemented_by": r["implemented_by"],
+            "reviewer": r["claimed_by"],
+            "verdict": r["verdict"],
+            "summary": r["summary"] or "",
+            "notes": r["notes"] or "",
+            "findings": _read_findings(r["findings"]),
+        }
+        for r in rows
+    ]
+
+
+def phase_reviews(con: sqlite3.Connection, phase_id: str) -> list[dict[str, Any]]:
+    """Every review round of `phase_id` (oldest first), with verdict, notes and findings."""
+    _phase(con, phase_id)
+    rows = con.execute("SELECT * FROM reviews WHERE phase_id=? ORDER BY id", (phase_id,)).fetchall()
+    return [_review_outcome(r) for r in rows]
+
+
+def _agent_review_stats(
+    authored: list[sqlite3.Row], reviewed: list[sqlite3.Row]
+) -> dict[str, Any]:
+    findings_count = {"BLOCKER": 0, "MAJOR": 0, "MINOR": 0}
+    for r in authored:
+        for finding in _read_findings(r["findings"]):
+            sev = finding_severity(finding)
+            findings_count[sev] = findings_count.get(sev, 0) + 1
+    return {
+        "authored": {
+            "reviews": len(authored),
+            "approved": sum(1 for r in authored if r["verdict"] == "approved"),
+            "merged": sum(1 for r in authored if r["verdict"] == "merged"),
+            "changes_requested": sum(1 for r in authored if r["verdict"] == "changes_requested"),
+            "blocked": sum(1 for r in authored if r["verdict"] == "blocked"),
+            "unacked": sum(1 for r in authored if not r["acked"]),
+            "findings": findings_count,
+        },
+        "reviewed": {
+            "reviews": len(reviewed),
+            "approved": sum(1 for r in reviewed if r["verdict"] == "approved"),
+            "merged": sum(1 for r in reviewed if r["verdict"] == "merged"),
+            "changes_requested": sum(1 for r in reviewed if r["verdict"] == "changes_requested"),
+            "blocked": sum(1 for r in reviewed if r["verdict"] == "blocked"),
+        },
+    }
+
+
+def agent_reviews(
+    con: sqlite3.Connection, agent: str, *, limit: int = 20
+) -> dict[str, Any]:
+    """Review outcomes involving `agent`: verdicts on phases it authored/holds and reviews it
+    decided as reviewer, newest first."""
+    authored_all = con.execute(
+        "SELECT r.* FROM reviews r LEFT JOIN phases p ON p.id = r.phase_id"
+        " WHERE (r.implemented_by=? OR p.claimed_by=?)"
+        " AND r.verdict IS NOT NULL AND r.verdict<>'superseded'"
+        " ORDER BY r.id DESC",
+        (agent, agent),
+    ).fetchall()
+    reviewed_all = con.execute(
+        "SELECT * FROM reviews WHERE claimed_by=?"
+        " AND verdict IS NOT NULL AND verdict<>'superseded'"
+        " ORDER BY id DESC",
+        (agent,),
+    ).fetchall()
+    cap = max(1, limit)
+    return {
+        "agent": agent,
+        "stats": _agent_review_stats(authored_all, reviewed_all),
+        "authored": [_review_outcome(r) for r in authored_all[:cap]],
+        "reviewed": [_review_outcome(r) for r in reviewed_all[:cap]],
+    }
+
+
 def phase_card(
     con: sqlite3.Connection,
     phase_id: str,
@@ -2305,11 +2417,13 @@ def phase_card(
     *,
     config: Config | None = None,
 ) -> dict[str, Any]:
-    """A phase's card (pure read): what was registered, the derived status and the dependencies
-    still open. A phase that does not exist is refused like in any other operation. `config` is
-    the repository's: without it the status ignores `returned_expiry_minutes`."""
+    """A phase's card (pure read): what was registered, the derived status, dependencies still
+    open and every review outcome the phase has gone through. A phase that does not exist is
+    refused like in any other operation. `config` is the repository's: without it the status
+    ignores `returned_expiry_minutes`."""
     now = _now(now)
     f = _phase(con, phase_id)
+    reviews = phase_reviews(con, phase_id)
     return {
         "id": f["id"], "plan": f["plan"], "phase": f["phase"], "title": f["title"],
         "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
@@ -2317,6 +2431,8 @@ def phase_card(
         "critical": bool(f["critical"]), "agent": f["claimed_by"],
         "status": phase_status(con, phase_id, now, config=config),
         "blocked_by": _pending_blockers(con, phase_id, now),
+        "reviews": reviews,
+        "last_review": reviews[-1] if reviews else None,
     }  # fmt: skip
 
 

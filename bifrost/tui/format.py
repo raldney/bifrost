@@ -9,6 +9,7 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any, cast
 
 from bifrost.overview import Doc, Event, Finding, PhaseDetail, QueueFacts, QueueItem, Stamp
 from bifrost.tui import themes
@@ -315,16 +316,122 @@ def _review_lines(detail: PhaseDetail) -> list[str]:
     if last is None:
         return ["last review: none"]
     counts = count_findings(last.findings)
+    reviewer = f" (reviewed by {last.reviewer})" if last.reviewer else ""
     lines = [
-        f"last review: #{last.review} by {last.implemented_by}",
+        f"last review: #{last.review} by {last.implemented_by}{reviewer}",
         f"verdict: {last.verdict or 'waiting'}",
         f"summary: {last.summary}",
-        "findings: " + " · ".join(f"{s} {counts[s]}" for s in SEVERITIES),
     ]
-    lines += [f"  {f.severity} {f.where} {f.problem}" for f in last.findings]
+    if last.notes:
+        lines.append(f"notes: {last.notes}")
+    lines.append("findings: " + " · ".join(f"{s} {counts[s]}" for s in SEVERITIES))
+    for f in last.findings:
+        tail = f" -> {f.expected}" if f.expected else ""
+        lines.append(f"  {f.severity} {f.where} {f.problem}{tail}")
     if last.evidence:
         lines += ["evidence:", *(f"  {line}" for line in last.evidence)]
+    previous = [r for r in detail.reviews if r.review != last.review]
+    if previous:
+        lines += ["", f"previous reviews ({len(previous)}):"]
+        for rev in reversed(previous):
+            who = f" -> {rev.reviewer}" if rev.reviewer else ""
+            verdict = rev.verdict or "waiting"
+            lines.append(f"  #{rev.review} {rev.implemented_by}{who}: {verdict}")
+            if rev.notes:
+                lines.append(f"    notes: {rev.notes}")
+            for f in rev.findings:
+                tail = f" -> {f.expected}" if f.expected else ""
+                lines.append(f"    {f.severity} {f.where} {f.problem}{tail}")
     return lines
+
+
+def _dict_of(value: object) -> dict[str, Any]:
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _list_of_dicts(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [
+        cast(dict[str, Any], item)
+        for item in cast(list[object], value)
+        if isinstance(item, dict)
+    ]
+
+
+def _authored_review_lines(authored: list[dict[str, Any]]) -> list[str]:
+    if not authored:
+        return ["  (none yet)"]
+    lines = [""]
+    for item in authored:
+        unacked = " [unacked]" if not item.get("acked", True) else ""
+        reviewer = f" by {item['reviewer']}" if item.get("reviewer") else ""
+        lines.append(
+            f"  #{item.get('review')} {item.get('phase')}: {item.get('verdict')}{reviewer}{unacked}"
+        )
+        if item.get("notes"):
+            lines.append(f"    notes: {item['notes']}")
+        lines.extend(_raw_finding_lines(_list_of_dicts(item.get("findings"))))
+    return lines
+
+
+def _raw_finding_lines(findings: list[dict[str, Any]]) -> list[str]:
+    out: list[str] = []
+    for finding in findings:
+        sev = finding.get("severity", "MAJOR")
+        where = f"{finding.get('file', '-')}:{finding.get('line', '-')}"
+        prob = finding.get("problem", "")
+        exp = finding.get("expected", "")
+        tail = f" -> {exp}" if exp else ""
+        out.append(f"    {sev} {where} {prob}{tail}")
+    return out
+
+
+def _decided_review_lines(reviewed: list[dict[str, Any]]) -> list[str]:
+    if not reviewed:
+        return ["  (none yet)"]
+    lines = [""]
+    for item in reviewed:
+        n_f = len(_list_of_dicts(item.get("findings")))
+        suffix = f" ({n_f} finding(s))" if n_f else ""
+        lines.append(
+            f"  #{item.get('review')} {item.get('phase')} (by {item.get('implemented_by')}): "
+            f"{item.get('verdict')}{suffix}"
+        )
+        if item.get("notes"):
+            lines.append(f"    notes: {item['notes']}")
+    return lines
+
+
+def agent_review_text(data: Mapping[str, Any]) -> str:
+    """Plain-text report of one agent's review outcomes (authored and reviewed) for AgentScreen."""
+    agent = str(data.get("agent", ""))
+    stats = _dict_of(data.get("stats"))
+    authored_stats = _dict_of(stats.get("authored"))
+    reviewed_stats = _dict_of(stats.get("reviewed"))
+    f_counts = _dict_of(authored_stats.get("findings"))
+    lines = [
+        f"agent: {agent}",
+        "",
+        "authored reviews:",
+        f"  total: {authored_stats.get('reviews', 0)}    "
+        f"merged: {authored_stats.get('merged', 0)}    "
+        f"approved: {authored_stats.get('approved', 0)}    "
+        f"changes_requested: {authored_stats.get('changes_requested', 0)}    "
+        f"blocked: {authored_stats.get('blocked', 0)}    "
+        f"unacked: {authored_stats.get('unacked', 0)}",
+        "  findings: " + " · ".join(f"{s} {f_counts.get(s, 0)}" for s in SEVERITIES),
+        *_authored_review_lines(_list_of_dicts(data.get("authored"))),
+        "",
+        "reviews decided (as reviewer):",
+        f"  total: {reviewed_stats.get('reviews', 0)}    "
+        f"merged: {reviewed_stats.get('merged', 0)}    "
+        f"approved: {reviewed_stats.get('approved', 0)}    "
+        f"changes_requested: {reviewed_stats.get('changes_requested', 0)}    "
+        f"blocked: {reviewed_stats.get('blocked', 0)}",
+        *_decided_review_lines(_list_of_dicts(data.get("reviewed"))),
+    ]
+    return "\n".join(lines)
 
 
 def _yes_no(flag: bool) -> str:
