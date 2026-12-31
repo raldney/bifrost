@@ -19,6 +19,18 @@ ALIASES = {
     "dono": "owner",
     "critica": "critical",
     "plano": "plan_file",
+    "implementer": "implementers",
+    "implementador": "implementers",
+    "implementadores": "implementers",
+    "assignee": "implementers",
+    "assignees": "implementers",
+    "reviewer": "reviewers",
+    "revisor": "reviewers",
+    "revisores": "reviewers",
+    "validator": "reviewers",
+    "validators": "reviewers",
+    "validador": "reviewers",
+    "validadores": "reviewers",
 }
 
 

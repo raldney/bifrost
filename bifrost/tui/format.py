@@ -299,6 +299,14 @@ def detail_text(detail: PhaseDetail, *, ascii_only: bool) -> str:
         lines.append(f"pr: {detail.pr_url}")
     lines += [
         f"agent: {detail.agent or 'none'}",
+    ]
+    if detail.implementers:
+        multi = " (multi-agent)" if len(detail.implementers) > 1 else ""
+        lines.append(f"implementers: {', '.join(detail.implementers)}{multi}")
+    if detail.reviewers:
+        multi = " (multi-agent)" if len(detail.reviewers) > 1 else ""
+        lines.append(f"reviewers: {', '.join(detail.reviewers)}{multi}")
+    lines += [
         f"touches: {_join(detail.touches)}",
         f"blocked by: {_join(detail.blocked_by)}",
         *detail.notes,

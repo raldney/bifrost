@@ -25,7 +25,7 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 from bifrost import gitproof, policy, procs
@@ -238,6 +238,8 @@ def _migrate(con: sqlite3.Connection) -> None:
         ("pr_url", "TEXT"),
         ("pr_sha", "TEXT"),
         ("slot", "INTEGER"),
+        ("implementers", "TEXT NOT NULL DEFAULT '[]'"),
+        ("reviewers", "TEXT NOT NULL DEFAULT '[]'"),
     ):
         if name not in columns:
             con.execute(f"ALTER TABLE phases ADD COLUMN {name} {ddl}")
@@ -465,13 +467,19 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     stack_on: str | None = None,
     plan_review: bool = False,
     review: str = "agent",
+    implementers: Iterable[str] = (),
+    reviewers: Iterable[str] = (),
 ) -> None:
     """Registers or updates a phase and its dependencies (`blocked_by`). The state (started,
     merged, claim) is never touched by an upsert. Cycles are refused. `checks` are the phase's
     own commands, run by `request_review` like `[review_gate].verify`. `stack_on` names the one
     dependency this phase may start from once it is APPROVED, before its merge; `plan_review`
-    asks for an approved plan before any code review; `review` says who reviews the code."""
+    asks for an approved plan before any code review; `review` says who reviews the code;
+    `implementers` and `reviewers` name the agent(s)/families responsible for implementing and
+    validating the phase."""
     blocked_by = list(dict.fromkeys([*blocked_by, *([stack_on] if stack_on else [])]))
+    impl_list = list(dict.fromkeys(x.strip() for x in implementers if str(x).strip()))
+    rev_list = list(dict.fromkeys(x.strip() for x in reviewers if str(x).strip()))
     try:
         checks = command_list("checks", checks)
     except ValueError as e:
@@ -495,8 +503,8 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
                                    critical, lane, touches, branch, base_branch, checks,
-                                   stacked_on, plan_review, review_mode)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                                   stacked_on, plan_review, review_mode, implementers, reviewers)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
@@ -505,10 +513,11 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
                  base_branch=excluded.base_branch,
                  stacked_on=CASE WHEN phases.started=1
                    THEN phases.stacked_on ELSE excluded.stacked_on END,
-                 plan_review=excluded.plan_review, review_mode=excluded.review_mode""",
+                 plan_review=excluded.plan_review, review_mode=excluded.review_mode,
+                 implementers=excluded.implementers, reviewers=excluded.reviewers""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
              json.dumps(sorted(touches)), branch, base_branch, json.dumps(checks),
-             stack_on, int(plan_review), review),
+             stack_on, int(plan_review), review, json.dumps(impl_list), json.dumps(rev_list)),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
         con.executemany(
@@ -822,6 +831,46 @@ def _limit_candidates(
     return queue, deferred
 
 
+def _phase_agents(f: sqlite3.Row, column: str) -> list[str]:
+    """Assigned agent/family list on a phase row (`implementers` or `reviewers`), tolerating
+    older read-only databases that do not have the column."""
+    raw = _get(f, column)
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(items, list):
+        return []
+    return [x for x in cast(list[object], items) if isinstance(x, str) and x.strip()]
+
+
+def agent_matches_assignment(
+    con: sqlite3.Connection,
+    agent: str,
+    assigned: Sequence[str],
+    *,
+    session: str | None = None,
+) -> bool:
+    """True when `assigned` is empty (anyone allowed) or `agent` matches any entry by exact id,
+    resolved model family (e.g. `claude`, `gemini`), or `owner`/`human`."""
+    if not assigned:
+        return True
+    wanted = {x.strip().lower() for x in assigned if x.strip()}
+    if not wanted:
+        return True
+    if agent.lower() in wanted:
+        return True
+    if agent == OWNER and "human" in wanted:
+        return True
+    family = _family_of(con, agent, session)
+    if family and family.lower() in wanted:
+        return True
+    base = agent_family(agent)
+    return bool(base and base.lower() in wanted)
+
+
 def ready_work(
     con: sqlite3.Connection,
     agent: str,
@@ -859,6 +908,14 @@ def ready_work(
         elif st == "IN_PROGRESS" and f["claimed_by"] == agent:
             p1 += _plan_work(con, f, cfg)
         elif st in ("OPEN", "ABANDONED"):
+            assigned_impl = _phase_agents(f, "implementers")
+            if assigned_impl and not agent_matches_assignment(
+                con, agent, assigned_impl, session=session
+            ):
+                waiting.append(
+                    {"phase": f["id"], "reason": f"assigned to {', '.join(assigned_impl)}"}
+                )
+                continue
             reason = _ineligible_reason(board, f, limit, cfg.shared_paths)
             if reason is not None:
                 waiting.append({"phase": f["id"], "reason": reason})
@@ -998,6 +1055,16 @@ def start_phase(  # noqa: PLR0913 -- optional keyword flags for tests, session a
             raise BifrostError(
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
+            )
+        assigned_impl = _phase_agents(f, "implementers")
+        if (
+            assigned_impl
+            and not ignore_agent_limit
+            and not agent_matches_assignment(con, agent, assigned_impl, session=session)
+        ):
+            raise BifrostError(
+                f"phase '{phase_id}' is assigned to {', '.join(assigned_impl)}, not {agent}",
+                code="PHASE_ASSIGNED_TO_OTHER",
             )
         reason = _ineligible_reason(
             _board(con, now, cfg),
@@ -1811,6 +1878,17 @@ def _reviewer_refusal(
         authors.append((f["claimed_by"], _family_of(con, f["claimed_by"], f["claimed_session"])))
     if any(agent == name for name, _ in authors):
         return BifrostError("the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR")
+    assigned_revs = _phase_agents(f, "reviewers")
+    if (
+        assigned_revs
+        and agent != OWNER
+        and not agent_matches_assignment(con, agent, assigned_revs, session=session)
+    ):
+        return BifrostError(
+            f"phase '{phase_id}' is assigned for validation to {', '.join(assigned_revs)}, "
+            f"not {agent}",
+            code="REVIEWER_NOT_ASSIGNED",
+        )
     if not _cfg(config).review_other_family or agent == OWNER:
         return None
     mine = _family_of(con, agent, session)
@@ -2382,6 +2460,14 @@ def _status_extras(
         extras["plan"] = plan_state(con, f["id"]) or "missing"
     if _get(f, "review_mode", "agent") != "agent":
         extras["review"] = f["review_mode"]
+    impls = _phase_agents(f, "implementers")
+    revs = _phase_agents(f, "reviewers")
+    if impls:
+        extras["implementers"] = impls
+        if len(impls) > 1:
+            extras["multi_agent"] = True
+    if revs:
+        extras["reviewers"] = revs
     parent = live_parent(con, f)
     if parent is not None:
         extras["stacked_on"] = parent["id"]
@@ -2454,6 +2540,14 @@ def _start_phase_context(
     lessons = _relevant_lessons(con, repo, f)
     if lessons:
         extra["relevant_lessons"] = lessons
+    impls = _phase_agents(f, "implementers")
+    revs = _phase_agents(f, "reviewers")
+    if impls:
+        extra["implementers"] = impls
+        if len(impls) > 1:
+            extra["multi_agent"] = True
+    if revs:
+        extra["reviewers"] = revs
     return extra
 
 
@@ -2632,11 +2726,14 @@ def phase_card(
     f = _phase(con, phase_id)
     compact_reviews = phase_reviews(con, phase_id, compact=True)
     last_row = _last_review(con, phase_id)
+    impls = _phase_agents(f, "implementers")
+    revs = _phase_agents(f, "reviewers")
     return {
         "id": f["id"], "plan": f["plan"], "phase": f["phase"], "title": f["title"],
         "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
         "lane": f["lane"], "touches": json.loads(f["touches"]), "priority": f["priority"],
         "critical": bool(f["critical"]), "agent": f["claimed_by"],
+        "implementers": impls, "reviewers": revs, "multi_agent": len(impls) > 1,
         "status": phase_status(con, phase_id, now, config=config),
         "blocked_by": _pending_blockers(con, phase_id, now),
         "reviews": compact_reviews,
@@ -2943,7 +3040,7 @@ def export_jsonl(
 _SEED_FIELDS = frozenset(
     {"id", "plan", "phase", "slug", "title", "instructions", "base_branch", "branch", "plan_path",
      "priority", "critical", "lane", "touches", "blocked_by", "merged_sha", "checks",
-     "stack_on", "plan_review", "review",
+     "stack_on", "plan_review", "review", "implementers", "reviewers",
     }
 )  # fmt: skip
 

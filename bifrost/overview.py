@@ -89,6 +89,8 @@ class QueueItem:
     branch: str
     pr_url: str | None = None
     stacked_on: str | None = None
+    implementers: tuple[str, ...] = ()
+    reviewers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -199,6 +201,8 @@ class PhaseDetail:
     # the plan's state, the phase it stacks on, a person as the reviewer
     notes: tuple[str, ...] = ()
     reviews: tuple[LastReview, ...] = ()
+    implementers: tuple[str, ...] = ()
+    reviewers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -374,6 +378,8 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
         cols = _columns(con, "phases")
         has_pr = "pr_url" in cols
         has_stack = "stacked_on" in cols
+        has_impl = "implementers" in cols
+        has_rev = "reviewers" in cols
         return [
             QueueItem(
                 id=row["id"], title=row["title"], priority=row["priority"], lane=row["lane"],
@@ -382,6 +388,8 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
                 branch=row["branch"],
                 pr_url=row["pr_url"] if has_pr else None,
                 stacked_on=row["stacked_on"] if has_stack else None,
+                implementers=tuple(json.loads(row["implementers"] or "[]")) if has_impl else (),
+                reviewers=tuple(json.loads(row["reviewers"] or "[]")) if has_rev else (),
             )
             for row in rows
         ]  # fmt: skip
@@ -676,6 +684,8 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
         instructions=card["instructions"], last_review=last, plan_path=plan_path,
         pr_url=pr_url, stacked_on=stacked_on, notes=notes, reviews=reviews,
+        implementers=tuple(card.get("implementers", ())),
+        reviewers=tuple(card.get("reviewers", ())),
     )  # fmt: skip
 
 

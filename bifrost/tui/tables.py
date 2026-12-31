@@ -45,6 +45,22 @@ def is_header(row_key: str) -> bool:
     return row_key.startswith(GROUP_KEY_PREFIX)
 
 
+def _agent_cell(item: overview.QueueItem, *, ascii_only: bool) -> str:
+    """Queue AGENT column: active holder (plus co-owner hint when multi-agent), or the planned
+    `implementers -> reviewers` assignment when unassigned, or `-`."""
+    arrow = "->" if ascii_only else "→"
+    if item.agent:
+        if len(item.implementers) > 1:
+            return f"{item.agent} (+{len(item.implementers) - 1})"
+        return item.agent
+    if item.implementers or item.reviewers:
+        impl = "+".join(item.implementers) if item.implementers else "*"
+        if item.reviewers:
+            return f"{impl} {arrow} {'+'.join(item.reviewers)}"
+        return impl
+    return "-"
+
+
 class TablesMixin(AppBase):
     def _setup_tables(self) -> None:
         self._table("#queue-table").add_columns("ID", "PHASE", "LANE", "STATUS", "AGENT")
@@ -126,12 +142,13 @@ class TablesMixin(AppBase):
                     if item.stacked_on and item.status not in ("MERGED", "DROPPED"):
                         arrow = "<-" if ascii_only else "↳"
                         title = f"{title} {arrow} {item.stacked_on}"
+                    agent_cell = _agent_cell(item, ascii_only=ascii_only)
                     table.add_row(
                         Text(item.id),
                         Text(fmt.clip(title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
                         Text(item.lane or "-"),
                         Text(status),
-                        Text(item.agent or "-"),
+                        Text(agent_cell),
                         key=item.id,
                     )
         if fresh and shown:

@@ -27,7 +27,7 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from bifrost import core, frontmatter
 from bifrost.config import Config, command_list
@@ -43,7 +43,7 @@ _LEGACY_MARKERS = (
 FIELDS = {
     "id", "title", "lane", "priority", "depends_on", "touches", "branch", "critical", "plan_file",
     "absorbs", "kind", "status", "owner", "area", "created_at", "updated_at", "plan", "checks",
-    "stack_on", "plan_review", "review",
+    "stack_on", "plan_review", "review", "implementers", "reviewers",
 }  # fmt: skip
 REQUIRED = {"id", "title"}
 
@@ -82,6 +82,8 @@ class Unit:
     stack_on: str | None = None  # the dependency this unit starts from once it is APPROVED
     plan_review: bool = False  # an approved plan before any code review
     review: str = "agent"  # who reviews the code: "agent" or "human"
+    implementers: tuple[str, ...] = ()  # responsible agent(s)/families for implementing
+    reviewers: tuple[str, ...] = ()  # responsible agent(s)/families for validating/reviewing
 
     @property
     def phase(self) -> str:
@@ -102,15 +104,34 @@ def _checks(name: str, meta: dict[str, Any]) -> tuple[str, ...]:
         raise core.BifrostError(f"{name}: {e}", code="INVALID_CHECKS") from e
 
 
+def _agent_list(name: str, field: str, raw: object) -> tuple[str, ...]:
+    """Accept a single agent/family string or a list of strings; dedup preserving order."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        items: list[str] = [raw]
+    elif isinstance(raw, list):
+        raw_list = cast(list[object], raw)
+        if not all(isinstance(x, str) for x in raw_list):
+            raise core.BifrostError(
+                f"{name}: {field} must be a string or a list of agent/family names"
+            )
+        items = [cast(str, x) for x in raw_list]
+    else:
+        raise core.BifrostError(f"{name}: {field} must be a string or a list of agent/family names")
+    cleaned = [x.strip() for x in items if x.strip()]
+    return tuple(dict.fromkeys(cleaned))
+
+
 def _check_types(name: str, meta: dict[str, Any]) -> None:
-    """`checks`, `plan_review` and `stack_on` in the type the queue stores. Built without this,
-    `checks = "true"` became four commands (one per letter) and `plan_review = "false"` asked
-    for a plan."""
+    """`checks`, `plan_review`, `stack_on`, `implementers` and `reviewers` in the expected types."""
     _checks(name, meta)
     if not isinstance(meta.get("plan_review", False), bool):
         raise core.BifrostError(f"{name}: plan_review must be true or false")
     if not isinstance(meta.get("stack_on", ""), str):
         raise core.BifrostError(f"{name}: stack_on must be the id of one unit")
+    _agent_list(name, "implementers", meta.get("implementers"))
+    _agent_list(name, "reviewers", meta.get("reviewers"))
 
 
 def read_unit(file: Path) -> Unit | None:
@@ -144,6 +165,8 @@ def read_unit(file: Path) -> Unit | None:
         absorbs=tuple(meta.get("absorbs", ())), checks=_checks(file.name, meta),
         stack_on=meta.get("stack_on"), plan_review=bool(meta.get("plan_review", False)),
         review=str(meta.get("review", "agent")),
+        implementers=_agent_list(file.name, "implementers", meta.get("implementers")),
+        reviewers=_agent_list(file.name, "reviewers", meta.get("reviewers")),
     )  # fmt: skip
 
 
@@ -245,6 +268,7 @@ def synchronize(
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
              "checks": list(f.checks), "stack_on": f.stack_on, "plan_review": f.plan_review,
              "review": f.review,
+             "implementers": list(f.implementers), "reviewers": list(f.reviewers),
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {
@@ -255,9 +279,12 @@ def synchronize(
             sorted(json.loads(r["touches"])),
             r["priority"],
             json.loads(r["checks"]),
+            json.loads(r["implementers"]),
+            json.loads(r["reviewers"]),
         )
         for r in con.execute(
-            "SELECT id, title, lane, base_branch, touches, priority, checks FROM phases"
+            "SELECT id, title, lane, base_branch, touches, priority, checks,"
+            " implementers, reviewers FROM phases"
         )
     }
     deps_before = {
@@ -275,7 +302,7 @@ def synchronize(
             continue
         current = (
             d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"],
-            d["checks"],
+            d["checks"], d["implementers"], d["reviewers"],
         )  # fmt: skip
         if existing != current or deps_before.get(d["id"], []) != sorted(d["blocked_by"]):
             updated.append(d["id"])
