@@ -52,15 +52,20 @@ def _run_two_rounds(con: Any, repo: Path, phase_id: str = "ut-1") -> tuple[int, 
 def test_task_and_agent_review_awareness_in_core(con: Any, repo: Path) -> None:
     r1, r2 = _run_two_rounds(con, repo, "ut-1")
 
-    # Task card carries complete multi-round history and last_review
+    # Task card carries compact round index + full last_review (token-efficient)
     card = core.phase_card(con, "ut-1")
     assert [r["review"] for r in card["reviews"]] == [r1, r2]
     assert card["reviews"][0]["verdict"] == "changes_requested"
     assert card["reviews"][0]["reviewer"] == "c1"
     assert card["reviews"][0]["notes"] == "handle edge case"
-    assert card["reviews"][0]["findings"][0]["expected"] == "validate input before parsing"
+    assert card["reviews"][0]["findings_count"] == 1
+    assert "findings" not in card["reviews"][0]  # old round stays compact until expanded
     assert card["last_review"]["review"] == r2
     assert card["last_review"]["verdict"] == "approved"
+
+    # Expanding one specific round on demand returns full findings (including expected)
+    full_r1 = core.review_detail(con, r1)
+    assert full_r1["findings"][0]["expected"] == "validate input before parsing"
 
     # Author sees authored outcomes + finding counts
     # (request_review for round 2 implicitly acks round 1, leaving only r2 unacked)
@@ -264,3 +269,102 @@ def test_tui_phase_and_agent_screens_show_full_review_outcomes(
             assert not isinstance(app.screen, AgentScreen)
 
     anyio.run(scenario)
+
+
+def test_local_review_rag_retrieval_token_budget_and_start_phase_lessons(
+    repo: Path, tmp_path: Path
+) -> None:
+    from bifrost import review_rag
+
+    db = tmp_path / "s.db"
+    con = core.open_db(db)
+    try:
+        # Phase 1 touches src/parser/core.py and gets a BLOCKER finding with Portuguese diacritics
+        phase(con, "ut-parser-1", touches=("src/parser/**",))
+        s1 = core.start_phase(con, repo, "g1", "ut-parser-1", fetch=False)
+        wt1 = Path(s1["worktree"])
+        commit_file(wt1, "src/parser/core.py", "def parse(x): return x\n", "feat: parser")
+        r1 = core.request_review(con, wt1, "g1", "parser v1", "pytest ok")["review"]
+        core.claim_review(con, "c1", r1)
+        core.submit_review(
+            con,
+            repo,
+            "c1",
+            r1,
+            "changes_requested",
+            notes="falha de validação no parser",
+            findings=[
+                {
+                    "file": "src/parser/core.py",
+                    "line": 1,
+                    "severity": "BLOCKER",
+                    "problem": "sem validação de entrada vazia",
+                    "expected": "lançar ValueError quando payload vier vazio",
+                }
+            ],
+            fetch=False,
+        )
+
+        # Unrelated phase touching docs/
+        phase(con, "ut-docs-1", touches=("docs/**",))
+        s2 = core.start_phase(con, repo, "g2", "ut-docs-1", fetch=False)
+        wt2 = Path(s2["worktree"])
+        commit_file(wt2, "docs/guide.md", "# guide\n", "docs: add guide")
+        r2 = core.request_review(con, wt2, "g2", "docs v1", "ok")["review"]
+        core.claim_review(con, "c1", r2)
+        core.submit_review(
+            con,
+            repo,
+            "c1",
+            r2,
+            "changes_requested",
+            notes="typo in heading",
+            findings=[
+                {
+                    "file": "docs/guide.md",
+                    "line": 1,
+                    "severity": "MINOR",
+                    "problem": "typo in title",
+                    "expected": "capitalize heading",
+                }
+            ],
+            fetch=False,
+        )
+
+        # Local RAG FTS5 matches diacritics-insensitively ("validacao" -> "validação")
+        found = review_rag.search(
+            con, review_rag.RagQuery(query="validacao payload"), repo=repo
+        )
+        assert found["hits"]
+        assert found["hits"][0]["phase"] == "ut-parser-1"
+        assert found["hits"][0]["severity"] == "BLOCKER"
+
+        # Strict token/character budget truncates cleanly without dumping everything
+        tight = review_rag.search(
+            con, review_rag.RagQuery(query="", limit=10, max_chars=250), repo=repo
+        )
+        assert len(tight["hits"]) == 1
+        assert tight["truncated"] is True
+
+        # Close ut-parser-1 (simulate merged) so ut-parser-2 can touch src/parser/** without
+        # file contention, and verify start_phase automatically surfaces relevant_lessons via RAG
+        core.abandon(con, "ut-parser-1", "superseded by v2")
+        phase(con, "ut-parser-2", touches=("src/parser/**",))
+        s3 = core.start_phase(con, repo, "g3", "ut-parser-2", fetch=False)
+        lessons = s3.get("relevant_lessons", [])
+        assert lessons
+        assert lessons[0]["phase"] == "ut-parser-1"
+        assert lessons[0]["file"] == "src/parser/core.py"
+    finally:
+        con.close()
+
+    # MCP review_search and review_history(review_id=...) work end-to-end
+    async def runbook(s: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+        searched = data(await s.call_tool("review_search", {"query": "validacao", "limit": 3}))
+        expanded = data(await s.call_tool("review_history", {"review_id": r1}))
+        return searched, expanded
+
+    searched, expanded = run_session(repo, db, "g1", runbook)
+    assert searched["hits"][0]["phase"] == "ut-parser-1"
+    assert expanded["review"] == r1
+    assert expanded["findings"][0]["problem"] == "sem validação de entrada vazia"

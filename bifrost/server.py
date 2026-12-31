@@ -44,7 +44,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field, with_config
 from pydantic.config import ConfigDict, JsonDict
 
-from bifrost import brain, config, core, env, memory, plans, requests, signals, sync
+from bifrost import brain, config, core, env, memory, plans, requests, review_rag, signals, sync
 from bifrost.log import log
 
 INSTRUCTIONS = """Phase coordination between agents.
@@ -56,9 +56,9 @@ arrives as `plan_approved` or `fix_plan`, the answer as `read_answer`.
 Reviewer: list_pending (includes `prior_reviews` on subsequent rounds) -> claim_review ->
 submit_review. A `review_plan` item in ready_work is another agent's plan waiting for your
 verdict: read it in plans_status, then review_plan.
-Review outcomes: call review_history(phase_id=...) for every verdict/finding on a task, or
-review_history() with no phase_id for your own review outcomes and stats (also summarized in
-prime).
+Review outcomes (token-efficient): prime shows a compact digest; start_phase attaches only the
+latest prior round plus top relevant lessons retrieved via local RAG. Use review_search(query=...)
+to pull only relevant past findings/notes, or review_history(review_id=...) for one full review.
 No agent merges: the project owner merges and bifrost verifies it in git.
 journal: record a non-obvious trade-off, rejected alternative or pitfall in the private diary
 (never what `git log` already says); recall: search it before deciding again."""
@@ -494,6 +494,7 @@ def create_server() -> MCPServer:
     server = MCPServer("bifrost", instructions=INSTRUCTIONS, lifespan=_lifespan)
     _with_log(server)
     _register_implementer(server)
+    _register_review_reads(server)
     _register_reviewer(server)
     _register_memory(server)
     _register_requests(server)
@@ -571,15 +572,55 @@ def _register_implementer(server: MCPServer) -> None:
         with _state() as (con, _repo, _agent):
             return {"online": core.agents_online(con)}
 
+
+def _register_review_reads(server: MCPServer) -> None:
     @server.tool(annotations=_READ_ONLY)
-    def review_history(phase_id: str | None = None, limit: int = 10) -> dict[str, Any]:
-        """Review outcomes (verdicts, reviewer notes, structured findings and ack state).
-        Pass `phase_id` to inspect every review round of a task; omit `phase_id` to see your own
-        review outcomes (stats, verdicts on your work and reviews you decided)."""
+    def review_history(
+        phase_id: str | None = None,
+        review_id: int | None = None,
+        limit: int = 5,
+        detail: str = "compact",
+    ) -> dict[str, Any]:
+        """Token-efficient review history. Pass `review_id` for full details of one specific
+        review; pass `phase_id` for a task's compact round index + latest review (or `detail="full"`
+        for every round expanded); omit both for your own review stats and recent outcomes."""
         with _state() as (con, _repo, agent):
+            if review_id is not None:
+                return core.review_detail(con, review_id)
+            compact = detail != "full"
             if phase_id is not None:
-                return {"phase": phase_id, "reviews": core.phase_reviews(con, phase_id)}
-            return core.agent_reviews(con, agent, limit=max(1, min(limit, 50)))
+                reviews = core.phase_reviews(con, phase_id, compact=compact)
+                last_row = core._last_review(con, phase_id)  # pyright: ignore[reportPrivateUsage]
+                last = (
+                    core._review_outcome(last_row, compact=False)  # pyright: ignore[reportPrivateUsage]
+                    if last_row is not None
+                    else None
+                )
+                return {"phase": phase_id, "last_review": last, "reviews": reviews}
+            return core.agent_reviews(con, agent, limit=max(1, min(limit, 50)), compact=compact)
+
+    @server.tool(annotations=_READ_ONLY)
+    def review_search(
+        query: str = "",
+        phase_id: str | None = None,
+        file: str | None = None,
+        agent: str | None = None,
+        severity: str | None = None,
+        limit: int = 5,
+    ) -> dict[str, Any]:
+        """Local RAG search (SQLite FTS5 + BM25 + file matching) over past review findings,
+        verdicts and project notes. Returns only the top-K most relevant chunks within a strict
+        token budget instead of dumping full review histories."""
+        with _state() as (con, repo, _agent):
+            q = review_rag.RagQuery(
+                query=query,
+                phase_id=phase_id,
+                file=file,
+                agent=agent,
+                severity=severity,
+                limit=max(1, min(limit, review_rag.MAX_LIMIT)),
+            )
+            return review_rag.search(con, q, repo=repo)
 
 
 def _register_diagnostics(server: MCPServer) -> None:

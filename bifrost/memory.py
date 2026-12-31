@@ -175,25 +175,32 @@ def _missing_paths(repo: Path, text: str) -> list[str]:
     return missing
 
 
+def _clip_line(text: str, limit: int = 140) -> str:
+    clean = " ".join(text.split())
+    return clean if len(clean) <= limit else clean[: max(1, limit - 1)].rstrip() + "…"
+
+
 def _format_finding_line(finding: dict[str, Any]) -> str:
     sev = core.finding_severity(finding)
     where = f"{finding.get('file', '-')}:{finding.get('line', '-')}"
     problem = str(finding.get("problem", "")).strip()
     expected = str(finding.get("expected", "")).strip()
-    tail = f" -> {expected}" if expected else ""
-    return f"  - [{sev}] {where}: {problem}{tail}"
+    detail = f"{problem} -> {expected}" if expected else problem
+    return f"  - [{sev}] {where}: {_clip_line(detail, 140)}"
 
 
-def _agent_review_outcomes(con: sqlite3.Connection, agent: str, *, limit: int = 5) -> list[str]:
-    """Recent review outcomes for `agent` (as author and as reviewer), for session priming."""
+def _agent_review_outcomes(con: sqlite3.Connection, agent: str, *, limit: int = 3) -> list[str]:
+    """Token-bounded digest of recent review outcomes for `agent` (unacked first, capped)."""
     try:
-        summary = core.agent_reviews(con, agent, limit=limit)
+        summary = core.agent_reviews(con, agent, limit=max(limit, 5), compact=False)
     except sqlite3.Error, core.BifrostError:
         return []
     authored: list[dict[str, Any]] = summary["authored"]
     reviewed: list[dict[str, Any]] = summary["reviewed"]
     if not authored and not reviewed:
         return []
+    # Prioritize unacked items first, then newest, bounded to `limit` to protect context budget
+    prioritized = sorted(authored, key=lambda r: (bool(r["acked"]), -int(r["review"])))[:limit]
     a_stats = summary["stats"]["authored"]
     r_stats = summary["stats"]["reviewed"]
     lines = ["", f"## Review outcomes ({agent})"]
@@ -206,15 +213,15 @@ def _agent_review_outcomes(con: sqlite3.Connection, agent: str, *, limit: int = 
             f"findings: BLOCKER {f_counts['BLOCKER']}, MAJOR {f_counts['MAJOR']}, "
             f"MINOR {f_counts['MINOR']})"
         )
-        for item in authored:
+        for item in prioritized:
             unacked = " [unacked]" if not item["acked"] else ""
             reviewer = f" by {item['reviewer']}" if item["reviewer"] else ""
-            note = f" — {item['notes']}" if item["notes"] else ""
+            note = f" — {_clip_line(item['notes'], 120)}" if item["notes"] else ""
             lines.append(
                 f"- {item['phase']} review #{item['review']}: {item['verdict']}{reviewer}"
                 f"{unacked}{note}"
             )
-            for finding in item["findings"][:5]:
+            for finding in item["findings"][:3]:
                 lines.append(_format_finding_line(finding))
     if reviewed:
         lines.append(
@@ -222,13 +229,17 @@ def _agent_review_outcomes(con: sqlite3.Connection, agent: str, *, limit: int = 
             f"(merged {r_stats['merged']}, approved {r_stats['approved']}, "
             f"changes_requested {r_stats['changes_requested']}, blocked {r_stats['blocked']})"
         )
-        for item in reviewed[:3]:
+        for item in reviewed[:2]:
             n_find = len(item["findings"])
             suffix = f" ({n_find} finding(s))" if n_find else ""
             lines.append(
                 f"- reviewed {item['phase']} #{item['review']} (by {item['implemented_by']}): "
                 f"{item['verdict']}{suffix}"
             )
+    lines.append(
+        "_Use `review_search(query=...)` for targeted past findings or "
+        "`review_history(review_id=...)` for full details of a specific round._"
+    )
     return lines
 
 

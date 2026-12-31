@@ -1053,9 +1053,7 @@ def start_phase(
     }
     if handover is not None:
         output["handover"] = handover
-    prior = _prior_reviews(con, phase_id)
-    if prior:
-        output["prior_reviews"] = prior
+    output.update(_start_phase_context(con, repo, f, phase_id))
     if parent is not None:
         output["stacked_on"] = parent["id"]
         output["stacked_branch"] = parent["branch"]
@@ -1735,8 +1733,13 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
         return {"compare_with": parent["branch"], "stacked_on": parent["id"]}
 
     def prior_extra(phase_id: str, review_id: int) -> dict[str, Any]:
-        prior = _prior_reviews(con, phase_id, exclude_review_id=review_id)
-        return {"prior_reviews": prior} if prior else {}
+        prior, total = _prior_reviews(con, phase_id, exclude_review_id=review_id)
+        if not prior:
+            return {}
+        extra: dict[str, Any] = {"prior_reviews": prior}
+        if total > len(prior):
+            extra["prior_rounds"] = total
+        return extra
 
     return [
         {"review": r["id"], "phase": r["phase_id"], "title": r["title"],
@@ -2421,7 +2424,56 @@ def blocking(
     return {"phases": phases, "paths": paths}
 
 
-def _review_outcome(r: sqlite3.Row) -> dict[str, Any]:
+def _clip_text(text: str, limit: int) -> str:
+    clean = " ".join(text.split())
+    return clean if len(clean) <= limit else clean[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _start_phase_context(
+    con: sqlite3.Connection, repo: Path, f: sqlite3.Row, phase_id: str
+) -> dict[str, Any]:
+    extra: dict[str, Any] = {}
+    prior, prior_total = _prior_reviews(con, phase_id)
+    if prior:
+        extra["prior_reviews"] = prior
+        if prior_total > len(prior):
+            extra["prior_rounds"] = prior_total
+    lessons = _relevant_lessons(con, repo, f)
+    if lessons:
+        extra["relevant_lessons"] = lessons
+    return extra
+
+
+def _relevant_lessons(
+    con: sqlite3.Connection, repo: Path, f: sqlite3.Row
+) -> list[dict[str, Any]]:
+    from bifrost import review_rag
+
+    return review_rag.lessons_for_phase(
+        con,
+        str(f["id"]),
+        str(f["title"] or ""),
+        str(f["instructions"] or ""),
+        json.loads(f["touches"] or "[]"),
+        repo=repo,
+    )
+
+
+def _review_outcome(r: sqlite3.Row, *, compact: bool = False) -> dict[str, Any]:
+    findings = _read_findings(r["findings"])
+    if compact:
+        return {
+            "review": r["id"],
+            "phase": r["phase_id"],
+            "implemented_by": r["implemented_by"],
+            "reviewer": r["claimed_by"],
+            "status": r["status"],
+            "verdict": r["verdict"],
+            "notes": _clip_text(str(r["notes"] or ""), 140),
+            "findings_count": len(findings),
+            "acked": bool(r["acked"]),
+            "created_at": r["created_at"],
+        }
     return {
         "review": r["id"],
         "phase": r["phase_id"],
@@ -2431,16 +2483,22 @@ def _review_outcome(r: sqlite3.Row) -> dict[str, Any]:
         "verdict": r["verdict"],
         "summary": r["summary"] or "",
         "notes": r["notes"] or "",
-        "findings": _read_findings(r["findings"]),
+        "findings": findings,
         "acked": bool(r["acked"]),
         "created_at": r["created_at"],
     }
 
 
 def _prior_reviews(
-    con: sqlite3.Connection, phase_id: str, *, exclude_review_id: int | None = None
-) -> list[dict[str, Any]]:
-    """Decided, non-superseded reviews of `phase_id` (oldest first), for task continuity."""
+    con: sqlite3.Connection,
+    phase_id: str,
+    *,
+    exclude_review_id: int | None = None,
+    max_rounds: int = 1,
+    max_findings: int = 5,
+) -> tuple[list[dict[str, Any]], int]:
+    """Most recent decided, non-superseded review(s) of `phase_id` (bounded to avoid token bloat)
+    plus the total count of decided rounds."""
     clauses = ["phase_id=?", "verdict IS NOT NULL", "verdict<>'superseded'"]
     args: list[Any] = [phase_id]
     if exclude_review_id is not None:
@@ -2449,25 +2507,42 @@ def _prior_reviews(
     rows = con.execute(
         f"SELECT * FROM reviews WHERE {' AND '.join(clauses)} ORDER BY id", args
     ).fetchall()
-    return [
-        {
+    total = len(rows)
+    kept = rows[-max_rounds:] if max_rounds > 0 else []
+    items: list[dict[str, Any]] = []
+    for r in kept:
+        findings = _read_findings(r["findings"])
+        entry: dict[str, Any] = {
             "review": r["id"],
             "implemented_by": r["implemented_by"],
             "reviewer": r["claimed_by"],
             "verdict": r["verdict"],
-            "summary": r["summary"] or "",
-            "notes": r["notes"] or "",
-            "findings": _read_findings(r["findings"]),
+            "summary": _clip_text(str(r["summary"] or ""), 160),
+            "notes": _clip_text(str(r["notes"] or ""), 240),
+            "findings": findings[:max_findings],
         }
-        for r in rows
-    ]
+        if len(findings) > max_findings:
+            entry["findings_truncated"] = len(findings) - max_findings
+        items.append(entry)
+    return items, total
 
 
-def phase_reviews(con: sqlite3.Connection, phase_id: str) -> list[dict[str, Any]]:
-    """Every review round of `phase_id` (oldest first), with verdict, notes and findings."""
+def review_detail(con: sqlite3.Connection, review_id: int) -> dict[str, Any]:
+    """Full details of one review by id (for on-demand expansion after compact/RAG reads)."""
+    r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+    if r is None:
+        raise BifrostError(f"review {review_id} does not exist", code="REVIEW_NOT_FOUND")
+    return _review_outcome(r, compact=False)
+
+
+def phase_reviews(
+    con: sqlite3.Connection, phase_id: str, *, compact: bool = False
+) -> list[dict[str, Any]]:
+    """Review rounds of `phase_id` (oldest first). `compact=True` returns lightweight metadata
+    without duplicating finding bodies on every historical round."""
     _phase(con, phase_id)
     rows = con.execute("SELECT * FROM reviews WHERE phase_id=? ORDER BY id", (phase_id,)).fetchall()
-    return [_review_outcome(r) for r in rows]
+    return [_review_outcome(r, compact=compact) for r in rows]
 
 
 def _agent_review_stats(
@@ -2499,10 +2574,11 @@ def _agent_review_stats(
 
 
 def agent_reviews(
-    con: sqlite3.Connection, agent: str, *, limit: int = 20
+    con: sqlite3.Connection, agent: str, *, limit: int = 20, compact: bool = False
 ) -> dict[str, Any]:
     """Review outcomes involving `agent`: verdicts on phases it authored/holds and reviews it
-    decided as reviewer, newest first."""
+    decided as reviewer, newest first. With `compact=True`, only unacked authored items include
+    inline findings; older acked items stay lightweight."""
     authored_all = con.execute(
         "SELECT r.* FROM reviews r LEFT JOIN phases p ON p.id = r.phase_id"
         " WHERE (r.implemented_by=? OR p.claimed_by=?)"
@@ -2517,11 +2593,15 @@ def agent_reviews(
         (agent,),
     ).fetchall()
     cap = max(1, limit)
+    authored_items = [
+        _review_outcome(r, compact=(compact and bool(r["acked"]))) for r in authored_all[:cap]
+    ]
+    reviewed_items = [_review_outcome(r, compact=compact) for r in reviewed_all[:cap]]
     return {
         "agent": agent,
         "stats": _agent_review_stats(authored_all, reviewed_all),
-        "authored": [_review_outcome(r) for r in authored_all[:cap]],
-        "reviewed": [_review_outcome(r) for r in reviewed_all[:cap]],
+        "authored": authored_items,
+        "reviewed": reviewed_items,
     }
 
 
@@ -2533,12 +2613,12 @@ def phase_card(
     config: Config | None = None,
 ) -> dict[str, Any]:
     """A phase's card (pure read): what was registered, the derived status, dependencies still
-    open and every review outcome the phase has gone through. A phase that does not exist is
-    refused like in any other operation. `config` is the repository's: without it the status
-    ignores `returned_expiry_minutes`."""
+    open, the latest review in full and a compact index of all rounds (use `review_detail` or
+    `review_rag.search` to expand older rounds on demand)."""
     now = _now(now)
     f = _phase(con, phase_id)
-    reviews = phase_reviews(con, phase_id)
+    compact_reviews = phase_reviews(con, phase_id, compact=True)
+    last_row = _last_review(con, phase_id)
     return {
         "id": f["id"], "plan": f["plan"], "phase": f["phase"], "title": f["title"],
         "instructions": f["instructions"], "branch": f["branch"], "base_branch": f["base_branch"],
@@ -2546,8 +2626,8 @@ def phase_card(
         "critical": bool(f["critical"]), "agent": f["claimed_by"],
         "status": phase_status(con, phase_id, now, config=config),
         "blocked_by": _pending_blockers(con, phase_id, now),
-        "reviews": reviews,
-        "last_review": reviews[-1] if reviews else None,
+        "reviews": compact_reviews,
+        "last_review": _review_outcome(last_row, compact=False) if last_row is not None else None,
     }  # fmt: skip
 
 

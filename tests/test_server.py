@@ -60,7 +60,8 @@ def test_tools_exposed_and_user_ok_is_not_a_parameter(repo, tmp_path):
     tools = {t.name: t for t in run_session(repo, tmp_path / "s.db", "g1", runbook)}
     assert set(tools) == {
         "ready_work", "start_phase", "request_review", "list_pending", "claim_review",
-        "submit_review", "inbox", "ack", "status", "agents", "review_history", "remember", "prime",
+        "submit_review", "inbox", "ack", "status", "agents", "review_history", "review_search",
+        "remember", "prime",
         "whoami", "wait_for", "journal", "recall",
         "propose_phase", "request_scope", "my_requests", "ask_owner",
         "submit_plan", "plans_status", "review_plan",

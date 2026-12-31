@@ -702,7 +702,7 @@ def agent_reviews(project: Project, agent: str, *, limit: int = 20) -> dict[str,
                 "authored": [],
                 "reviewed": [],
             }
-        return core.agent_reviews(con, agent, limit=limit)
+        return core.agent_reviews(con, agent, limit=limit, compact=False)
     finally:
         con.close()
 
