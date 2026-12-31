@@ -43,6 +43,9 @@ def _isolated_client_config(tmp_path_factory, monkeypatch):
     monkeypatch.delenv("BIFROST_USER_CONFIG", raising=False)
     monkeypatch.setenv("BIFROST_QUIET", "1")
     monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(matches / "opencode.json"))
+    # The TUI asks each installed MCP client about its registration: to a test, none is installed,
+    # so no real `claude`, `codex` or `gemini` ever runs (a test that wants one passes a fake).
+    monkeypatch.setattr("bifrost.tui.clients.which", lambda _name: None)
 
 
 @pytest.fixture

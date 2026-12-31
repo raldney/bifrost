@@ -58,7 +58,7 @@ TABS = ("queue", "reviews", "agents", "memory", "events", "docs", "brain", "dash
 _VIEW_TABS: dict[str, str] = {
     "filter": "queue, docs, brain",
     "clear_filter": "queue, docs, brain",
-    "reload_docs": "docs, brain, dash",
+    "reload_docs": "docs, brain, dash, agents",
     "jump_to_queue": "docs",
     "toggle_history": "queue",
     "new_brain_note": "brain",
@@ -66,7 +66,7 @@ _VIEW_TABS: dict[str, str] = {
     "cycle_brain_kind": "brain",
     "open_dash": "all tabs",
 }
-_DOCS_ACTIONS = frozenset({"reload_docs", "jump_to_queue"})  # run only on the Docs tab
+_RELOAD_TABS = frozenset({"docs", "brain", "dash", "agents"})  # where `r` reads again
 DISCONNECTED = "disconnected: the state database cannot be read; retrying"
 
 
@@ -91,6 +91,10 @@ class BifrostApp(WritesMixin):
         Binding("s", "plan_sync", "sync"),
         Binding("m", "merge", "merge"),
         Binding("a", "abandon", "abandon"),
+        # Not in the footer, which is full: the Agents tab shows these two next to its clients.
+        Binding("o", "connect", "connect a client", show=False),
+        Binding("x", "disconnect", "disconnect a client", show=False),
+        Binding("N", "new_project", "new project from a task", show=False),
         Binding("question_mark", "help", "help"),
         Binding("q", "quit", "quit"),
     ]
@@ -135,6 +139,9 @@ class BifrostApp(WritesMixin):
                 ):
                     yield Static("", id="agents-state", classes="state")
                     yield Table(id="agents-table", cursor_type="row")
+                    yield Static("MCP CLIENTS", id="clients-heading", classes="heading")
+                    yield Static("", id="clients-state", classes="state")
+                    yield Table(id="clients-table", cursor_type="row")
                 with (
                     TabPane(themes.label(self.theme, "memory"), id="memory"),
                     Vertical(classes="pane", id="memory-pane"),
@@ -355,8 +362,10 @@ class BifrostApp(WritesMixin):
         """A write key is always offered, so a key pressed on the wrong tab says where it works
         (`_on_its_tab`). It never runs over another screen: a disabled key would be silent. The
         Docs keys are offered only on the Docs tab."""
-        if action in _DOCS_ACTIONS:
+        if action == "jump_to_queue":
             return self._docs_active() and len(self.screen_stack) == 1
+        if action == "reload_docs":
+            return self._active_tab() in _RELOAD_TABS and len(self.screen_stack) == 1
         if action in ("toggle_history", "open_dash"):
             return len(self.screen_stack) == 1
         if action not in WRITE_TAB:
@@ -377,6 +386,8 @@ class BifrostApp(WritesMixin):
                 self._set_state(key, f"error: {message}", error=True)
         elif group == "write":
             self._write_failed(message)
+        elif group == "side-write":
+            self._finish_side_write(None, message)
         else:
             self.notify(f"{group} failed: {message}", title="bifrost", severity="error")
 
@@ -386,6 +397,8 @@ class BifrostApp(WritesMixin):
             self._load_docs()
         if event.pane.id == "brain" and self._brain is None:
             self._load_brain()
+        if event.pane.id == "agents" and self._clients is None and not self._clients_loading:
+            self._load_clients()
         if event.pane.id == "dash":
             self._render_dash()
             if self._dash_read is None:
@@ -405,6 +418,8 @@ class BifrostApp(WritesMixin):
             self._load_brain(force_reindex=True)
         elif self._dash_active():
             self._load_dash()
+        elif self._active_tab() == "agents":
+            self._load_clients()
 
     def _relabel(self) -> None:
         name = self.theme

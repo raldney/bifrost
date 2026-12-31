@@ -178,3 +178,83 @@ def test_poll_interval_and_theme_share_one_table(tmp_path: Path):
     file_path.write_text('[tui]\ntheme = "neutral"\npoll_interval = 3\n', encoding="utf-8")
     assert read_config_theme(file_path) == NEUTRAL
     assert read_poll_interval(file_path) == 3.0
+
+
+# ── the user's colors: [tui] palette and [tui.colors] ──────────────────────────────────────────
+
+
+def _config(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "tui.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_no_file_and_no_color_key_give_no_colors(tmp_path):
+    assert themes.read_colors(tmp_path / "missing.toml") == {}
+    assert themes.read_colors(_config(tmp_path, '[tui]\ntheme = "neutral"\n')) == {}
+    assert themes.read_colors(_config(tmp_path, "[other]\nx = 1\n")) == {}
+
+
+def test_without_colors_both_themes_are_the_shipped_ones():
+    nordic, neutral = themes.build_textual_themes()
+    assert (nordic.primary, nordic.background, nordic.dark) == ("#88C0D0", "#2E3440", True)
+    assert nordic.variables["bridge-red"] == "#e8553d"
+    assert (neutral.primary, neutral.background) == ("#A8A8A8", "#1C1C1C")
+    assert themes.build_textual_themes({}) == (nordic, neutral)
+
+
+def test_palette_dracula_sets_every_color(tmp_path):
+    colors = themes.read_colors(_config(tmp_path, '[tui]\npalette = "dracula"\n'))
+    assert set(colors) == set(themes.COLOR_KEYS)
+    assert (colors["background"], colors["foreground"]) == ("#282A36", "#F8F8F2")
+
+
+def test_own_colors_go_over_the_palette_and_alone_change_only_their_keys(tmp_path):
+    both = _config(tmp_path, '[tui]\npalette = "dracula"\n[tui.colors]\nprimary = "#8BE9FD"\n')
+    colors = themes.read_colors(both)
+    assert (colors["primary"], colors["accent"]) == ("#8BE9FD", "#FF79C6")
+    alone = themes.read_colors(_config(tmp_path, '[tui.colors]\nbridge-red = "#ff0000"\n'))
+    assert alone == {"bridge-red": "#ff0000"}
+    assert themes.theme_colors(NORDIC, alone)["bridge-red"] == "#ff0000"
+    assert themes.theme_colors(NORDIC, alone)["primary"] == "#88C0D0"
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ('[tui]\npalette = "solarized"\n', "palette must be one of dracula"),
+        ("[tui]\npalette = 3\n", "palette must be one of dracula"),
+        ('[tui]\ncolors = "dracula"\n', "[tui.colors] must be a table"),
+        ('[tui.colors]\nprimry = "#000000"\n', "has no key 'primry'"),
+        ('[tui.colors]\nprimary = "purple"\n', "primary must be a color like"),
+        ('[tui.colors]\nprimary = "#FFF"\n', "primary must be a color like"),
+        ("[tui.colors]\nprimary = 0\n", "primary must be a color like"),
+    ],
+)
+def test_bad_colors_are_an_error_that_names_the_file_and_the_key(tmp_path, text, said):
+    path = _config(tmp_path, text)
+    with pytest.raises(BifrostError) as exc:
+        themes.read_colors(path)
+    assert exc.value.code == "TUI_CONFIG_INVALID"
+    assert str(path) in str(exc.value) and said in str(exc.value)
+
+
+def test_the_colors_reach_both_textual_themes():
+    nordic, neutral = themes.build_textual_themes({"primary": "#BD93F9", "bridge-blue": "#111111"})
+    assert nordic.primary == neutral.primary == "#BD93F9"
+    assert nordic.variables["bridge-blue"] == neutral.variables["bridge-blue"] == "#111111"
+    assert (nordic.background, neutral.background) == ("#2E3440", "#1C1C1C")
+
+
+def test_a_light_background_makes_a_light_theme():
+    nordic, _ = themes.build_textual_themes({"background": "#FAFAFA", "foreground": "#111111"})
+    assert nordic.dark is False
+
+
+def test_appearance_carries_the_colors_unless_the_environment_forces_no_color():
+    colors = {"primary": "#BD93F9"}
+    chosen = resolve_appearance(flag=None, env={}, config_theme=NEUTRAL, colors=colors)
+    assert (chosen.theme, chosen.colors) == (NEUTRAL, colors)
+    forced = resolve_appearance(flag=None, env={"NO_COLOR": "1"}, config_theme=None, colors=colors)
+    assert forced.colors == {}
+    assert resolve_appearance(flag=None, env={}, config_theme=None).colors == {}

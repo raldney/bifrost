@@ -51,6 +51,7 @@ class TablesMixin(AppBase):
         self._table("#pending-table").add_columns("REVIEW", "PHASE", "TITLE", "BY", "CRIT")
         self._setup_verdict_columns()
         self._table("#agents-table").add_columns("AGENT", "CLIENT", "AGE", "HOLDS")
+        self._table("#clients-table").add_columns("CLIENT", "BIFROST", "DETAIL")
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
         self._table("#brain-table").add_columns("KIND", "TITLE")

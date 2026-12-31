@@ -283,7 +283,8 @@ def disconnect(
 # ── diagnosis ──────────────────────────────────────────────────────────────────────────────
 
 
-def _registered(client: str, repo: Path, runner: Runner) -> Check:
+def registered(client: str, repo: Path, runner: Runner) -> Check:
+    """Whether bifrost is registered in `client` (for `repo`, where the client can tell)."""
     if client == "opencode":
         try:
             entry: dict[str, Any] = read_opencode(opencode_file()).get("mcp", {}).get(NAME) or {}
@@ -333,7 +334,7 @@ def diagnose(
     v.append(_db(db_path))
     if db_path.exists():  # without a database, `phase database` already fails
         v.append(_open_reviews(db_path))
-    v.extend(_registered(c, repo, runner) for c in detect(find))
+    v.extend(registered(c, repo, runner) for c in detect(find))
     return v
 
 

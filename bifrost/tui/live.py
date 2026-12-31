@@ -9,14 +9,15 @@ from textual.worker import Worker
 from bifrost import overview
 from bifrost.errors import BifrostError
 from bifrost.tui import load, norse
-from bifrost.tui.base import DATA_KEYS, LOADING, NO_PROJECTS, UNREADABLE
+from bifrost.tui.base import DATA_KEYS, LOADING, NEW_PROJECT_HINT, NO_PROJECTS, UNREADABLE
 from bifrost.tui.brain_tab import BrainMixin
 from bifrost.tui.bridge import Bridge
+from bifrost.tui.clients_tab import ClientsMixin
 from bifrost.tui.dash_tab import DashMixin
 from bifrost.tui.docs_tab import DocsMixin
 
 
-class LiveMixin(DocsMixin, BrainMixin, DashMixin):
+class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin):
     def _load_projects(self) -> None:
         try:
             projects = overview.discover(self._state_dir, self._project_registry)
@@ -35,6 +36,7 @@ class LiveMixin(DocsMixin, BrainMixin, DashMixin):
             options.add_option(Option(prompt, id=project.id))
         if not projects:
             options.add_option(Option(NO_PROJECTS, disabled=True))
+            options.add_option(Option(NEW_PROJECT_HINT, disabled=True))
             for key in DATA_KEYS:
                 self._settle(key, rows=0)
         index = self._preselected_index()
@@ -66,6 +68,7 @@ class LiveMixin(DocsMixin, BrainMixin, DashMixin):
         self._reset_docs()
         self._reset_brain()
         self._reset_dash()
+        self._reset_clients()
         self._set_link(False)
         self._render_strip(self.size.width)
         self._render_bridge()

@@ -24,6 +24,7 @@ from bifrost import (
     memory,
     merge,
     migrate,
+    newproject,
     overview,
     owner,
     plan,
@@ -758,6 +759,23 @@ def _start(args: argparse.Namespace) -> int:
     return 0
 
 
+def _new(args: argparse.Namespace) -> int:
+    """new: `init`, the task's unit, the commit and the first `plan sync`, in the repository of
+    `--repo` (default: the current directory)."""
+    created = newproject.create(
+        Path(args.repo or os.environ.get("BIFROST_REPO") or "."),
+        title=args.title,
+        task=args.task,
+        base_branch=args.base_branch,
+        touches=tuple(args.touches or (newproject.EVERYTHING,)),
+        commit=not args.no_commit,
+    )
+    for warning in created.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    _print(created.as_json())
+    return 0
+
+
 def _migrate(args: argparse.Namespace) -> int:
     """migrate: no `core.open_db` here, because opening would create the new, empty database."""
     repo = _repo(args)
@@ -822,6 +840,21 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="prepares the repository: .bifrost/config.toml and .gitignore"
     )
     ini.add_argument("--force", action="store_true", help="redoes the existing config.toml")
+    new = sub.add_parser(
+        "new",
+        help="a project from a task: init, a unit with the task, a commit and plan sync, at once",
+    )
+    new.add_argument("title", help="short title of the task")
+    new.add_argument("--task", required=True, help="what must be done (the unit's text)")
+    new.add_argument(
+        "--base-branch", default="", help="integration branch (default: the current branch)"
+    )
+    new.add_argument(
+        "--touches",
+        action="append",
+        help="file pattern the task may change, repeatable (default: the whole repository)",
+    )
+    new.add_argument("--no-commit", action="store_true", help="leave the new files uncommitted")
     migrate_cmd = sub.add_parser(
         "migrate", help="carries the repository over from the tool's old names (ponte, Portuguese)"
     )
@@ -1086,6 +1119,7 @@ def _tui(args: argparse.Namespace) -> int:
         flag=args.theme,
         env=os.environ,
         config_theme=tui_themes.read_config_theme(config),
+        colors=tui_themes.read_colors(config),
     )
     poll_interval = tui_themes.read_poll_interval(config)
     if args.project is not None and not _known_project(args.project):
@@ -1098,6 +1132,7 @@ def _tui(args: argparse.Namespace) -> int:
 _NO_DB = {
     "install-hook": _install_hook,
     "init": _start,
+    "new": _new,
     "migrate": _migrate,
     "specs": _specs,
     "docs": _docs,

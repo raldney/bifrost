@@ -209,15 +209,36 @@ visible to every agent. Treat file notes as a side channel that may not have bee
 **Prerequisites:** `git`, [`uv`](https://docs.astral.sh/uv/) and Python 3.14 (`uv` downloads it if missing).
 The target repository needs an `origin` and a published integration branch.
 
+**The short way.** Once bifrost is installed (below), one command in the target repository creates the
+project and puts a first task in its queue; `N` in `bifrost tui` is the same thing as a form:
+
+```bash
+cd ~/code/my-app
+bifrost new "Login page" --task "Build the login page with e-mail validation."
+```
+
+It runs `init` when the repository has no config, writes the task as a unit under `docs/plans/units/`
+(`--touches 'src/**'` narrows what the task may change; the default is the whole repository), commits those
+files without pushing (`--no-commit` leaves them for you) and runs the first `plan sync` on the current branch
+(`--base-branch` names another). The steps below are the same thing by hand, for a plan with many units.
+
 bifrost is not published as a package yet (`pyproject.toml` has `package = false`). Run it from a checkout:
 
 ```bash
 git clone git@github.com:raldney/bifrost.git ~/code/bifrost
 cd ~/code/bifrost
-uv sync --extra server                                   # the core and the MCP SDK (mcp==2.3.0)
-uv run --extra server pytest -q                          # every test green = healthy install
-ln -s ~/code/bifrost/bin/bifrost ~/.local/bin/bifrost    # puts `bifrost` on PATH
+make install                                             # dependencies into .venv, `bifrost` on your PATH
+bifrost doctor                                           # from any directory: checks the installation
 ```
+
+The project is managed with [uv](https://docs.astral.sh/uv/) (`uv.lock` is the lock file; Poetry and plain
+`pip install` are not supported), and the `Makefile` wraps it: `make` alone lists every command.
+
+`make install` links `bifrost` and `bifrost-server` into `~/.local/bin` (another folder:
+`make install BIN_DIR=/some/bin`), and says so when that folder is not on your `PATH`. The links point to this
+checkout, so a `git pull` is the update; run `make install` again when the dependencies change.
+`make uninstall` removes the two links and nothing else. By hand, the minimum is `uv sync --extra server` and
+`ln -s ~/code/bifrost/bin/bifrost ~/.local/bin/bifrost`.
 
 `bin/bifrost` (CLI) and `bin/bifrost-server` (what the MCP clients run) work from any directory and need no
 activated virtual environment.
@@ -848,7 +869,7 @@ repository of the current directory (also from inside a worktree).
 
 | Group | Commands |
 |---|---|
-| Setup | `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
+| Setup | `new TITLE --task TEXT [--base-branch B] [--touches G] [--no-commit]` · `init [--force]` · `install-hook` · `guard` · `connect [--client C] [--agent ID] [--dry-run] [--force]` · `disconnect [--client C]` · `doctor [--probe] [--repair]` · `migrate [--dry-run]` |
 | Plan | `plan sync\|show\|index DIR [--specs DIR] [--plan F] [--base-branch B] [--prune] [--out F]` · `specs check [DIR] [--specs DIR] [--json]` · `docs check [PATH ...] [--strict] [--json]` · `seed FILE [--no-fetch]` |
 | Follow | `status` · `pending` · `agents` · `stats` · `tui [--project P] [--theme T]` · `watch [--notify] [--since N] [--interval S]` · `wait [--reviews [A]] [--inbox A] [--ready A] [--timeout S]` · `export [--out F]` |
 | Decide | `claim REVIEW --agent A` · `submit REVIEW --agent A --verdict V [--notes N] [--findings JSON] [--user-ok] [--no-fetch]` · `merge PHASE\|--queue [--batch] [--user-ok] [--message M] [--script S]` · `grant-round PHASE [--n N]` · `reassign PHASE AGENT` · `abandon PHASE --reason TEXT` · `requests [grant\|decline\|answer ID] [--answer T] [--all]` · `plan-review [approve\|return ID] [--notes T]` |
@@ -883,8 +904,9 @@ bifrost/sync.py      snapshots, dir: and s3:// destinations, single-writer guard
 bifrost/migrate.py   migration from the old name (ponte)
 bifrost/overview.py  read-only queries for the TUI and status views
 bifrost/brain/       Second Brain: vault and secret guard (__init__), FTS5 index, git lock, config, CLI
-bifrost/tui/         Textual TUI: the app in layers (base, tables, docs_tab, brain_tab, dash_tab, live,
-                     writes, app) plus format, load, dash, norse, themes, screens, dialogs
+bifrost/tui/         Textual TUI: the app in layers (base, tables, docs_tab, brain_tab, dash_tab,
+                     clients_tab, live, writes, app) plus format, load, dash, clients, norse, themes,
+                     screens, dialogs
 examples/agents/     ready-to-copy prompts & templates (implementer, reviewer, orchestrator, _common)
 bin/                 bifrost and bifrost-server launchers
 tests/               real git, the CLI, and the server over stdio with an MCP client
@@ -1098,9 +1120,11 @@ Full threat model: [SECURITY.md](SECURITY.md). bifrost is a coordination gate, n
 `bifrost tui` opens a full-screen app over every bifrost project on this machine: the phase queue, the reviews
 waiting and their verdicts, the agents connected, the durable memory, the event log, the repository docs,
 the Second Brain vault, and the Dashboard. The owner can act from
-it: claim a review, grant returns, acknowledge a verdict, sync the plan, and merge or abandon a phase. Reads
+it: create a project from a task (`N`), claim a review, grant returns, acknowledge a verdict, sync the plan,
+merge or abandon a phase, and connect
+or disconnect the MCP clients (Claude Code, Gemini CLI, Codex and the others) on the Agents tab. Reads
 never create a file or a directory; writes go through the same core functions as the CLI, and only for a project
-that already has a database.
+that already has a database (connecting a client needs only the repository).
 
 ```bash
 uv sync --extra tui                          # Textual 8.2.8, only for the TUI
@@ -1117,9 +1141,13 @@ Keys, tabs, themes, the Norse effects and the terminal requirements are in [docs
 *Forge new runes.*
 
 ```bash
-uv sync --all-extras
-uv run --all-extras python -m pytest -n auto -q     # every test, including TUI snapshots & MCP stdio
-uv run ruff check bifrost tests && uv run --all-extras python -m pyright
+make install        # uv sync --all-extras, and the commands on your PATH
+make check          # lint, types and tests: what a change must pass
+make test           # every test, including TUI snapshots & MCP stdio
+make lint           # ruff check and format check
+make typecheck      # pyright (strict)
+make format         # ruff format and autofix
+make run ARGS="status"      # the CLI of this checkout; `make tui` opens the terminal UI
 ```
 
 Python 3.14. The core (`bifrost/core.py`) has no dependencies; only `bifrost/server.py` uses the `mcp==2.3.0`

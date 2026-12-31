@@ -45,7 +45,7 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | `i` | brain | cycle note kind filter (`all`, `decision`, `pitfall`, `meeting`, `note`) |
 | `enter` | docs | show the selected document; after a filter, `enter` hands the keys back to the tree |
 | `enter` | dash | jump directly to the selected review, queue phase, or project |
-| `r` | docs, brain, dash | reload docs, reindex the brain vault, or reload dash stats and multi-project pulse |
+| `r` | docs, brain, dash, agents | reload docs, reindex the brain vault, reload dash stats and multi-project pulse, or ask the MCP clients again |
 | `f` | docs | jump to the unit's phase in the queue (a unit with a phase id only) |
 | `o` | phase | open the phase's document in the Docs tab (`esc` closes the phase first) |
 | `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
@@ -53,6 +53,9 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
 | `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges |
 | `a` | queue | abandon the phase with a reason; only `y` abandons |
+| `o` | agents | connect the MCP client under the cursor to this project's repository (agent id editable); `enter` confirms |
+| `x` | agents | disconnect the MCP client under the cursor; `enter` confirms |
+| `N` | any | new project from a task: the directory, a title and the task; `ctrl+s` creates ([below](#a-new-project-from-a-task)) |
 | `s` | any | sync the queue with the plan (units folder and integration branch); `enter` confirms |
 | `p` | any, under 80 columns | show or hide the project picker |
 | `t` | any | switch the theme between `nordic` and `neutral` |
@@ -62,6 +65,54 @@ cannot be read shows `disconnected` and the app keeps retrying.
 Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
 (for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
 only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
+
+## A new project from a task
+
+`N` (capital) opens a form that creates a project without leaving the TUI. It works with no project on the
+machine yet, where the projects list says so.
+
+| Field | What goes there |
+|---|---|
+| Directory | the git repository to work in; it starts as the directory the TUI was opened in |
+| Title | a short title of the task |
+| Task | what must be done, in as many lines as it takes: it becomes the text of the unit |
+| Integration branch | empty means the branch the repository is on |
+| Files the task may change | patterns such as `src/**, tests/**`; empty means the whole repository |
+
+`ctrl+s` then does, in that repository, what `bifrost init`, writing a unit and `bifrost plan sync` do by hand:
+
+1. creates `.bifrost/config.toml` and the `.gitignore` line, when the repository has none;
+2. writes the task as a unit (`docs/plans/units/ut-<n>.md`, or the folder that already holds your units), and
+   the common rules file `_common.md` when there is none;
+3. commits exactly those files, with nothing else of yours, and does **not** push;
+4. puts the unit in the queue and selects the project.
+
+The form shows the terminal command that does the same (`bifrost new`). On a directory that already is a
+project, the task is added to its queue as one more unit. A directory that is not a git repository, or a missing
+title or task, is said in the form and nothing is written. A repository with no `origin`, or an integration
+branch that is not published yet, is created all the same and warned about: agents need both before they start.
+After this, connect the agents on the Agents tab (`o`).
+
+## Agents tab: sessions and MCP clients
+
+The tab has two lists. On top, the agent sessions connected to the project right now. Under **MCP clients**,
+every client bifrost can register itself in: Claude Code (`claude`), Gemini CLI (`gemini`), Codex (`codex`,
+OpenAI's GPT models), `agy` and `opencode`. Each row says whether bifrost is `connected` in that client for the
+selected project's repository, `not connected`, or the client is `not installed` on this machine.
+
+- The clients are asked when the tab is first shown for a project (each client's own command line runs, as in
+  `bifrost doctor`), again after a connect or disconnect, and with `r`. Nothing is asked on the other tabs.
+- `o` connects the client under the cursor: the same registration as `bifrost connect --client C --agent ID`.
+  The dialog proposes the agent id the client already has, or its default (`claude-1`, `gemini-1`, `codex-1`).
+  `x` removes the registration, like `bifrost disconnect --client C`.
+- Claude Code keeps one registration per repository. Gemini CLI, Codex, `agy` and `opencode` keep **one for
+  the whole machine**: connecting a repository there replaces the one connected before, and the dialog says so.
+- Claude Code and Codex print what they saved, so a registration that points to another repository shows as
+  `not connected` with `registered for another repository`. Gemini CLI and `agy` only list their servers: the
+  row says `connected` and that the repository cannot be told.
+- Connecting needs the project's repository, not its state database: a project that is only in
+  `projects.toml` can be connected too.
+- A session of the client that is already open does not see the change: start a new one.
 
 ## The queue: groups of next action
 
@@ -132,11 +183,37 @@ The theme comes from, in order: `NO_COLOR` or `TERM=dumb` (forces `neutral` with
 nothing), then `--theme`, then `tui.toml`, then `nordic`.
 
 ```toml
-# ~/.config/bifrost/tui.toml (both keys optional)
+# ~/.config/bifrost/tui.toml (every key optional)
 [tui]
 theme = "neutral"        # nordic | neutral
 poll_interval = 1.0      # seconds between two reads of the event log (positive number)
 ```
+
+### Your own colors
+
+The same file takes your colors. It is yours alone: it lives in your home, outside every repository, so
+nothing is shared with the other users of a project and there is nothing to ignore in git. Without the keys
+below (or without the file) both themes look exactly as they ship.
+
+```toml
+[tui]
+palette = "dracula"      # a ready-made palette; the only one so far
+
+[tui.colors]             # your own, key by key; each one goes over the palette
+primary = "#BD93F9"
+background = "#282A36"
+```
+
+- `palette` sets all the colors at once. `[tui.colors]` changes only the keys it names, over the palette when
+  there is one and over the theme's own colors when there is not.
+- The keys are `primary`, `secondary`, `accent`, `warning`, `error`, `success`, `foreground`, `background`,
+  `surface`, `panel`, and the Bifröst bar's `bridge-red`, `bridge-green`, `bridge-blue`, `bridge-unlit` and
+  `bridge-sweep`. A color is written `"#RRGGBB"`.
+- The colors apply to both themes: `t` still switches the names and the Norse effects, not your colors. A light
+  `background` makes the theme a light one, so the text shades follow.
+- `NO_COLOR` and `TERM=dumb` still win: they drop the colors.
+- An unknown palette, an unknown key or a value that is not `"#RRGGBB"` is an error (`TUI_CONFIG_INVALID`) that
+  names the file and the key; nothing is ignored silently.
 
 ## Norse effects (nordic only)
 

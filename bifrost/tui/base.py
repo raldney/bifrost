@@ -1,9 +1,9 @@
 """The state every part of the app shares, and the helpers with no dependency on a tab.
 
 `BifrostApp` (`app.py`) is built in layers, each one a module: this base, the tables
-(`tables.py`), one module per file-backed tab (`docs_tab.py`, `brain_tab.py`, `dash_tab.py`), the
-reads and the live poll (`live.py`) and the writes (`writes.py`). A layer only calls the ones
-below it.
+(`tables.py`), one module per tab read from outside the database (`docs_tab.py`, `brain_tab.py`,
+`dash_tab.py`, `clients_tab.py`), the reads and the live poll (`live.py`) and the writes
+(`writes.py`). A layer only calls the ones below it.
 """
 
 import sqlite3
@@ -19,10 +19,10 @@ from textual.css.query import NoMatches
 from textual.widgets import DataTable, Input, Static, TabbedContent, Tree
 from textual.worker import Worker
 
-from bifrost import core, overview
+from bifrost import connect, core, overview
 from bifrost.brain import index as brain_index
 from bifrost.errors import BifrostError
-from bifrost.tui import actions, load, norse, themes
+from bifrost.tui import actions, clients, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.bridge import Bridge
 from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, Appearance
@@ -30,11 +30,13 @@ from bifrost.tui.themes import DEFAULT_POLL_INTERVAL, Appearance
 STRIP_PADDING = 2  # the strip's side padding, in cells
 DATA_KEYS = ("queue", "pending", "verdicts", "agents", "memory", "events")
 NO_PROJECTS = "no projects on this machine"
+NEW_PROJECT_HINT = "N: new project from a task"
 NO_SELECTION = "pick a project on the left (enter)"
 # The write keys, and the tab each one belongs to (None: any tab of the project).
 WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
-    "merge": "queue", "abandon": "queue",
+    "merge": "queue", "abandon": "queue", "connect": "agents", "disconnect": "agents",
+    "new_project": None,
 }  # fmt: skip
 DOC_TITLE_WIDTH = 30
 LOADING = "loading..."
@@ -90,7 +92,17 @@ class AppBase(App[None]):
         self._brain_kind: str | None = None
         self._brain_all = False
         self._brain_shown: brain_index.Hit | None = None
-        for theme in themes.build_textual_themes():
+        self._clients: tuple[clients.ClientRow, ...] | None = None  # None: not asked yet
+        self._clients_loading = False
+        self._clients_seq: int = 0  # the newest check of the clients: an older answer is dropped
+        # How the clients' command lines are run and found; tests put fakes here.
+        self._client_runner: connect.Runner = clients.quiet_runner
+        self._client_lookup: connect.Lookup | None = None
+        # The write running outside the state database (a client, a new project): its label and
+        # what to do when it ends.
+        self._side_ctx: tuple[str, Callable[[actions.Done | None], None]] | None = None
+        self._start_dir = Path.cwd()  # where the TUI was opened: the new project's default
+        for theme in themes.build_textual_themes(appearance.colors):
             self.register_theme(theme)
         self.theme = appearance.theme
 

@@ -280,3 +280,15 @@ Screen.-frames #brain-filter {
 .arc-2 {
     color: $bridge-blue;
 }
+
+/* The Agents tab: the sessions connected now, then the MCP clients. Each table is as tall as its
+rows, so the clients sit right under the sessions. */
+#agents-table,
+#clients-table {
+    height: auto;
+    max-height: 50%;
+}
+
+#clients-heading {
+    margin-top: 1;
+}

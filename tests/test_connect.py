@@ -285,8 +285,8 @@ def test_opencode_disconnect_and_diagnostic(tmp_path, monkeypatch):
     monkeypatch.setenv("BIFROST_OPENCODE_CONFIG", str(tmp_path / "oc.json"))
     find = lambda c: f"/bin/{c}"  # noqa: E731
     connect.connect(tmp_path, ["opencode"], lookup=find)
-    assert connect._registered("opencode", tmp_path, None).ok  # type: ignore[arg-type]
+    assert connect.registered("opencode", tmp_path, None).ok  # type: ignore[arg-type]
     other = tmp_path / "outro"
-    assert "points to" in connect._registered("opencode", other, None).detail  # type: ignore[arg-type]
+    assert "points to" in connect.registered("opencode", other, None).detail  # type: ignore[arg-type]
     assert connect.disconnect(tmp_path, ["opencode"], lookup=find)[0].action == "removed"
-    assert not connect._registered("opencode", tmp_path, None).ok  # type: ignore[arg-type]
+    assert not connect.registered("opencode", tmp_path, None).ok  # type: ignore[arg-type]

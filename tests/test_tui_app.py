@@ -203,3 +203,24 @@ def test_textual_themes_are_named_and_dark():
     nordic, neutral = build_textual_themes()
     assert (nordic.name, neutral.name) == (NORDIC, NEUTRAL)
     assert nordic.dark and neutral.dark
+
+
+def test_the_users_colors_are_the_ones_the_app_draws_with(tmp_path: Path):
+    colors = {"primary": "#BD93F9", "bridge-red": "#FF5555"}
+    appearance = resolve_appearance(flag=None, env={}, config_theme=None, colors=colors)
+    app = BifrostApp(
+        state_root=tmp_path / "state",
+        registry=tmp_path / "projects.toml",
+        appearance=appearance,
+    )
+
+    async def scenario() -> dict[str, str]:
+        async with app.run_test(size=(100, 30)) as pilot:
+            await pilot.press("t")  # the colors stay under the other theme too
+            return app.get_css_variables()
+
+    variables = run(scenario)
+    assert app.theme == NEUTRAL
+    assert variables["primary"] == "#BD93F9"
+    assert variables["bridge-red"] == "#FF5555"
+    assert variables["bridge-green"] == "#7A7A7A"

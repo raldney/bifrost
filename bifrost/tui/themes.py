@@ -6,9 +6,10 @@ force `neutral` with ASCII glyphs, and nothing else overrides that.
 """
 
 import math
+import re
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeIs
 
@@ -107,16 +108,58 @@ _TITLE_RUNE = "ᛒ"
 
 DEFAULT_POLL_INTERVAL = 1.0  # seconds between two reads of the event log
 
+# The colors a user may set in `[tui.colors]`: the ten of a Textual theme, then the bridge's.
+_BASE_COLORS = (
+    "primary",
+    "secondary",
+    "accent",
+    "warning",
+    "error",
+    "success",
+    "foreground",
+    "background",
+    "surface",
+    "panel",
+)
+_BRIDGE_COLORS = ("bridge-red", "bridge-green", "bridge-blue", "bridge-unlit", "bridge-sweep")
+COLOR_KEYS = (*_BASE_COLORS, *_BRIDGE_COLORS)
+_HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+
+# Ready-made palettes for `[tui] palette`. Dracula has no blue: the bridge's third band is its
+# purple.
+_PALETTES: Mapping[str, Mapping[str, str]] = {
+    "dracula": {
+        "primary": "#BD93F9",
+        "secondary": "#6272A4",
+        "accent": "#FF79C6",
+        "warning": "#FFB86C",
+        "error": "#FF5555",
+        "success": "#50FA7B",
+        "foreground": "#F8F8F2",
+        "background": "#282A36",
+        "surface": "#2B2E3B",
+        "panel": "#313442",
+        "bridge-red": "#FF5555",
+        "bridge-green": "#50FA7B",
+        "bridge-blue": "#BD93F9",
+        "bridge-unlit": "#44475A",
+        "bridge-sweep": "#F8F8F2",
+    },
+}
+PALETTE_NAMES = tuple(_PALETTES)
+
 
 @dataclass(frozen=True)
 class Appearance:
     """The theme in use. `forced` means it cannot change at runtime (NO_COLOR, TERM=dumb).
-    `reduced_motion` is set by BIFROST_REDUCED_MOTION: no shimmer, whatever the theme."""
+    `reduced_motion` is set by BIFROST_REDUCED_MOTION: no shimmer, whatever the theme.
+    `colors` are the user's own (`read_colors`), laid over both themes; empty when forced."""
 
     theme: str
     ascii_only: bool
     forced: bool
     reduced_motion: bool = False
+    colors: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 def label(theme: str, key: str) -> str:
@@ -174,19 +217,26 @@ def app_title(theme: str, *, ascii_only: bool) -> str:
 
 
 def resolve_appearance(
-    *, flag: str | None, env: Mapping[str, str], config_theme: str | None
+    *,
+    flag: str | None,
+    env: Mapping[str, str],
+    config_theme: str | None,
+    colors: Mapping[str, str] | None = None,
 ) -> Appearance:
     """Precedence: NO_COLOR (set at all) or TERM=dumb, then `--theme`, then the config file,
-    then nordic."""
+    then nordic. `colors` (the user's, from `read_colors`) apply to whichever theme is chosen,
+    and are dropped when the environment forces the colorless one."""
     reduced = "BIFROST_REDUCED_MOTION" in env
     if "NO_COLOR" in env or env.get("TERM") == "dumb":
         return Appearance(NEUTRAL, ascii_only=True, forced=True, reduced_motion=reduced)
+    chosen = NORDIC
     if flag is not None:
-        return Appearance(_known(flag), ascii_only=False, forced=False, reduced_motion=reduced)
-    if config_theme is not None:
+        chosen = _known(flag)
+    elif config_theme is not None:
         chosen = _known(config_theme)
-        return Appearance(chosen, ascii_only=False, forced=False, reduced_motion=reduced)
-    return Appearance(NORDIC, ascii_only=False, forced=False, reduced_motion=reduced)
+    return Appearance(
+        chosen, ascii_only=False, forced=False, reduced_motion=reduced, colors=dict(colors or {})
+    )
 
 
 def default_config_path() -> Path:
@@ -221,6 +271,44 @@ def read_poll_interval(path: Path) -> float:
     return float(value)
 
 
+def read_colors(path: Path) -> dict[str, str]:
+    """The user's colors: the `[tui] palette` preset, then each `[tui.colors]` key over it.
+    Neither set gives an empty dict, which keeps every theme as it ships."""
+    table = _read_tui_table(path)
+    if table is None:
+        return {}
+    colors: dict[str, str] = {}
+    palette = table.get("palette")
+    if palette is not None:
+        if not isinstance(palette, str) or palette not in _PALETTES:
+            raise BifrostError(
+                f"invalid {path}: [tui] palette must be one of {', '.join(PALETTE_NAMES)}",
+                code="TUI_CONFIG_INVALID",
+            )
+        colors.update(_PALETTES[palette])
+    own: object = table.get("colors")
+    if own is None:
+        return colors
+    if not _is_table(own):
+        raise BifrostError(
+            f"invalid {path}: [tui.colors] must be a table", code="TUI_CONFIG_INVALID"
+        )
+    for key, value in own.items():
+        if key not in COLOR_KEYS:
+            raise BifrostError(
+                f"invalid {path}: [tui.colors] has no key '{key}'; "
+                f"the keys are {', '.join(COLOR_KEYS)}",
+                code="TUI_CONFIG_INVALID",
+            )
+        if not isinstance(value, str) or not _HEX_COLOR.fullmatch(value):
+            raise BifrostError(
+                f'invalid {path}: [tui.colors] {key} must be a color like "#BD93F9"',
+                code="TUI_CONFIG_INVALID",
+            )
+        colors[key] = value
+    return colors
+
+
 def _read_tui_table(path: Path) -> dict[str, object] | None:
     """The `[tui]` table of the config file, or None when the file or the table is missing."""
     if not path.is_file():
@@ -244,55 +332,83 @@ def _bad_interval(path: Path) -> BifrostError:
     )
 
 
-def build_textual_themes() -> tuple[Theme, Theme]:
-    """The two Textual themes, as (nordic, neutral). Imports Textual only when called."""
+# Each theme's colors as it ships. The bridge bands of nordic are the banner's
+# (docs/assets/bifrost-banner.svg) and its unlit part is nord3. Neutral never draws the bridge:
+# its bridge colors are plain greys, so nothing is colored.
+_THEME_COLORS: Mapping[str, Mapping[str, str]] = {
+    NORDIC: {
+        "primary": "#88C0D0",
+        "secondary": "#81A1C1",
+        "accent": "#B48EAD",
+        "warning": "#EBCB8B",
+        "error": "#BF616A",
+        "success": "#A3BE8C",
+        "foreground": "#D8DEE9",
+        "background": "#2E3440",
+        "surface": "#3B4252",
+        "panel": "#434C5E",
+        "bridge-red": "#e8553d",
+        "bridge-green": "#3fbf7f",
+        "bridge-blue": "#4d7cf0",
+        "bridge-unlit": "#4c566a",
+        "bridge-sweep": "#eceff4",
+    },
+    NEUTRAL: {
+        "primary": "#A8A8A8",
+        "secondary": "#8A8A8A",
+        "accent": "#B8B8B8",
+        "warning": "#BFAE7A",
+        "error": "#C07A7A",
+        "success": "#8FAE8F",
+        "foreground": "#D0D0D0",
+        "background": "#1C1C1C",
+        "surface": "#262626",
+        "panel": "#303030",
+        "bridge-red": "#7A7A7A",
+        "bridge-green": "#7A7A7A",
+        "bridge-blue": "#7A7A7A",
+        "bridge-unlit": "#3A3A3A",
+        "bridge-sweep": "#A8A8A8",
+    },
+}
+
+
+def theme_colors(theme: str, colors: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Every color of a theme (`COLOR_KEYS`), with the user's `colors` over the shipped ones."""
+    return {**_THEME_COLORS[_known(theme)], **(colors or {})}
+
+
+def build_textual_themes(colors: Mapping[str, str] | None = None) -> tuple[Theme, Theme]:
+    """The two Textual themes, as (nordic, neutral), with the user's `colors` laid over both.
+    Imports Textual only when called."""
     from textual.theme import Theme
 
-    nordic = Theme(
-        name=NORDIC,
-        primary="#88C0D0",
-        secondary="#81A1C1",
-        accent="#B48EAD",
-        warning="#EBCB8B",
-        error="#BF616A",
-        success="#A3BE8C",
-        foreground="#D8DEE9",
-        background="#2E3440",
-        surface="#3B4252",
-        panel="#434C5E",
-        dark=True,
-        # The bridge bands are the banner's (docs/assets/bifrost-banner.svg); unlit is nord3.
-        variables={
-            "bridge-red": "#e8553d",
-            "bridge-green": "#3fbf7f",
-            "bridge-blue": "#4d7cf0",
-            "bridge-unlit": "#4c566a",
-            "bridge-sweep": "#eceff4",
-        },
-    )
-    neutral = Theme(
-        name=NEUTRAL,
-        primary="#A8A8A8",
-        secondary="#8A8A8A",
-        accent="#B8B8B8",
-        warning="#BFAE7A",
-        error="#C07A7A",
-        success="#8FAE8F",
-        foreground="#D0D0D0",
-        background="#1C1C1C",
-        surface="#262626",
-        panel="#303030",
-        dark=True,
-        # Neutral never draws the bridge: its variables are plain greys, so nothing is colored.
-        variables={
-            "bridge-red": "#7A7A7A",
-            "bridge-green": "#7A7A7A",
-            "bridge-blue": "#7A7A7A",
-            "bridge-unlit": "#3A3A3A",
-            "bridge-sweep": "#A8A8A8",
-        },
-    )
-    return nordic, neutral
+    def build(name: str) -> Theme:
+        chosen = theme_colors(name, colors)
+        return Theme(
+            name=name,
+            primary=chosen["primary"],
+            secondary=chosen["secondary"],
+            accent=chosen["accent"],
+            warning=chosen["warning"],
+            error=chosen["error"],
+            success=chosen["success"],
+            foreground=chosen["foreground"],
+            background=chosen["background"],
+            surface=chosen["surface"],
+            panel=chosen["panel"],
+            dark=_is_dark(chosen["background"]),
+            variables={key: chosen[key] for key in _BRIDGE_COLORS},
+        )
+
+    return build(NORDIC), build(NEUTRAL)
+
+
+def _is_dark(color: str) -> bool:
+    """Whether a `#RRGGBB` background is a dark one (by perceived brightness): Textual derives
+    its text and muted shades from that."""
+    red, green, blue = (int(color[i : i + 2], 16) for i in (1, 3, 5))
+    return 0.299 * red + 0.587 * green + 0.114 * blue < 128
 
 
 def _is_table(value: object) -> TypeIs[dict[str, object]]:

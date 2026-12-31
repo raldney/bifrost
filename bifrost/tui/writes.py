@@ -5,22 +5,27 @@ import os
 import queue
 import sqlite3
 from collections.abc import Callable, Mapping
+from contextlib import suppress
+from pathlib import Path
 
 from rich.text import Text
+from textual.css.query import NoMatches
 from textual.widgets import RichLog
 
 from bifrost import config as config_module
-from bifrost import overview
+from bifrost import newproject, overview
 from bifrost.errors import BifrostError
-from bifrost.tui import actions, dialogs, load
+from bifrost.tui import actions, clients, dialogs, load
 from bifrost.tui.actions import Done
 from bifrost.tui.base import NO_SELECTION, WRITE_TAB
 from bifrost.tui.dialogs import Field
 from bifrost.tui.live import LiveMixin
+from bifrost.tui.new_project_modal import NewProjectScreen
 
 _CLAIM_TABS = frozenset({"queue", "reviews"})
 _ACK_TABS = frozenset({"reviews"})
 _GRANT_TABS = frozenset({"queue"})
+NO_CLIENT = "no client selected: move the cursor to a client in the MCP CLIENTS list"
 _ANSWER_POLL_S = 0.25  # how often a worker waiting for the owner checks that the app still runs
 
 
@@ -216,6 +221,157 @@ class WritesMixin(LiveMixin):
 
         self._ask(dialog, run)
 
+    def _client_target(self, action: str) -> tuple[Path, clients.ClientRow] | None:
+        """The repository and the client under the cursor, for `connect` and `disconnect`. They
+        need no state database: only the repository and the client installed."""
+        if not self._on_its_tab(action):
+            return None
+        if self._writing:
+            self._refuse(actions.BUSY)
+            return None
+        project = self.selected
+        if project is None:
+            self._refuse(NO_SELECTION)
+            return None
+        if project.repo is None:
+            self._refuse(actions.REPO_UNKNOWN)
+            return None
+        row = self._client_under_cursor()
+        if row is None:
+            self._refuse(NO_CLIENT)
+            return None
+        if not row.installed:
+            self._refuse(f"{row.client} is not installed on this machine")
+            return None
+        return project.repo, row
+
+    def action_connect(self) -> None:
+        target = self._client_target("connect")
+        if target is None:
+            return
+        repo, row = target
+
+        def run(values: dict[str, str]) -> None:
+            agent = values["agent"].strip()
+            self._start_client_write(
+                f"connect {row.client}",
+                lambda: clients.connect_client(
+                    repo,
+                    row.client,
+                    agent,
+                    runner=self._client_runner,
+                    lookup=self._client_lookup,
+                ),
+            )
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"connect {row.client} to {repo.name}",
+            fields=(Field("agent", "agent id (--agent)", row.agent),),
+            describe=lambda values: clients.connect_preview(repo, row.client, values["agent"]),
+            check=lambda values: clients.agent_error(values["agent"]),
+        )
+        self._ask(dialog, run)
+
+    def action_disconnect(self) -> None:
+        target = self._client_target("disconnect")
+        if target is None:
+            return
+        repo, row = target
+        dialog = dialogs.ConfirmScreen(
+            title=f"disconnect {row.client}",
+            fields=(),
+            describe=lambda _values: clients.disconnect_preview(repo, row.client),
+            check=lambda _values: None,
+        )
+        self._ask(
+            dialog,
+            lambda _values: self._start_client_write(
+                f"disconnect {row.client}",
+                lambda: clients.disconnect_client(
+                    repo, row.client, runner=self._client_runner, lookup=self._client_lookup
+                ),
+            ),
+        )
+
+    def action_new_project(self) -> None:
+        """`N`: a project from a task, in the directory the owner names. Works with no project
+        selected, and on a directory that already is one (the task is added to its queue)."""
+        if self._writing:
+            self._refuse(actions.BUSY)
+            return
+
+        def answered(values: dict[str, str] | None) -> None:
+            if values is not None:
+                self._create_project(values)
+
+        self.push_screen(NewProjectScreen(str(self._start_dir)), callback=answered)
+
+    def _create_project(self, values: dict[str, str]) -> None:
+        made: list[newproject.Created] = []
+
+        def operation() -> Done:
+            created = newproject.create(
+                Path(values["directory"]),
+                title=values["title"],
+                task=values["task"],
+                base_branch=values["base"],
+                touches=newproject.parse_touches(values["touches"]),
+                state_root=self._state_dir,
+                opener=self._opener,
+            )
+            made.append(created)
+            return Done(
+                f"project {created.repo.name}: unit {created.unit} is in the queue", frozenset()
+            )
+
+        def after(done: Done | None) -> None:
+            if done is None or not made:
+                return
+            for warning in made[0].warnings:
+                self.notify(warning, title="bifrost", severity="warning", timeout=15)
+            self._preselect = made[0].project
+            self.run_worker(
+                self._load_projects, thread=True, exclusive=True, group="projects",
+                exit_on_error=False,
+            )  # fmt: skip
+
+        self._start_side_write("new project", operation, after)
+
+    def _start_client_write(self, label: str, operation: Callable[[], Done]) -> None:
+        # also after a failure: a registration may have been removed
+        self._start_side_write(label, operation, lambda _done: self._load_clients())
+
+    def _start_side_write(
+        self, label: str, operation: Callable[[], Done], after: Callable[[Done | None], None]
+    ) -> None:
+        """Like `_start_write`, for a change made outside the state database the screen shows (a
+        client's registration, a new project): one at a time with the writes, then `after`."""
+        self._writing = True
+        self._side_ctx = (label, after)
+
+        def work() -> None:
+            try:
+                done = operation()
+            except (BifrostError, OSError, ValueError, sqlite3.Error) as exc:
+                self._post(self._finish_side_write, None, str(exc))
+                return
+            self._post(self._finish_side_write, done, None)
+
+        self.run_worker(work, thread=True, group="side-write", exit_on_error=False)
+
+    def _finish_side_write(self, done: Done | None, error: str | None) -> None:
+        self._writing = False
+        if self._side_ctx is None:
+            return
+        label, after = self._side_ctx
+        self._side_ctx = None
+        if done is None:
+            self.notify(f"{label} failed: {error}", title="bifrost", severity="error", timeout=10)
+        else:
+            self._clear_refusal()
+            self.notify(done.message, title="bifrost", severity="information")
+        after(done)
+
     def _ask_owner(self, question: str, preview: actions.Preview) -> bool:
         """The owner's answer, asked from a worker thread: the modal opens on the UI loop and the
         worker waits for `y` (True) or a cancel (False). If the app stops meanwhile: False."""
@@ -247,7 +403,9 @@ class WritesMixin(LiveMixin):
         log.write(Text(header))
 
     def _log_line(self, text: str) -> None:
-        self.query_one("#action-log", RichLog).write(Text(text))
+        # A worker can end after the owner quit: the screen is gone and there is nowhere to write.
+        with suppress(NoMatches):
+            self.query_one("#action-log", RichLog).write(Text(text))
 
     def _log_from_worker(self, text: str) -> None:
         self._post(self._log_line, text)
