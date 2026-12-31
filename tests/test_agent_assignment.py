@@ -212,3 +212,70 @@ def test_tui_formats_single_and_multi_agent_assignments() -> None:
     text = fmt.detail_text(detail, ascii_only=True)
     assert "implementers: claude, gemini (multi-agent)" in text
     assert "reviewers: claude, owner (multi-agent)" in text
+
+
+def test_default_routing_config_auto_assign_and_plan_assign_cli(
+    con: Any, repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bifrost import cli, config, routing
+
+    # Specialty heuristics cover security, frontend, docs/spec, verification, and fullstack
+    assert routing.suggest(lane="seguranca") == (("claude",), ("gemini",))
+    assert routing.suggest(lane="frontend") == (("gemini",), ("claude",))
+    assert routing.suggest(lane="especificacao", review="human") == (("gemini",), ("owner",))
+    assert routing.suggest(lane="verificacao") == (("claude",), ("gemini", "owner"))
+    assert routing.suggest(lane="catalogo") == (("claude", "gemini"), ("claude", "gemini"))
+    assert routing.suggest(touches=("frontend/src/App.tsx",)) == (("gemini",), ("claude",))
+    assert routing.suggest(touches=("frontend/a.tsx", "backend/a.py")) == (
+        ("claude", "gemini"),
+        ("claude", "gemini"),
+    )
+
+    # [routing] config parses cleanly with per-lane override
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text(
+        """
+[routing]
+auto_assign = true
+
+[routing.lanes.custom]
+implementers = ["gemini"]
+reviewers = ["owner"]
+""",
+        encoding="utf-8",
+    )
+    cfg = config.load(repo)
+    assert cfg.routing.auto_assign is True
+    assert routing.suggest(lane="custom", routing=cfg.routing) == (("gemini",), ("owner",))
+
+    # `plan sync` with auto_assign=true fills missing assignments automatically
+    units_dir = repo / "docs" / "plans" / "units"
+    units_dir.mkdir(parents=True)
+    (units_dir / "_common.md").write_text("# Common\n", encoding="utf-8")
+    (units_dir / "ut-1.md").write_text(
+        '+++\nid = "r-1"\ntitle = "Auth"\nlane = "seguranca"\ntouches = ["backend/auth.py"]\n+++\n',
+        encoding="utf-8",
+    )
+    (units_dir / "ut-2.md").write_text(
+        '+++\nid = "r-2"\ntitle = "UI"\nlane = "frontend"\ntouches = ["frontend/App.tsx"]\n+++\n',
+        encoding="utf-8",
+    )
+    plan.synchronize(
+        con,
+        repo,
+        plan.read_units(units_dir, config=cfg),
+        base_branch="integ",
+        plan="docs/plans/r.md",
+        config=cfg,
+    )
+    assert core.phase_card(con, "r-1")["implementers"] == ["claude"]
+    assert core.phase_card(con, "r-1")["reviewers"] == ["gemini"]
+    assert core.phase_card(con, "r-2")["implementers"] == ["gemini"]
+    assert core.phase_card(con, "r-2")["reviewers"] == ["claude"]
+
+    # `bifrost plan assign` stamps implementers/reviewers into unit frontmatter
+    db = tmp_path / "estado" / "state.db"
+    assert cli.main(["--repo", str(repo), "--db", str(db), "plan", "assign", str(units_dir)]) == 0
+    capsys.readouterr()
+    assert 'implementers = ["claude"]' in (units_dir / "ut-1.md").read_text(encoding="utf-8")
+    assert 'implementers = ["gemini"]' in (units_dir / "ut-2.md").read_text(encoding="utf-8")

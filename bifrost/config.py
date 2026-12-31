@@ -31,7 +31,6 @@ DEFAULT_COMMON_RULES = Path("_common.md")
 _LEGACY_COMMON_RULES = Path("_comum.md")  # the default before the English rename
 _SLOT = re.compile(r"\{slot(?:\+(\d+))?\}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_SLOT = re.compile(r"\{slot(?:\+(\d+))?\}")
 _LEGACY_FILES_PLACEHOLDER = "{arquivos}"
 
 # Old (Portuguese) spelling -> English key. The old one is still read; `legacy_keys` lists it.
@@ -122,6 +121,24 @@ class DocsCfg:
 
 
 @dataclass(frozen=True)
+class LaneRoute:
+    """Explicit `(implementers, reviewers)` override for one lane in `[routing.lanes.<lane>]`."""
+
+    implementers: tuple[str, ...] = ()
+    reviewers: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RoutingCfg:
+    """`[routing]`: automatic agent-to-Norn assignment by lane, touches and criticality."""
+
+    auto_assign: bool = False
+    default_implementers: tuple[str, ...] = ("claude", "gemini")
+    default_reviewers: tuple[str, ...] = ("claude", "gemini")
+    lanes: dict[str, LaneRoute] = field(default_factory=dict[str, LaneRoute])
+
+
+@dataclass(frozen=True)
 class Config:
     # item with a trailing "/" = directory prefix; without a trailing "/" = exact file path
     critical_paths: tuple[str, ...] = ()
@@ -154,11 +171,7 @@ class Config:
     returned_expiry_minutes: int = 0
     plan_review: bool = False  # every phase needs an approved plan before its code review
     plan_reviewer: str = "agent"  # who approves a plan: "agent" (another agent) or "owner"
-
-    max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
-    max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
-    review_other_family: bool = False  # the reviewer must be of another agent family
-    stalled_after_minutes: int = 120  # a phase in progress with no commit this long is stalled
+    routing: RoutingCfg = field(default_factory=RoutingCfg)
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -460,6 +473,42 @@ def _phase_env(key: str, value: Any) -> dict[str, str]:
     return output
 
 
+def _routing(key: str, value: Any) -> RoutingCfg:
+    t = _table(key, value)
+    unknown = sorted(set(t) - {"auto_assign", "default_implementers", "default_reviewers", "lanes"})
+    if unknown:
+        raise ValueError(f"'{key}.{unknown[0]}' is not a valid key")
+    auto_assign = _boolean(f"{key}.auto_assign", t["auto_assign"]) if "auto_assign" in t else False
+    def_impl = (
+        _items_tuple(f"{key}.default_implementers", t["default_implementers"])
+        if "default_implementers" in t
+        else ("claude", "gemini")
+    )
+    def_rev = (
+        _items_tuple(f"{key}.default_reviewers", t["default_reviewers"])
+        if "default_reviewers" in t
+        else ("claude", "gemini")
+    )
+    lanes: dict[str, LaneRoute] = {}
+    for lane_name, raw_lane in _table(f"{key}.lanes", t.get("lanes", {})).items():
+        lt = _table(f"{key}.lanes.{lane_name}", raw_lane)
+        bad = sorted(set(lt) - {"implementers", "reviewers"})
+        if bad:
+            raise ValueError(f"'{key}.lanes.{lane_name}.{bad[0]}' is not a valid key")
+        lanes[str(lane_name).strip().lower()] = LaneRoute(
+            implementers=_items_tuple(
+                f"{key}.lanes.{lane_name}.implementers", lt.get("implementers", [])
+            ),
+            reviewers=_items_tuple(f"{key}.lanes.{lane_name}.reviewers", lt.get("reviewers", [])),
+        )
+    return RoutingCfg(
+        auto_assign=auto_assign,
+        default_implementers=def_impl,
+        default_reviewers=def_rev,
+        lanes=lanes,
+    )
+
+
 _READERS: dict[str, Callable[[str, Any], Any]] = {
     "critical_paths": _items_tuple,
     "protected_branches": _item_set,
@@ -485,6 +534,7 @@ _READERS: dict[str, Callable[[str, Any], Any]] = {
     "returned_expiry_minutes": _count,
     "plan_review": _flag,
     "plan_reviewer": _plan_reviewer,
+    "routing": _routing,
 }
 
 

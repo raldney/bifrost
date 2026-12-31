@@ -29,7 +29,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from bifrost import core, frontmatter
+from bifrost import core, frontmatter, routing
 from bifrost.config import Config, command_list
 from bifrost.log import log
 
@@ -260,6 +260,7 @@ def synchronize(
     data: list[dict[str, Any]] = []
     for f in units:
         prefix, _, phase = f.id.partition("-")
+        impls, revs = routing.resolve(f, cfg)
         data.append(
             {"id": f.id, "plan": prefix, "phase": phase or f.id, "slug": f.file.stem,
              "title": f.title, "instructions": _instruction(f, common_rules),
@@ -268,7 +269,7 @@ def synchronize(
              "lane": f.lane, "touches": list(f.touches), "blocked_by": list(f.depends_on),
              "checks": list(f.checks), "stack_on": f.stack_on, "plan_review": f.plan_review,
              "review": f.review,
-             "implementers": list(f.implementers), "reviewers": list(f.reviewers),
+             "implementers": list(impls), "reviewers": list(revs),
              **({"branch": f.branch} if f.branch else {})}
         )  # fmt: skip
     before = {

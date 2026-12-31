@@ -94,6 +94,11 @@ _DESCRIPTIONS: dict[str, str] = {
         "`dir:/abs/path`, required), `name` (stable repository key), `interval` (seconds between "
         "automatic pushes, 0 = manual), `keep` (snapshots kept). Absent = off."
     ),
+    "routing": (
+        "Per-Norn agent routing: `auto_assign = true` assigns `implementers` and `reviewers` "
+        "automatically by lane, touches and criticality (overridable per unit or in "
+        "`[routing.lanes.<lane>]`)."
+    ),
 }
 _EXAMPLES = {
     "phase_env": '{ APP_KEY_PREFIX = "dev-{agent}" }',
@@ -110,9 +115,13 @@ _EXAMPLES = {
         '{ strategy = "direct", pr_draft = false, checks = ["make check"], cwd = ".", '
         'worktree = "../integration", after = [] }'
     ),
+    "routing": (
+        '{ auto_assign = false, default_implementers = ["claude", "gemini"], '
+        'default_reviewers = ["claude", "gemini"] }'
+    ),
 }
 _RAW = frozenset(
-    {"review_gate", "merge", "sync", "docs", "phase_env"}
+    {"review_gate", "merge", "sync", "docs", "phase_env", "routing"}
 )  # TOML tables: the example is already TOML text
 
 

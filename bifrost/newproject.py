@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from bifrost import config as config_module
-from bifrost import core, plan
+from bifrost import core, plan, routing
 from bifrost import init as init_module
 from bifrost.errors import BifrostError
 
@@ -122,15 +122,33 @@ def _next_unit(root: Path, units_dir: Path, cfg: config_module.Config) -> tuple[
     return f"{prefix}-{number}", units_dir / f"ut-{number}.md"
 
 
-def _unit_text(unit: str, title: str, task: str, touches: Sequence[str]) -> str:
+def _unit_text(
+    unit: str,
+    title: str,
+    task: str,
+    touches: Sequence[str],
+    *,
+    implementers: Sequence[str] = (),
+    reviewers: Sequence[str] = (),
+) -> str:
     # A JSON string is a valid TOML basic string: quotes, backslashes and newlines are escaped.
     patterns = ", ".join(json.dumps(pattern) for pattern in touches)
+    impl_line = (
+        f"implementers = [{', '.join(json.dumps(x) for x in implementers)}]\n"
+        if implementers
+        else ""
+    )
+    rev_line = (
+        f"reviewers = [{', '.join(json.dumps(x) for x in reviewers)}]\n" if reviewers else ""
+    )
     return (
         "+++\n"
         f"id = {json.dumps(unit)}\n"
         f"title = {json.dumps(title, ensure_ascii=False)}\n"
         "priority = 1\n"
         f"touches = [{patterns}]\n"
+        f"{impl_line}"
+        f"{rev_line}"
         "+++\n\n"
         f"# {title}\n\n"
         "## Task\n\n"
@@ -206,7 +224,13 @@ def create(
     if not rules.exists():
         rules.write_text(_COMMON_RULES, encoding="utf-8")
         written.append(rules)
-    unit_file.write_text(_unit_text(unit, title.strip(), task, touches), encoding="utf-8")
+    impls, revs = routing.suggest(
+        lane=None, touches=touches, title=title.strip(), routing=cfg.routing
+    )
+    unit_file.write_text(
+        _unit_text(unit, title.strip(), task, touches, implementers=impls, reviewers=revs),
+        encoding="utf-8",
+    )
     written.append(unit_file)
     committed = False
     if commit:
