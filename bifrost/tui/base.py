@@ -35,8 +35,8 @@ NO_SELECTION = "pick a project on the left (enter)"
 # The write keys, and the tab each one belongs to (None: any tab of the project).
 WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
-    "pr_sync": None, "merge": "queue", "reject": "queue", "abandon": "queue",
-    "connect": "agents", "disconnect": "agents", "new_project": None,
+    "pr_sync": None, "merge": "queue", "reject": "queue", "start_phase": "queue",
+    "abandon": "queue", "connect": "agents", "disconnect": "agents", "new_project": None,
 }  # fmt: skip
 DOC_TITLE_WIDTH = 30
 LOADING = "loading..."

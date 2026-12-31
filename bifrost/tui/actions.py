@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal
 
 from bifrost import config as config_module
-from bifrost import core, overview, owner, plan, pr
+from bifrost import core, factory_config, factory_run, overview, owner, plan, pr
 from bifrost import merge as native_merge
 from bifrost.config import Config
 from bifrost.tui import load
@@ -317,6 +317,88 @@ def reject(
         f"phase {phase} rejected -> back to work queue (review #{res['review']}{suffix})",
         load.ALL_TABS,
     )
+
+
+def load_factory(repo: Path) -> factory_config.Factory | None:
+    """Configured `[factory]` runner for `repo`, or None when unattended runner is off."""
+    return factory_config.load(repo)
+
+
+def start_phase(
+    db: Path,
+    repo: Path,
+    agent: str,
+    phase: str,
+    *,
+    opener: Opener = core.open_db,
+) -> Done:
+    """Manually claim a ready phase and create its worktree, bypassing `max_agents`."""
+    cfg = config_module.load(repo)
+    with closing(opener(db)) as con:
+        res = core.start_phase(
+            con, repo, agent, phase, config=cfg, ignore_agent_limit=True
+        )
+    return Done(
+        f"started {phase} for {agent} ({res['branch']} -> {res['worktree']})",
+        load.ALL_TABS,
+    )
+
+
+def start_phase_factory(
+    db: Path,
+    repo: Path,
+    phase: str,
+    *,
+    opener: Opener = core.open_db,
+) -> Done:
+    """Manually launch a ready phase via the configured `[factory]` `.impl` client, bypassing
+    `max_agents`."""
+    if not owner.interactive_terminal():
+        raise core.BifrostError(owner.terminal_refusal("RUN_NEEDS_OWNER"), code="RUN_NEEDS_OWNER")
+    found = factory_config.load(repo)
+    if found is None:
+        raise core.BifrostError(
+            "factory runner is not configured for this repo", code="FACTORY_OFF"
+        )
+    cfg = config_module.load(repo)
+    with closing(opener(db)) as con:
+        done = factory_run.run_phase(
+            con, repo, found, phase, config=cfg, ignore_agent_limit=True
+        )
+    if done.outcome == "ok":
+        return Done(f"phase {phase} finished (review requested); log: {done.log}", load.ALL_TABS)
+    detail = f": {done.detail}" if done.detail else ""
+    raise core.BifrostError(
+        f"manual run of {phase} {done.outcome}{detail} (log: {done.log})",
+        code="RUN_CLIENT_FAILURE" if done.outcome == "client_failure" else "BIFROST_ERROR",
+    )
+
+
+def start_phase_preview(
+    db: Path,
+    repo: Path,
+    phase: str,
+    agent: str,
+    *,
+    factory: factory_config.Factory | None = None,
+) -> Preview:
+    if factory is not None:
+        cmd = " ".join(factory.impl.command[:4])
+        if len(factory.impl.command) > 4:
+            cmd += " …"
+        effect = (
+            f"Manually launches phase {phase} in the background via the configured [factory] "
+            f".impl client (`{cmd}`, agent `factory-{phase}-impl`, family `{factory.impl.family}`)."
+            "\nBypasses the `max_agents` parallel limit. Press `l` (Live) to watch logs & diffs."
+        )
+        return Preview(effect, _cli_line(db, repo, "run", "--phase", phase))
+    effect = (
+        f"Manually starts phase {phase} for `{agent}`: claims the phase and creates its git "
+        "branch and worktree right away.\n"
+        "Bypasses the `max_agents` parallel limit (still checks blockers and file contention)."
+    )
+    command = f"core.start_phase({phase!r}, agent={agent!r}, ignore_agent_limit=True)"
+    return Preview(effect, command)
 
 
 CRITICAL_NOTE = (

@@ -17,6 +17,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Generator
@@ -108,6 +109,22 @@ def locked(home: Path) -> Generator[None]:
         yield
 
 
+@contextlib.contextmanager
+def locked_phase(home: Path, phase_id: str) -> Generator[None]:
+    """Per-phase lock for manual phase launches so multiple phases can run in parallel without
+    blocking on the global queue lock, while preventing duplicate runs of the same phase."""
+    home.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", phase_id)
+    with (home / f"lock-{safe}").open("a") as held:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise core.BifrostError(
+                f"phase '{phase_id}' is already running", code="RUN_ALREADY_ACTIVE"
+            ) from e
+        yield
+
+
 def _has_attempts(con: sqlite3.Connection) -> bool:
     found = con.execute("SELECT 1 FROM sqlite_master WHERE name='factory_attempts'")
     return found.fetchone() is not None
@@ -188,11 +205,12 @@ class _Watch:
     token: str
     deadline: float
     aborted: str = ""
+    _last_check: float = 0.0
 
     def _reason(self) -> str:
         if (self.runner.home / "stop").exists():
             return "stop file"
-        # its own connection: this runs inside a signal handler
+        # its own connection: this runs inside a signal handler or background poll
         con = sqlite3.connect(self.runner.db, timeout=0.1)
         con.row_factory = sqlite3.Row
         with contextlib.closing(con):
@@ -200,6 +218,21 @@ class _Watch:
         if not sessions and time.monotonic() > self.deadline:
             return f"no session registered the run within {self.runner.start_deadline_s:g} s"
         return _wrong_id(sessions, self.agent)
+
+    def should_abort(self) -> bool:
+        """Polling counterpart to `_tick`, used when running outside the main thread."""
+        now = time.monotonic()
+        if now - self._last_check < TICK_S:
+            return False
+        self._last_check = now
+        try:
+            reason = self._reason()
+        except sqlite3.Error:
+            return False
+        if reason:
+            self.aborted = reason
+            return True
+        return False
 
     def _tick(self, _signum: int, _frame: FrameType | None) -> None:
         try:
@@ -213,6 +246,9 @@ class _Watch:
 
     @contextlib.contextmanager
     def watching(self) -> Generator[None]:
+        if threading.current_thread() is not threading.main_thread():
+            yield
+            return
         previous = signal.signal(signal.SIGALRM, self._tick)
         signal.setitimer(signal.ITIMER_REAL, TICK_S, TICK_S)
         try:
@@ -222,11 +258,13 @@ class _Watch:
             signal.signal(signal.SIGALRM, previous)
 
 
-def _environment(runner: _Runner, run: factory_queue.Run, token: str) -> dict[str, str]:
+def _environment(
+    runner: _Runner, run: factory_queue.Run, token: str, *, ignore_agent_limit: bool = False
+) -> dict[str, str]:
     role = getattr(runner.factory, run.command)
     # the admin tools write any phase: a run is limited to one
     inherited = {k: v for k, v in os.environ.items() if k != "BIFROST_ADMIN"}
-    return {
+    env = {
         **inherited,
         "BIFROST_AGENT": run.agent,
         "BIFROST_FAMILY": role.family,
@@ -239,20 +277,31 @@ def _environment(runner: _Runner, run: factory_queue.Run, token: str) -> dict[st
         "BIFROST_REVIEW": run.review,
         "BIFROST_WORKTREE": run.worktree,
     }
+    if ignore_agent_limit:
+        env["BIFROST_IGNORE_AGENT_LIMIT"] = "1"
+    return env
 
 
-def _launch(runner: _Runner, run: factory_queue.Run, watch: _Watch, path: Path) -> procs.Result:
-    env = _environment(runner, run, watch.token)
+def _launch(
+    runner: _Runner,
+    run: factory_queue.Run,
+    watch: _Watch,
+    path: Path,
+    *,
+    ignore_agent_limit: bool = False,
+) -> procs.Result:
+    env = _environment(runner, run, watch.token, ignore_agent_limit=ignore_agent_limit)
     if shutil.which(run.argv[0], path=env.get("PATH")) is None:
         return procs.Result("not_started", None, 0.0, "", f"{run.argv[0]} not found")
     argv = [sys.executable, "-I", "-c", _WRAPPER, str(path), *run.argv]
+    cancel = None if threading.current_thread() is threading.main_thread() else watch.should_abort
     try:
         with watch.watching():
             # from the repository root, not the worktree: a client reads hooks and server
             # registrations from where it starts, and a branch must not choose them
             return procs.run(
                 argv, cwd=runner.repo, env=env,
-                timeout=runner.factory.timeout_s, grace=runner.grace_s,
+                timeout=runner.factory.timeout_s, grace=runner.grace_s, cancel=cancel,
             )  # fmt: skip
     except _Abort:
         return procs.Result("finished", None, 0.0, "")
@@ -333,14 +382,16 @@ def _prune(runner: _Runner) -> None:
         old.unlink(missing_ok=True)
 
 
-def _one(runner: _Runner, run: factory_queue.Run) -> Done:
+def _one(
+    runner: _Runner, run: factory_queue.Run, *, ignore_agent_limit: bool = False
+) -> Done:
     token = uuid.uuid4().hex
     path = _log_file(runner, run)
     before = runner.con.execute("SELECT COALESCE(MAX(id), 0) FROM reviews").fetchone()[0]
     watch = _Watch(runner, run.agent, token, time.monotonic() + runner.start_deadline_s)
     log(f"{run.command} of {run.phase} as {run.agent}; log: {path}", who="run")
     try:
-        result = _launch(runner, run, watch, path)
+        result = _launch(runner, run, watch, path, ignore_agent_limit=ignore_agent_limit)
     finally:
         with signals.held_back():
             _clean_up(runner, run, token)
@@ -348,6 +399,38 @@ def _one(runner: _Runner, run: factory_queue.Run) -> Done:
     outcome, detail = _judge(runner, run, result, watch, path, before)
     log(f"{run.phase}: {outcome}{f' ({detail})' if detail else ''}", who="run")
     return Done(run.phase, run.command, result.ended, result.exit_code, outcome, detail, str(path))
+
+
+def run_phase(
+    con: sqlite3.Connection,
+    repo: Path,
+    factory: Factory,
+    phase_id: str,
+    *,
+    config: Config,
+    ignore_agent_limit: bool = True,
+    start_deadline_s: float = START_DEADLINE_S,
+    grace_s: float | None = None,
+) -> Done:
+    """Manually launch one ready phase directly via the configured `.impl` client, bypassing
+    `max_agents` when `ignore_agent_limit=True` and using a per-phase lock."""
+    _refuse_nested()
+    home = state_dir(con)
+    runner = _Runner(
+        con, repo, _database(con), home, factory, config, start_deadline_s,
+        GRACE_S if grace_s is None else grace_s,
+    )  # fmt: skip
+    commands = {name: getattr(factory, name).command for name in ("impl", "fix", "rev")}
+    with locked_phase(home, phase_id), signals.unwinding():
+        core.reap_dead(con)
+        reset(con, phase_id)
+        planned = factory_queue.plan_for_phase(
+            con, repo, commands, phase_id, config=config, ignore_agent_limit=ignore_agent_limit
+        )
+        done = _one(runner, planned, ignore_agent_limit=ignore_agent_limit)
+        if done.outcome == "ok":
+            reset(con, phase_id)
+        return done
 
 
 def _plan(

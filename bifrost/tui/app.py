@@ -93,6 +93,7 @@ class BifrostApp(WritesMixin):
         Binding("k", "ack", "ack"),
         Binding("s", "plan_sync", "sync"),
         Binding("P", "pr_sync", "pr sync", show=False),
+        Binding("S", "start_phase", "start"),
         Binding("m", "merge", "merge"),
         Binding("R", "reject", "reject"),
         Binding("a", "abandon", "abandon"),
@@ -262,6 +263,7 @@ class BifrostApp(WritesMixin):
         rows.append(("enter", "open the selected agent's review outcomes", "agents, dash"))
         rows.append(("enter", "show the selected document", "docs"))
         rows.append(("n", "new note for the phase", "phase"))
+        rows.append(("S", "start ready phase manually (bypasses max_agents)", "phase"))
         rows.append(("R", "reject phase back to work queue", "phase"))
         rows.append(("o", "show the phase's document", "phase"))
         rows.append(("esc", "back from the phase screen", "phase"))
@@ -460,12 +462,24 @@ class BifrostApp(WritesMixin):
         }
         return rules.get(action)
 
+    def _is_ready_phase(self, phase_id: str, status: str) -> bool:
+        if status == "ABANDONED":
+            return True
+        if status != "OPEN":
+            return False
+        statuses = {item.id: item.status for item in self._data.queue}
+        for before, after in self._data.queue_facts.blocks:
+            if after == phase_id and statuses.get(before) not in ("MERGED", "DROPPED"):
+                return False
+        return True
+
     def _check_queue_write(self, action: str, *, has_repo: bool) -> bool:
         sel = self._selected_queue_phase()
         if sel is None:
             return False
-        status = sel[1]
+        phase_id, status = sel
         return {
+            "start_phase": has_repo and self._is_ready_phase(phase_id, status),
             "merge": has_repo and status == "APPROVED",
             "reject": status in core.REJECTABLE_STATUSES,
             "abandon": status in ("OPEN", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED"),
@@ -476,7 +490,7 @@ class BifrostApp(WritesMixin):
         proj = self.selected
         has_db = proj is not None and proj.has_db
         has_repo = proj is not None and proj.repo is not None
-        if action in ("merge", "reject", "abandon", "grant"):
+        if action in ("start_phase", "merge", "reject", "abandon", "grant"):
             return tab == "queue" and has_db and self._check_queue_write(action, has_repo=has_repo)
         if action in ("connect", "disconnect"):
             row = self._client_under_cursor() if tab == "agents" and has_repo else None

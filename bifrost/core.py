@@ -754,7 +754,12 @@ def _cfg(config: Config | None) -> Config:
 
 
 def _ineligible_reason(
-    board: _Board, phase: sqlite3.Row, limit: int, shared: tuple[str, ...] = ()
+    board: _Board,
+    phase: sqlite3.Row,
+    limit: int,
+    shared: tuple[str, ...] = (),
+    *,
+    ignore_agent_limit: bool = False,
 ) -> str | None:
     pending_blockers = board.pending_blockers(phase["id"])
     if pending_blockers:
@@ -768,7 +773,7 @@ def _ineligible_reason(
         )
     if (c := _conflict(board, phase, shared)) is not None:
         return c
-    if len(board.active) >= limit:
+    if not ignore_agent_limit and len(board.active) >= limit:
         return f"limit of {limit} agents in parallel"
     return None
 
@@ -967,7 +972,7 @@ def _worktree_name(branch: str) -> str:
     return branch.replace("/", "-")
 
 
-def start_phase(
+def start_phase(  # noqa: PLR0913 -- optional keyword flags for tests, session and manual start
     con: sqlite3.Connection,
     repo: Path,
     agent: str,
@@ -977,9 +982,11 @@ def start_phase(
     fetch: bool = True,
     config: Config | None = None,
     session: str | None = None,
+    ignore_agent_limit: bool = False,
 ) -> dict[str, Any]:
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
-    (not from the repository's default branch). Returns the agent's isolation variables."""
+    (not from the repository's default branch). Returns the agent's isolation variables. With
+    `ignore_agent_limit=True` (manual owner trigger), bypasses `max_agents`."""
     now = _now(now)
     cfg = _cfg(config)
     limit = cfg.max_agents
@@ -992,7 +999,13 @@ def start_phase(
                 f"phase '{phase_id}' is {st}; only OPEN or ABANDONED can be started",
                 code="PHASE_STATUS_INVALID",
             )
-        reason = _ineligible_reason(_board(con, now, cfg), f, limit, cfg.shared_paths)
+        reason = _ineligible_reason(
+            _board(con, now, cfg),
+            f,
+            limit,
+            cfg.shared_paths,
+            ignore_agent_limit=ignore_agent_limit,
+        )
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)

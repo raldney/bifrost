@@ -5,6 +5,7 @@ shows its message here and the app stays up.
 """
 
 import contextlib
+import os
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, cast
@@ -47,6 +48,7 @@ class PhaseScreen(Screen[str | None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", "back"),
         Binding("n", "new_note", "new note"),
+        Binding("S", "start_phase", "start"),
         Binding("R", "reject", "reject"),
         Binding("o", "open_doc", "document"),
         Binding("r", "refresh_now", "refresh"),
@@ -75,6 +77,7 @@ class PhaseScreen(Screen[str | None]):
         self._opener = opener
         self._branch = ""
         self._status = ""
+        self._ready = False
         self._last_text: str | None = None
 
     def compose(self) -> ComposeResult:
@@ -121,9 +124,13 @@ class PhaseScreen(Screen[str | None]):
             detail = overview.phase_detail(self._project, self._phase_id)
         except (BifrostError, sqlite3.Error) as exc:
             self._status = ""
+            self._ready = False
             return f"error: {exc}"
         self._branch = detail.branch
         self._status = detail.status
+        self._ready = detail.status == "ABANDONED" or (
+            detail.status == "OPEN" and not detail.blocked_by
+        )
         base = fmt.detail_text(detail, ascii_only=self._ascii_only)
         wt = activity.phase_worktree(self._project, self._phase_id)
         if wt is not None and (wt.exists or wt.status in ("IN_PROGRESS", "CHANGES_REQUESTED")):
@@ -142,11 +149,98 @@ class PhaseScreen(Screen[str | None]):
         self.query_one("#detail-text", Static).update(Text(text))
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "start_phase":
+            return self._ready and self._project.repo is not None
         if action == "reject":
             return self._status in core.REJECTABLE_STATUSES
         if action == "open_doc":
             return self._project.repo is not None
         return super().check_action(action, parameters)
+
+    def action_start_phase(self) -> None:
+        if not self._ready or self._project.repo is None:
+            return
+        repo = self._project.repo
+        try:
+            factory = actions.load_factory(repo)
+        except BifrostError as exc:
+            self._host().notify(str(exc), severity="error")
+            return
+        if factory is not None:
+            dialog = dialogs.ConfirmScreen(
+                title=f"start {self._phase_id} now (factory runner)",
+                fields=(),
+                describe=lambda _values: actions.start_phase_preview(
+                    self._project.db,
+                    repo,
+                    self._phase_id,
+                    f"factory-{self._phase_id}-impl",
+                    factory=factory,
+                ),
+                check=lambda _values: None,
+            )
+
+            def on_factory(values: dict[str, str] | None) -> None:
+                if values is None:
+                    return
+                self._host().notify(
+                    f"Starting {self._phase_id} in background (factory-{self._phase_id}-impl)",
+                    title="bifrost",
+                )
+                self.run_worker(
+                    lambda: self._run_start_factory(repo),
+                    thread=True, group=f"phase-start-{self._phase_id}", exit_on_error=False,
+                )
+
+            self._host().push_screen(dialog, on_factory)
+            return
+
+        default_agent = os.environ.get("BIFROST_AGENT", "").strip() or "owner"
+        dialog = dialogs.ConfirmScreen(
+            title=f"start {self._phase_id} now",
+            fields=(Field("agent", "implementing agent", default_agent),),
+            describe=lambda values: actions.start_phase_preview(
+                self._project.db, repo, self._phase_id, values["agent"].strip() or default_agent
+            ),
+            check=lambda values: None if values["agent"].strip() else "agent id is required",
+        )
+
+        def on_direct(values: dict[str, str] | None) -> None:
+            if values is None:
+                return
+            agent = values["agent"].strip()
+            self.run_worker(
+                lambda: self._run_start_direct(repo, agent),
+                thread=True, group=f"phase-start-{self._phase_id}", exit_on_error=False,
+            )
+
+        self._host().push_screen(dialog, on_direct)
+
+    def _run_start_factory(self, repo: overview.Path) -> None:
+        try:
+            done = actions.start_phase_factory(
+                self._project.db, repo, self._phase_id, opener=self._opener
+            )
+        except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+            with contextlib.suppress(RuntimeError):
+                host = self._host()
+                host.call_from_thread(host.notify, str(exc), severity="error")
+            return
+        with contextlib.suppress(RuntimeError):
+            self._host().call_from_thread(self._after_rejected, done.message)
+
+    def _run_start_direct(self, repo: overview.Path, agent: str) -> None:
+        try:
+            done = actions.start_phase(
+                self._project.db, repo, agent, self._phase_id, opener=self._opener
+            )
+        except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+            with contextlib.suppress(RuntimeError):
+                host = self._host()
+                host.call_from_thread(host.notify, str(exc), severity="error")
+            return
+        with contextlib.suppress(RuntimeError):
+            self._host().call_from_thread(self._after_rejected, done.message)
 
     def action_reject(self) -> None:
         if self._status not in core.REJECTABLE_STATUSES:

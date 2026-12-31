@@ -287,6 +287,91 @@ class WritesMixin(LiveMixin):
 
         self._ask(dialog, run)
 
+    def action_start_phase(self) -> None:
+        """`S`: manually start a ready Norn (bypasses `max_agents`). Uses the configured
+        `[factory]` `.impl` client in a background worker when available, or claims & creates the
+        worktree directly otherwise."""
+        project = self._writable("start_phase", needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        repo = project.repo
+        phase = self._phase_under_cursor(actions.NO_PHASE_TO_MERGE)
+        if phase is None:
+            return
+        try:
+            factory = actions.load_factory(repo)
+        except BifrostError as exc:
+            self._refuse(str(exc))
+            return
+        if factory is not None:
+            dialog = dialogs.ConfirmScreen(
+                title=f"start {phase} now (factory runner)",
+                fields=(),
+                describe=lambda _values: actions.start_phase_preview(
+                    project.db, repo, phase, f"factory-{phase}-impl", factory=factory
+                ),
+                check=lambda _values: None,
+            )
+            self._ask(dialog, lambda _values: self._launch_manual_factory(project, repo, phase))
+            return
+
+        default_agent = os.environ.get("BIFROST_AGENT", "").strip() or "owner"
+        dialog = dialogs.ConfirmScreen(
+            title=f"start {phase} now",
+            fields=(Field("agent", "implementing agent", default_agent),),
+            describe=lambda values: actions.start_phase_preview(
+                project.db, repo, phase, values["agent"].strip() or default_agent
+            ),
+            check=lambda values: None if values["agent"].strip() else "agent id is required",
+        )
+        self._ask(
+            dialog,
+            lambda values: self._start_write(
+                f"start {phase}",
+                lambda: actions.start_phase(
+                    project.db, repo, values["agent"].strip(), phase, opener=self._opener
+                ),
+                load.ALL_TABS,
+            ),
+        )
+
+    def _launch_manual_factory(
+        self, project: overview.Project, repo: Path, phase: str
+    ) -> None:
+        generation = self._generation
+        self._clear_refusal()
+        self.notify(
+            f"Starting {phase} in background (factory-{phase}-impl) · press `l` for Live",
+            title="bifrost",
+            severity="information",
+        )
+
+        def work() -> None:
+            try:
+                done = actions.start_phase_factory(
+                    project.db, repo, phase, opener=self._opener
+                )
+            except (BifrostError, OSError, sqlite3.Error, ValueError) as exc:
+                self._post(self._manual_factory_done, generation, phase, None, str(exc))
+                return
+            self._post(self._manual_factory_done, generation, phase, done, None)
+
+        self.run_worker(
+            work, thread=True, group=f"manual-run-{phase}", exit_on_error=False
+        )
+
+    def _manual_factory_done(
+        self, generation: int, phase: str, done: Done | None, error: str | None
+    ) -> None:
+        if done is None:
+            self.notify(
+                f"start {phase} failed: {error}", title="bifrost", severity="error", timeout=12
+            )
+        else:
+            self.notify(done.message, title="bifrost", severity="information", timeout=10)
+        if generation == self._generation:
+            self._reload(load.ALL_TABS)
+
     def _client_target(self, action: str) -> tuple[Path, clients.ClientRow] | None:
         """The repository and the client under the cursor, for `connect` and `disconnect`. They
         need no state database: only the repository and the client installed."""

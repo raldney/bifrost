@@ -14,7 +14,7 @@ import selectors
 import signal
 import subprocess
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -136,6 +136,7 @@ def run(
     env: Mapping[str, str] | None = None,
     grace: float = GRACE_S,
     limit: int = OUTPUT_LIMIT,
+    cancel: Callable[[], bool] | None = None,
 ) -> Result:
     """Runs `args` (never through a shell) for at most `timeout` seconds.
 
@@ -162,10 +163,14 @@ def run(
         return Result("not_started", None, time.monotonic() - started, "", error)
     _running.add(process.pid)
     assert process.stdout is not None
+    cancelled = False
     with process.stdout:
         tail = _Tail(process.stdout.fileno(), limit)
         try:
             while process.poll() is None and (left := started + timeout - time.monotonic()) > 0:
+                if cancel is not None and cancel():
+                    cancelled = True
+                    break
                 tail.read(min(left, _TICK_S))
             exit_code = process.poll()
             duration = time.monotonic() - started
@@ -175,5 +180,5 @@ def run(
             finally:
                 _running.discard(process.pid)
         tail.flush()
-    ended = "timed_out" if exit_code is None else "finished"
+    ended = "finished" if (exit_code is not None or cancelled) else "timed_out"
     return Result(ended, exit_code, duration, tail.text())

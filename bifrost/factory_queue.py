@@ -118,6 +118,38 @@ def plan_runs(
             con.execute("ROLLBACK")
 
 
+def plan_for_phase(
+    con: sqlite3.Connection,
+    repo: Path,
+    commands: Mapping[str, Sequence[str]],
+    phase_id: str,
+    *,
+    config: Config | None = None,
+    now: float | None = None,
+    ignore_agent_limit: bool = True,
+) -> Run:
+    """Plan a manual `impl` run for one specific ready phase (`OPEN` or `ABANDONED`).
+    With `ignore_agent_limit=True`, bypasses `max_agents` while still checking blockers and
+    file/lane conflicts."""
+    cfg = config or Config()
+    ts = core._now(now)
+    f = core._phase(con, phase_id)
+    board = core._board(con, ts, cfg)
+    status = board.status[phase_id]
+    if status not in ("OPEN", "ABANDONED"):
+        raise core.BifrostError(
+            f"phase '{phase_id}' is {status}; only OPEN or ABANDONED can be started",
+            code="PHASE_STATUS_INVALID",
+        )
+    reason = core._ineligible_reason(
+        board, f, cfg.max_agents, cfg.shared_paths, ignore_agent_limit=ignore_agent_limit
+    )
+    if reason is not None:
+        code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
+        raise core.BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
+    return _run(repo, commands, _Offer((0, 0), "impl"), f)
+
+
 def _classify(queue: _Queue, f: sqlite3.Row) -> _Offer | str:
     """The run the phase can take, or why it takes none."""
     if f["id"] in queue.parked:

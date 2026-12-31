@@ -806,6 +806,20 @@ def _run_factory(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) 
     cfg = config_module.load(repo)
     if args.dry_run:
         return factory_run.dry_run(con, repo, found, config=cfg)
+    if args.phase:
+        try:
+            done = factory_run.run_phase(
+                con, repo, found, args.phase, config=cfg, ignore_agent_limit=True
+            )
+        except KeyboardInterrupt as e:
+            raise core.BifrostError("run interrupted", code="RUN_INTERRUPTED") from e
+        if done.outcome == "client_failure":
+            _print(dataclasses.asdict(done))
+            raise core.BifrostError(
+                f"client failure in {done.phase}: {done.detail} (log: {done.log})",
+                code="RUN_CLIENT_FAILURE",
+            )
+        return dataclasses.asdict(done)
     try:
         report = factory_run.run(con, repo, found, config=cfg)
     except KeyboardInterrupt as e:
@@ -1131,6 +1145,9 @@ def build_parser() -> argparse.ArgumentParser:
     only = run_cmd.add_mutually_exclusive_group()
     only.add_argument("--dry-run", action="store_true", help="shows what would start")
     only.add_argument("--reset", metavar="PHASE", help="forgets the failed attempts of a phase")
+    only.add_argument(
+        "--phase", metavar="PHASE", help="manually run one ready phase (bypasses max_agents)"
+    )
     sub.add_parser("status", help="phases and derived status")
     sub.add_parser("pending", help="reviews waiting for a reviewer")
     sub.add_parser("agents", help="agents connected right now")

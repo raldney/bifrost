@@ -526,7 +526,19 @@ def _register_implementer(server: MCPServer) -> None:
         with _state() as (con, repo, agent):
             _within_run("start_phase", lambda: phase_id)
             cfg = config.load(repo)
-            return core.start_phase(con, repo, agent, phase_id, config=cfg, session=_session())
+            ignore_limit = (
+                os.environ.get("BIFROST_IGNORE_AGENT_LIMIT") == "1"
+                and _run_limit() == (phase_id, "impl")
+            )
+            return core.start_phase(
+                con,
+                repo,
+                agent,
+                phase_id,
+                config=cfg,
+                session=_session(),
+                ignore_agent_limit=ignore_limit,
+            )
 
     @server.tool(annotations=_WRITES)
     def request_review(summary: str, tests: str, cwd: str | None = None) -> dict[str, Any]:
