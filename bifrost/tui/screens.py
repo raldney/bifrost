@@ -6,7 +6,7 @@ shows its message here and the app stays up.
 
 import contextlib
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import ClassVar, cast
 
 from rich.text import Text
@@ -17,12 +17,13 @@ from textual.screen import ModalScreen, Screen
 from textual.widgets import Footer, Header, Static
 from textual.worker import WorkerCancelled
 
-from bifrost import overview
+from bifrost import core, overview
 from bifrost.brain import index as brain_index
 from bifrost.errors import BifrostError
-from bifrost.tui import activity, load, themes
+from bifrost.tui import actions, activity, dialogs, load, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.brain_modal import NewNoteScreen
+from bifrost.tui.dialogs import Field
 from bifrost.tui.widgets import Table
 
 PHASE_POLL_SECONDS = 2.0
@@ -46,6 +47,7 @@ class PhaseScreen(Screen[str | None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", "back"),
         Binding("n", "new_note", "new note"),
+        Binding("R", "reject", "reject"),
         Binding("o", "open_doc", "document"),
         Binding("r", "refresh_now", "refresh"),
     ]
@@ -59,6 +61,8 @@ class PhaseScreen(Screen[str | None]):
         ascii_only: bool,
         poll_interval: float = PHASE_POLL_SECONDS,
         on_note_saved: Callable[[], None] | None = None,
+        on_state_changed: Callable[[], None] | None = None,
+        opener: actions.Opener = core.open_db,
     ) -> None:
         super().__init__()
         self._project = project
@@ -67,7 +71,10 @@ class PhaseScreen(Screen[str | None]):
         self._ascii_only = ascii_only
         self._poll_interval = poll_interval
         self._on_note_saved = on_note_saved
+        self._on_state_changed = on_state_changed
+        self._opener = opener
         self._branch = ""
+        self._status = ""
         self._last_text: str | None = None
 
     def compose(self) -> ComposeResult:
@@ -113,8 +120,10 @@ class PhaseScreen(Screen[str | None]):
         try:
             detail = overview.phase_detail(self._project, self._phase_id)
         except (BifrostError, sqlite3.Error) as exc:
+            self._status = ""
             return f"error: {exc}"
         self._branch = detail.branch
+        self._status = detail.status
         base = fmt.detail_text(detail, ascii_only=self._ascii_only)
         wt = activity.phase_worktree(self._project, self._phase_id)
         if wt is not None and (wt.exists or wt.status in ("IN_PROGRESS", "CHANGES_REQUESTED")):
@@ -125,10 +134,79 @@ class PhaseScreen(Screen[str | None]):
         return base
 
     def _show(self, text: str) -> None:
+        if self.is_mounted:
+            self.refresh_bindings()
         if text == self._last_text:
             return
         self._last_text = text
         self.query_one("#detail-text", Static).update(Text(text))
+
+    def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "reject":
+            return self._status in core.REJECTABLE_STATUSES
+        if action == "open_doc":
+            return self._project.repo is not None
+        return super().check_action(action, parameters)
+
+    def action_reject(self) -> None:
+        if self._status not in core.REJECTABLE_STATUSES:
+            return
+        attached = load.phase_brain_notes(self._project, self._phase_id)
+        note_dicts = tuple({"kind": h.kind, "title": h.title, "body": h.body} for h in attached)
+        label = (
+            "extra reason (optional; attached Norn notes will be included)"
+            if note_dicts
+            else "reason (required; or add a Norn note with `n` first)"
+        )
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            return actions.reject_preview(
+                self._project.db, self._project.repo, self._phase_id,
+                values["reason"], notes=note_dicts,
+            )  # fmt: skip
+
+        def check(values: Mapping[str, str]) -> str | None:
+            if values["reason"].strip() or note_dicts:
+                return None
+            return "a reason is required (this Norn has no attached notes)"
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"reject {self._phase_id} -> back to work queue?",
+            fields=(Field("reason", label),),
+            describe=describe,
+            check=check,
+            explicit_y=True,
+        )
+
+        def on_confirm(values: dict[str, str] | None) -> None:
+            if values is None:
+                return
+            reason = values["reason"].strip()
+            self.run_worker(
+                lambda: self._run_reject(reason, note_dicts),
+                thread=True, group="phase-reject", exclusive=True, exit_on_error=False,
+            )  # fmt: skip
+
+        self._host().push_screen(dialog, on_confirm)
+
+    def _run_reject(self, reason: str, note_dicts: tuple[dict[str, str], ...]) -> None:
+        try:
+            done = actions.reject(
+                self._project.db, self._phase_id, reason, notes=note_dicts, opener=self._opener
+            )
+        except (BifrostError, sqlite3.Error) as exc:
+            with contextlib.suppress(RuntimeError):
+                host = self._host()
+                host.call_from_thread(host.notify, str(exc), severity="error")
+            return
+        with contextlib.suppress(RuntimeError):
+            self._host().call_from_thread(self._after_rejected, done.message)
+
+    def _after_rejected(self, msg: str) -> None:
+        self._host().notify(msg)
+        self._tick_refresh()
+        if self._on_state_changed is not None:
+            self._on_state_changed()
 
     def action_new_note(self) -> None:
         self._host().push_screen(

@@ -147,12 +147,12 @@ def test_acceptance_3_a_new_event_shows_on_the_next_poll_without_a_keypress(
 # (tab, key, what the key does there: "dialog", "refusal" or "help" or "filter" or "picker")
 REACHABLE: tuple[tuple[str, str, str], ...] = (
     ("queue", "g", "dialog"),
-    ("queue", "m", "refusal"),  # the phase is not approved: the reason is shown
-    ("queue", "a", "dialog"),
+    ("queue", "R", "dialog"),
+    ("queue", "g", "dialog"),
     ("queue", "/", "filter"),
     ("reviews", "c", "dialog"),
     ("reviews", "k", "dialog"),
-    ("agents", "s", "dialog"),
+    ("queue", "s", "dialog"),
     ("queue", "?", "help"),
     ("queue", "p", "picker"),
 )

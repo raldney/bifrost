@@ -104,6 +104,7 @@ class DocsMixin(TablesMixin):
         else:
             text, error = None, False
         self._set_state("docs", text, error=error)
+        self._refresh_footer()
 
     def _select_doc_node(self, doc: overview.Doc) -> None:
         tree = self._docs_tree()
@@ -125,6 +126,7 @@ class DocsMixin(TablesMixin):
     def _show_doc(self, doc: overview.Doc) -> None:
         self._doc_shown = doc
         self._body_error = None
+        self._refresh_footer()
         self.query_one("#docs-meta", Static).update(Text(fmt.doc_header(doc)))
         self._select_doc_node(doc)
         project = self.selected

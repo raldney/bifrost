@@ -120,7 +120,7 @@ def extra_rounds(db: Path) -> dict[str, int]:
 # ── keys per tab ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_each_key_is_offered_on_every_tab_and_refuses_off_its_tab(world: dict[str, Path]) -> None:
+def test_each_key_is_only_offered_on_the_tab_where_it_can_run(world: dict[str, Path]) -> None:
     async def scenario() -> dict[str, list[bool | None]]:
         app = make_app(world["alpha"].parents[2])
         async with app.run_test(size=(120, 30)) as pilot:
@@ -135,12 +135,11 @@ def test_each_key_is_offered_on_every_tab_and_refuses_off_its_tab(world: dict[st
 
     seen = run(scenario)
 
-    # A write key is never silent: it is offered on every tab and refuses where it does not belong
-    # (see the refusal tests below). Only an open screen turns it off.
-    assert seen["claim"] == [True, True, True]  # queue, reviews, agents
-    assert seen["ack"] == [True, True, True]
-    assert seen["grant"] == [True, True, True]
-    assert seen["plan_sync"] == [True, True, True]
+    # Only actions that are actually valid in the current tab and selection are offered.
+    assert seen["claim"] == [False, True, False]  # queue, reviews, agents
+    assert seen["ack"] == [False, True, False]
+    assert seen["grant"] == [True, False, False]
+    assert seen["plan_sync"] == [True, False, False]
 
 
 # ── claim ────────────────────────────────────────────────────────────────────────────────────
@@ -421,60 +420,56 @@ def test_plan_sync_refuses_a_folder_that_is_not_there(world: dict[str, Path]) ->
 # ── disabled actions say why ─────────────────────────────────────────────────────────────────
 
 
-def test_claim_with_nothing_waiting_says_so(world: dict[str, Path], notices: list[Notice]) -> None:
-    async def scenario() -> tuple[str, bool]:
+def test_claim_is_hidden_when_nothing_is_waiting(world: dict[str, Path]) -> None:
+    async def scenario() -> tuple[bool | None, bool]:
         app = make_app(world["beta"].parents[2], project="beta")
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
             tab(app, "reviews")
             await pilot.pause()
+            offered = app.check_action("claim", ())
             await pilot.press("c")
             await pilot.pause()
-            return state(app), is_dialog(app)
+            return offered, is_dialog(app)
 
-    shown, opened = run(scenario)
+    offered, opened = run(scenario)
 
+    assert offered is False
     assert not opened
-    assert "no review is waiting" in shown
-    assert ("warning", "no review is waiting for a reviewer") in notices
 
 
-def test_plan_sync_without_a_known_repository_says_why(
-    world: dict[str, Path], notices: list[Notice]
-) -> None:
-    async def scenario() -> tuple[str, bool]:
+def test_plan_sync_is_hidden_without_a_known_repository(world: dict[str, Path]) -> None:
+    async def scenario() -> tuple[bool | None, bool]:
         app = make_app(world["beta"].parents[2], project="beta")
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
+            offered = app.check_action("plan_sync", ())
             await pilot.press("s")
             await pilot.pause()
-            return state(app), is_dialog(app)
+            return offered, is_dialog(app)
 
-    shown, opened = run(scenario)
+    offered, opened = run(scenario)
 
-    assert not opened and "repository path is unknown" in shown
-    assert any("repository path is unknown" in m for _, m in notices)
+    assert offered is False
+    assert not opened
 
 
-def test_a_project_without_a_database_refuses_and_creates_no_database(
+def test_a_project_without_a_database_hides_writes_and_creates_no_database(
     world: dict[str, Path],
 ) -> None:
     folder = world["alpha"].parents[1] / DELTA
 
-    async def scenario() -> list[str]:
+    async def scenario() -> list[bool | None]:
         app = make_app(world["alpha"].parents[2], project="delta")
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
-            messages = []
-            for key in ("g", "s"):
+            offered = [app.check_action(action, ()) for action in ("grant", "plan_sync", "merge")]
+            for key in ("g", "s", "m"):
                 await pilot.press(key)
                 await pilot.pause()
-                messages.append(state(app))
-            return messages
+            return offered
 
-    messages = run(scenario)
-
-    assert all("not initialized" in m for m in messages)
+    assert run(scenario) == [False, False, False]
     assert not folder.exists()
 
 
@@ -488,47 +483,51 @@ def test_a_project_without_a_database_refuses_and_creates_no_database(
         ("a", "agents", "abandon", "queue"),
     ],
 )
-def test_a_write_key_on_the_wrong_tab_says_where_it_works(
+def test_a_write_key_is_hidden_on_the_wrong_tab(
     world: dict[str, Path], key: str, pane: str, action: str, tab_name: str
 ) -> None:
-    async def scenario() -> tuple[str, bool]:
+    del tab_name
+
+    async def scenario() -> tuple[bool | None, bool]:
         app = make_app(world["alpha"].parents[2])
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
             tab(app, pane)
             await pilot.pause()
+            offered = app.check_action(action, ())
             await pilot.press(key)
             await pilot.pause()
-            return state(app), is_dialog(app)
+            return offered, is_dialog(app)
 
-    text, dialog = run(scenario)
+    offered, dialog = run(scenario)
 
-    assert text == f"{action} works on the {tab_name} tab"
+    assert offered is False
     assert not dialog
 
 
 def test_enter_in_the_filter_hands_the_keys_back_to_the_queue(world: dict[str, Path]) -> None:
-    """Regression: after `/`, a word and Enter the filter kept the focus, so `m` was typed into it
-    and nothing else happened (no dialog, no refusal). Enter now returns to the queue table."""
+    """Regression: after `/`, a word and Enter the filter kept the focus, so a key typed next
+    went into the input instead of the queue. Enter now returns focus to the queue table."""
 
-    async def scenario() -> tuple[str, str, bool, bool]:
+    async def scenario() -> tuple[str, bool, bool]:
         app = make_app(world["alpha"].parents[2])
         async with app.run_test(size=(120, 30)) as pilot:
             await settle(app, pilot)
-            await pilot.press("/", "p", "enter", "m")
+            await pilot.press("/", "p", "enter")
+            await pilot.pause()
+            on_table = isinstance(app.focused, DataTable)
+            await pilot.press("g")
             await pilot.pause()
             return (
                 app.query_one("#queue-filter", Input).value,
-                state(app),
                 is_dialog(app),
-                isinstance(app.focused, DataTable),
+                on_table,
             )
 
-    value, text, dialog, on_table = run(scenario)
+    value, dialog, on_table = run(scenario)
 
     assert value == "p"
-    assert text == "phase p-1 is IN_REVIEW; only APPROVED can be merged"
-    assert not dialog
+    assert dialog
     assert on_table
 
 

@@ -13,7 +13,7 @@ from textual.css.query import NoMatches
 from textual.widgets import RichLog
 
 from bifrost import config as config_module
-from bifrost import newproject, overview
+from bifrost import core, newproject, overview
 from bifrost.errors import BifrostError
 from bifrost.tui import actions, clients, dialogs, load
 from bifrost.tui.actions import Done
@@ -227,6 +227,60 @@ class WritesMixin(LiveMixin):
             self._start_write(
                 "abandon",
                 lambda: actions.abandon(project.db, phase, reason, opener=self._opener),
+                load.ALL_TABS,
+                pane=True,
+            )
+
+        self._ask(dialog, run)
+
+    def action_reject(self) -> None:
+        """`R`: reject a review/merge proposal and send the Norn back to CHANGES_REQUESTED with
+        any attached Second Brain notes included as structured BLOCKER findings."""
+        project = self._writable("reject", needs_repo=False)
+        if project is None:
+            return
+        phase = self._phase_under_cursor(actions.NO_PHASE_TO_MERGE)
+        if phase is None:
+            return
+        status = self._queue_status(phase)
+        if status not in core.REJECTABLE_STATUSES:
+            allowed = ", ".join(sorted(core.REJECTABLE_STATUSES))
+            self._refuse(f"phase {phase} is {status}; only {allowed} can be rejected")
+            return
+        attached = load.phase_brain_notes(project, phase)
+        note_dicts = tuple({"kind": h.kind, "title": h.title, "body": h.body} for h in attached)
+        label = (
+            "extra reason (optional; attached Norn notes will be included)"
+            if note_dicts
+            else "reason (required; or add a Norn note with `n` first)"
+        )
+
+        def describe(values: Mapping[str, str]) -> actions.Preview:
+            return actions.reject_preview(
+                project.db, project.repo, phase, values["reason"], notes=note_dicts
+            )
+
+        def check(values: Mapping[str, str]) -> str | None:
+            if values["reason"].strip() or note_dicts:
+                return None
+            return "a reason is required (this Norn has no attached notes)"
+
+        dialog = dialogs.ConfirmScreen(
+            title=f"reject {phase} -> back to work queue?",
+            fields=(Field("reason", label),),
+            describe=describe,
+            check=check,
+            explicit_y=True,
+        )
+
+        def run(values: dict[str, str]) -> None:
+            reason = values["reason"].strip()
+            self._open_log(f"reject {phase}")
+            self._start_write(
+                "reject",
+                lambda: actions.reject(
+                    project.db, phase, reason, notes=note_dicts, opener=self._opener
+                ),
                 load.ALL_TABS,
                 pane=True,
             )

@@ -21,7 +21,7 @@ import sqlite3
 import subprocess
 import time
 import uuid
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -2140,6 +2140,121 @@ def _returned_now(con: sqlite3.Connection, phase_id: str, now: float) -> None:
         "UPDATE phases SET lease_until=MAX(COALESCE(lease_until, 0), ?) WHERE id=?",
         (now, phase_id),
     )
+
+
+REJECTABLE_STATUSES = frozenset({"APPROVED", "IN_REVIEW", "PR_OPEN", "BLOCKED"})
+
+
+def _reject_payload(
+    reason: str, notes: Sequence[Mapping[str, str]]
+) -> tuple[list[dict[str, Any]], str, int]:
+    clean = reason.strip()
+    findings: list[dict[str, Any]] = []
+    note_summaries: list[str] = []
+    for note in notes:
+        kind = str(note.get("kind", "note")).strip() or "note"
+        title = str(note.get("title", "")).strip()
+        body = str(note.get("body", "")).strip()
+        if not title and not body:
+            continue
+        label = f"[{kind}] {title}" if title else f"[{kind}]"
+        text = f"{label}: {body}" if body else label
+        note_summaries.append(text)
+        findings.append(
+            {
+                "file": "(owner-note)",
+                "line": 0,
+                "severity": "BLOCKER",
+                "problem": text,
+                "expected": clean or "Address this owner note before requesting review again",
+            }
+        )
+    if clean:
+        findings.append(
+            {
+                "file": "(owner-reject)",
+                "line": 0,
+                "severity": "BLOCKER",
+                "problem": clean,
+                "expected": "Address the owner's rejection feedback, commit and request review",
+            }
+        )
+    if not findings:
+        raise BifrostError(
+            "reject needs a reason or at least one attached note on the phase",
+            code="REJECT_REASON_REQUIRED",
+        )
+    parts: list[str] = []
+    if clean:
+        parts.append(clean)
+    if note_summaries:
+        parts.append("Owner notes: " + " | ".join(note_summaries))
+    return findings, " — ".join(parts), len(note_summaries)
+
+
+def reject_phase(
+    con: sqlite3.Connection,
+    phase_id: str,
+    reason: str = "",
+    *,
+    notes: Sequence[Mapping[str, str]] = (),
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Owner rejects a review/merge proposal and returns the phase to `CHANGES_REQUESTED` with
+    the rejection reason and any attached Norn notes as structured BLOCKER findings."""
+    now = _now(now)
+    findings, verdict_notes, attached = _reject_payload(reason, notes)
+    with transaction(con):
+        f = _phase(con, phase_id)
+        st = phase_status(con, phase_id, now)
+        if st not in REJECTABLE_STATUSES:
+            allowed = ", ".join(sorted(REJECTABLE_STATUSES))
+            raise BifrostError(
+                f"phase '{phase_id}' is {st}; only {allowed} can be rejected back to work",
+                code="PHASE_STATUS_INVALID",
+            )
+        r = _last_review(con, phase_id)
+        if r is None:
+            raise BifrostError(
+                f"phase '{phase_id}' has no review to reject", code="REVIEW_NOT_FOUND"
+            )
+        if r["verdict"] is None:
+            review_id = int(r["id"])
+            con.execute(
+                "UPDATE reviews SET status='DONE', claimed_by=?, verdict='changes_requested',"
+                " notes=?, findings=?, acked=0 WHERE id=?",
+                (OWNER, verdict_notes, json.dumps(findings), review_id),
+            )
+        else:
+            review_id = int(
+                con.execute(
+                    """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
+                       changed_files, commits, stat, criticality, status, claimed_by, verdict,
+                       notes, findings, family, created_at)
+                       VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?, ?)""",
+                    (
+                        phase_id, r["implemented_by"], r["head_sha"], r["summary"], r["tests"],
+                        r["changed_files"], r["commits"], r["stat"], r["criticality"], OWNER,
+                        verdict_notes, json.dumps(findings), r["family"], now,
+                    ),
+                ).lastrowid
+                or 0
+            )
+        if _get(f, "pr_url"):
+            con.execute("UPDATE phases SET pr_url=NULL WHERE id=?", (phase_id,))
+        _returned_now(con, phase_id, now)
+        _event(
+            con, "review_decided", OWNER, phase_id, now,
+            review=review_id, verdict="changes_requested", reason="owner_rejected",
+        )  # fmt: skip
+    return {
+        "phase": phase_id,
+        "review": review_id,
+        "verdict": "changes_requested",
+        "status": "CHANGES_REQUESTED",
+        "notes_attached": attached,
+        "findings": len(findings),
+    }
 
 
 def inbox(

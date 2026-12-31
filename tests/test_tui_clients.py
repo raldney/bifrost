@@ -256,27 +256,25 @@ def test_x_disconnects_and_a_cancelled_dialog_changes_nothing(
     assert ("information", "claude disconnected") in notices
 
 
-def test_the_keys_say_why_they_cannot_run(world: dict[str, Path], notices: list[Notice]):
+def test_the_keys_are_hidden_when_they_cannot_run(world: dict[str, Path]):
     machine = Clients("claude")
 
-    async def scenario() -> None:
+    async def scenario() -> tuple[bool | None, bool | None]:
         app = make_app(world["alpha"].parents[2], machine)
         async with app.run_test(size=(120, 30)) as pilot:
             await settle_workers(app, pilot)
+            on_queue = app.check_action("connect", ())
             await pilot.press("o")  # on the queue tab
             await open_agents(app, pilot)
             await pilot.press("down")  # agy: not installed
+            await pilot.pause()
+            not_installed = app.check_action("connect", ())
             await pilot.press("o")
             await pilot.pause()
             assert not isinstance(app.screen, dialogs.ConfirmScreen)
+            return on_queue, not_installed
 
-    run(scenario)
-
-    warnings = [message for severity, message in notices if severity == "warning"]
-    assert warnings == [
-        "connect works on the agents tab",
-        "agy is not installed on this machine",
-    ]
+    assert run(scenario) == (False, False)
     assert machine.saved == {}
 
 

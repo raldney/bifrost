@@ -15,7 +15,7 @@ accepts. `grant-round` and `plan sync` have no identity in the CLI and none here
 import re
 import shlex
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -297,6 +297,28 @@ def abandon(db: Path, phase: str, reason: str, *, opener: Opener = core.open_db)
     return Done(f"phase {phase} dropped: no review and no merge", load.ALL_TABS)
 
 
+def reject(
+    db: Path,
+    phase: str,
+    reason: str,
+    *,
+    notes: Sequence[Mapping[str, str]] = (),
+    opener: Opener = core.open_db,
+) -> Done:
+    """Reject a review/merge proposal and return `phase` to `CHANGES_REQUESTED` with `reason`
+    and any attached Norn notes as structured findings."""
+    if not owner.interactive_terminal():
+        raise core.BifrostError(owner.terminal_refusal("BIFROST_ERROR"))
+    with closing(opener(db)) as con:
+        res = core.reject_phase(con, phase, reason, notes=notes)
+    attached = int(res["notes_attached"])
+    suffix = f", {attached} note(s) attached" if attached else ""
+    return Done(
+        f"phase {phase} rejected -> back to work queue (review #{res['review']}{suffix})",
+        load.ALL_TABS,
+    )
+
+
 CRITICAL_NOTE = (
     "This phase is critical: to confirm, type its id exactly, then press y. The CLI needs "
     "--user-ok for it."
@@ -357,6 +379,37 @@ def abandon_preview(db: Path, repo: Path | None, phase: str, reason: str) -> Pre
         "(IN_PROGRESS, IN_REVIEW, APPROVED), or a live phase still depends on it."
     )
     return Preview(effect, _cli_line(db, repo, "abandon", phase, "--reason", reason))
+
+
+def reject_preview(
+    db: Path,
+    repo: Path | None,
+    phase: str,
+    reason: str,
+    *,
+    notes: Sequence[Mapping[str, str]] = (),
+) -> Preview:
+    lines = [
+        f"Rejects phase {phase} and returns it to CHANGES_REQUESTED in the work queue so the "
+        "implementing agent fixes it and requests a new review.",
+    ]
+    if notes:
+        lines.append(f"Attached Norn notes included ({len(notes)}):")
+        for note in notes[:5]:
+            kind = note.get("kind", "note")
+            title = note.get("title", "")
+            body = note.get("body", "").splitlines()[0] if note.get("body") else ""
+            summary = f"[{kind}] {title}: {body}" if body else f"[{kind}] {title}"
+            lines.append(f"  - {summary[:100]}")
+    else:
+        lines.append("No Second Brain notes attached to this Norn — enter a reason below.")
+    if reason.strip():
+        lines.append(f"Reason: {reason.strip()}")
+    command = (
+        f"returns phase {phase} to CHANGES_REQUESTED as owner verdict in {db.name}"
+        + (f" ({repo.name})" if repo is not None else "")
+    )
+    return Preview("\n".join(lines), command)
 
 
 def not_approved(phase: str, status: str) -> str:

@@ -140,6 +140,7 @@ class TablesMixin(AppBase):
         if self._data.queue and not shown:
             hint = self._nothing_shown_hint()
         self._settle("queue", rows=shown, hint=hint)
+        self._refresh_footer()
 
     def _start_on_first_phase(self, table: DataTable[Text]) -> None:
         for index, row in enumerate(table.ordered_rows):
@@ -167,6 +168,7 @@ class TablesMixin(AppBase):
                     key=f"p{review.review}",
                 )
         self._settle("pending", rows=len(rows))
+        self._refresh_footer()
 
     def _render_verdicts(self, rows: tuple[overview.Verdict, ...]) -> None:
         table = self._table("#verdicts-table")
@@ -195,6 +197,7 @@ class TablesMixin(AppBase):
                     *(Text(cell, style=style) for cell in cells), key=f"v{verdict.review}"
                 )
         self._settle("verdicts", rows=len(rows))
+        self._refresh_footer()
 
     def _severities_shown(self) -> tuple[str, ...]:
         return fmt.SEVERITIES if self._wide else fmt.SEVERITIES[:-1]

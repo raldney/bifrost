@@ -76,6 +76,7 @@ class ClientsMixin(TablesMixin):
                     Text(row.detail or "-"),
                     key=row.client,
                 )
+        self._refresh_footer()
 
     def _client_under_cursor(self) -> clients.ClientRow | None:
         table = self._table("#clients-table")

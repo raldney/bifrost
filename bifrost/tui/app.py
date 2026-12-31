@@ -37,7 +37,8 @@ from textual.widgets import (
 from textual.widgets.data_table import RowKey
 from textual.worker import Worker, WorkerState
 
-from bifrost.tui import actions, norse, themes
+from bifrost import core
+from bifrost.tui import actions, load, norse, themes
 from bifrost.tui import format as fmt
 from bifrost.tui.base import DATA_KEYS, WRITE_TAB
 from bifrost.tui.bridge import Bridge
@@ -93,6 +94,7 @@ class BifrostApp(WritesMixin):
         Binding("s", "plan_sync", "sync"),
         Binding("P", "pr_sync", "pr sync", show=False),
         Binding("m", "merge", "merge"),
+        Binding("R", "reject", "reject"),
         Binding("a", "abandon", "abandon"),
         # Not in the footer, which is full: the Agents tab shows these two next to its clients.
         Binding("o", "connect", "connect a client", show=False),
@@ -260,6 +262,7 @@ class BifrostApp(WritesMixin):
         rows.append(("enter", "open the selected agent's review outcomes", "agents, dash"))
         rows.append(("enter", "show the selected document", "docs"))
         rows.append(("n", "new note for the phase", "phase"))
+        rows.append(("R", "reject phase back to work queue", "phase"))
         rows.append(("o", "show the phase's document", "phase"))
         rows.append(("esc", "back from the phase screen", "phase"))
         return rows
@@ -360,6 +363,11 @@ class BifrostApp(WritesMixin):
     def _open_verdict_phase(self, event: DataTable.RowSelected) -> None:
         self._open_review_phase("#verdicts-table", event.row_key)
 
+    @on(DataTable.RowSelected, "#live-wt-table")
+    def _open_live_phase(self, event: DataTable.RowSelected) -> None:
+        if event.row_key.value is not None:
+            self._open_phase(str(event.row_key.value))
+
     @on(DataTable.RowSelected, "#agents-table")
     def _open_session_agent(self, event: DataTable.RowSelected) -> None:
         row = self._table("#agents-table").get_row(event.row_key)
@@ -388,6 +396,8 @@ class BifrostApp(WritesMixin):
                 self.selected, phase_id, theme=self.theme,
                 ascii_only=self._appearance.ascii_only,
                 on_note_saved=self._load_brain,
+                on_state_changed=lambda: self._reload(load.ALL_TABS),
+                opener=self._opener,
             ),
             callback=self._phase_closed,
         )  # fmt: skip
@@ -399,19 +409,109 @@ class BifrostApp(WritesMixin):
             self._clear_docs_filter()
             self._load_docs(phase_id)
 
+    def _selected_queue_phase(self) -> tuple[str, str] | None:
+        """`(phase_id, status)` of the highlighted queue row, or None on empty/header."""
+        try:
+            table = self._table("#queue-table")
+        except Exception:
+            return None
+        if not 0 <= table.cursor_row < table.row_count:
+            return None
+        key = str(table.ordered_rows[table.cursor_row].key.value)
+        if is_header(key):
+            return None
+        return key, self._queue_status(key)
+
+    def _has_cursor_row(self, selector: str) -> bool:
+        try:
+            table = self._table(selector)
+        except Exception:
+            return False
+        return 0 <= table.cursor_row < table.row_count
+
+    def _can_add_note(self, tab: str | None) -> bool:
+        if tab == "queue":
+            return self._selected_queue_phase() is not None
+        if tab == "live":
+            return bool(self._live_note_context()[0])
+        if tab == "reviews":
+            return bool(self._reviews_note_context()[0])
+        if tab == "brain":
+            return self._brain is None or self._brain.state == "ok"
+        return False
+
+    def _check_view_action(self, action: str, tab: str | None) -> bool | None:
+        proj = self.selected
+        has_db = proj is not None and proj.has_db
+        has_repo = proj is not None and proj.repo is not None
+        rules: dict[str, bool] = {
+            "toggle_theme": not self._appearance.forced,
+            "toggle_picker": self.screen.has_class("-narrow"),
+            "filter": tab in ("queue", "docs", "brain"),
+            "clear_filter": tab in ("queue", "docs", "brain"),
+            "jump_to_queue": tab == "docs" and bool(self._doc_shown and self._doc_shown.phases),
+            "reload_docs": tab in _RELOAD_TABS and (tab != "docs" or has_repo),
+            "toggle_history": tab == "queue" and has_db,
+            "open_dash": tab != "dash",
+            "open_live": tab != "live",
+            "new_brain_note": self._can_add_note(tab),
+            "toggle_brain_scope": tab in ("brain", "dash", "live"),
+            "cycle_brain_kind": tab == "brain",
+        }
+        return rules.get(action)
+
+    def _check_queue_write(self, action: str, *, has_repo: bool) -> bool:
+        sel = self._selected_queue_phase()
+        if sel is None:
+            return False
+        status = sel[1]
+        return {
+            "merge": has_repo and status == "APPROVED",
+            "reject": status in core.REJECTABLE_STATUSES,
+            "abandon": status in ("OPEN", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED"),
+            "grant": has_repo and status not in ("MERGED", "DROPPED"),
+        }.get(action, False)
+
+    def _check_write_action(self, action: str, tab: str | None) -> bool:
+        proj = self.selected
+        has_db = proj is not None and proj.has_db
+        has_repo = proj is not None and proj.repo is not None
+        if action in ("merge", "reject", "abandon", "grant"):
+            return tab == "queue" and has_db and self._check_queue_write(action, has_repo=has_repo)
+        if action in ("connect", "disconnect"):
+            row = self._client_under_cursor() if tab == "agents" and has_repo else None
+            return row is not None and row.installed
+        return {
+            "new_project": True,
+            "claim": tab == "reviews" and has_db and self._has_cursor_row("#pending-table"),
+            "ack": tab == "reviews" and has_db and self._has_cursor_row("#verdicts-table"),
+            "plan_sync": tab in ("queue", "docs") and has_db and has_repo,
+            "pr_sync": has_db and has_repo,
+        }.get(action, False)
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
-        """A write key is always offered, so a key pressed on the wrong tab says where it works
-        (`_on_its_tab`). It never runs over another screen: a disabled key would be silent. The
-        Docs keys are offered only on the Docs tab."""
-        if action == "jump_to_queue":
-            return self._docs_active() and len(self.screen_stack) == 1
-        if action == "reload_docs":
-            return self._active_tab() in _RELOAD_TABS and len(self.screen_stack) == 1
-        if action in ("toggle_history", "open_dash", "open_live", "new_brain_note"):
-            return len(self.screen_stack) == 1
-        if action not in WRITE_TAB:
+        """Only actions that can actually run in the current tab and selection are enabled and
+        shown in the footer. Nothing on the main screen runs while another screen is on top."""
+        if len(self.screen_stack) != 1:
+            if action == "toggle_theme":
+                return not self._appearance.forced
+            if action in WRITE_TAB or action in _VIEW_TABS or action == "toggle_picker":
+                return False
             return super().check_action(action, parameters)
-        return len(self.screen_stack) == 1
+        tab = self._active_tab()
+        view_ok = self._check_view_action(action, tab)
+        if view_ok is not None:
+            return view_ok
+        if action in WRITE_TAB:
+            return self._check_write_action(action, tab)
+        return super().check_action(action, parameters)
+
+    @on(DataTable.RowHighlighted, "#queue-table")
+    @on(DataTable.RowHighlighted, "#pending-table")
+    @on(DataTable.RowHighlighted, "#verdicts-table")
+    @on(DataTable.RowHighlighted, "#clients-table")
+    def _row_highlighted_refresh_footer(self, _event: DataTable.RowHighlighted) -> None:
+        self._refresh_footer()
 
     def on_worker_state_changed(self, event: Worker.StateChanged) -> None:
         """A worker that raised does not exit the app: its group decides what the owner sees, and
@@ -453,6 +553,7 @@ class BifrostApp(WritesMixin):
         if event.pane.id == "live":
             self._render_live()
             self._load_live()
+        self._refresh_footer()
 
     def action_toggle_brain_scope(self) -> None:
         """`v`: this project or all of them (Dash/Brain), or switch log source on Live."""
@@ -522,6 +623,7 @@ class BifrostApp(WritesMixin):
             self._setup_verdict_columns()
             self._render_verdicts(self._data.verdicts)
         self._apply_look(width, height)
+        self._refresh_footer()
 
 
 def _key_tabs(action: str) -> str:

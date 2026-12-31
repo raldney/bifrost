@@ -247,25 +247,29 @@ def test_the_cursor_stays_on_the_same_phase_across_a_live_reload(world: dict[str
 # ── actions on a header row ──────────────────────────────────────────────────────────────────────
 
 
-def test_merge_abandon_grant_and_enter_on_a_header_are_refused_with_a_reason(
+def test_merge_abandon_grant_are_hidden_and_enter_is_refused_on_a_header(
     world: dict[str, Path],
 ) -> None:
-    async def scenario() -> tuple[list[str], int]:
+    async def scenario() -> tuple[list[bool | None], str, int]:
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
             app.query_one("#queue-table", DataTable).focus()
             move_to(app, "review · 1")
-            reasons: list[str] = []
-            for key in ("m", "a", "g", "enter"):
-                await pilot.press(key)
-                await settle(app, pilot)
-                reasons.append(state_text(app, "#action-state"))
+            await pilot.pause()
+            offered = [
+                app.check_action(action, ())
+                for action in ("merge", "reject", "abandon", "grant", "new_brain_note")
+            ]
+            await pilot.press("enter")
+            await settle(app, pilot)
+            reason = state_text(app, "#action-state")
             opened = sum(isinstance(screen, PhaseScreen) for screen in app.screen_stack)
-        return reasons, opened
+        return offered, reason, opened
 
-    reasons, opened = run(scenario)
-    assert all("group header" in reason for reason in reasons)
+    offered, reason, opened = run(scenario)
+    assert offered == [False, False, False, False, False]
+    assert "group header" in reason
     assert opened == 0
 
 
@@ -336,8 +340,8 @@ def test_no_color_headers_use_a_dash_and_plain_words(world: dict[str, Path]) -> 
     assert "merged - 1 (h to show)" in lines
 
 
-def test_h_on_another_tab_says_where_it_works(world: dict[str, Path]) -> None:
-    async def scenario() -> str:
+def test_h_is_hidden_on_other_tabs(world: dict[str, Path]) -> None:
+    async def scenario() -> bool | None:
         app = make_app(world)
         async with app.run_test(size=(100, 30)) as pilot:
             await settle(app, pilot)
@@ -345,8 +349,6 @@ def test_h_on_another_tab_says_where_it_works(world: dict[str, Path]) -> None:
 
             app.query_one(TabbedContent).active = "events"
             await pilot.pause()
-            await pilot.press("h")
-            await pilot.pause()
-            return state_text(app, "#action-state")
+            return app.check_action("toggle_history", ())
 
-    assert run(scenario) == "h works on the queue tab"
+    assert run(scenario) is False

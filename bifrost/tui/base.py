@@ -35,8 +35,8 @@ NO_SELECTION = "pick a project on the left (enter)"
 # The write keys, and the tab each one belongs to (None: any tab of the project).
 WRITE_TAB: dict[str, str | None] = {
     "claim": "reviews", "ack": "reviews", "grant": "queue", "plan_sync": None,
-    "pr_sync": None, "merge": "queue", "abandon": "queue", "connect": "agents",
-    "disconnect": "agents", "new_project": None,
+    "pr_sync": None, "merge": "queue", "reject": "queue", "abandon": "queue",
+    "connect": "agents", "disconnect": "agents", "new_project": None,
 }  # fmt: skip
 DOC_TITLE_WIDTH = 30
 LOADING = "loading..."
@@ -188,6 +188,10 @@ class AppBase(App[None]):
 
     def _clear_refusal(self) -> None:
         self.query_one("#action-state", Static).display = False
+
+    def _refresh_footer(self) -> None:
+        if self.is_running:
+            self.refresh_bindings()
 
     def _queue_status(self, phase: str) -> str:
         for item in self._data.queue:

@@ -104,6 +104,7 @@ class BrainMixin(TablesMixin):
             bar = fmt.brain_status_bar(read.scope, self._brain_kind, self._brain_filter)
             text, error = bar, False
         self._set_state("brain", text, error=error)
+        self._refresh_footer()
 
     @on(DataTable.RowHighlighted, "#brain-table")
     @on(DataTable.RowSelected, "#brain-table")

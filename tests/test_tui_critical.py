@@ -342,39 +342,42 @@ def test_non_terminal_at_action_time_refuses_with_the_cli_message(tmp_path, monk
     assert refusal in capsys.readouterr().err
 
 
-def test_merge_is_refused_unless_the_phase_is_approved(tmp_path):
+def test_merge_is_hidden_unless_the_phase_is_approved(tmp_path):
     db = tmp_path / "source.db"
     build(tmp_path, db, stage="review")
     state = tmp_path / "state"
     place(db, state)
 
-    async def scenario() -> str:
+    async def scenario() -> tuple[bool | None, bool]:
         app = make_app(state)
         async with app.run_test(size=(120, 40)) as pilot:
             await settle(app, pilot)
+            offered = app.check_action("merge", ())
             await pilot.press("m")
             await pilot.pause()
-            return str(app.query_one("#action-state").content)
+            return offered, isinstance(app.screen, dialogs.ConfirmScreen)
 
-    text = run(scenario)
-    assert "only APPROVED can be merged" in text
+    offered, opened = run(scenario)
+    assert offered is False and not opened
 
 
-def test_merge_is_refused_with_the_reason_when_the_repository_is_unknown(tmp_path):
+def test_merge_is_hidden_when_the_repository_is_unknown(tmp_path):
     db = tmp_path / "source.db"
     build(tmp_path, db, stage="open")
     state = tmp_path / "state"
     place(db, state)
 
-    async def scenario() -> str:
+    async def scenario() -> tuple[bool | None, bool]:
         app = make_app(state)
         async with app.run_test(size=(120, 40)) as pilot:
             await settle(app, pilot)
+            offered = app.check_action("merge", ())
             await pilot.press("m")
             await pilot.pause()
-            return str(app.query_one("#action-state").content)
+            return offered, isinstance(app.screen, dialogs.ConfirmScreen)
 
-    assert "repository path is unknown" in run(scenario)
+    offered, opened = run(scenario)
+    assert offered is False and not opened
 
 
 # ── a critical phase: the owner types its id, then y ──────────────────────────────────────────

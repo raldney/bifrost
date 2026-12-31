@@ -75,6 +75,7 @@ class LiveMixin(DocsMixin, BrainMixin, DashMixin, ClientsMixin, LiveTabMixin):
         self._render_strip(self.size.width)
         self._render_bridge()
         self._show_watch()
+        self._refresh_footer()
         if project is None:
             for key in DATA_KEYS:
                 self._settle(key, rows=0)

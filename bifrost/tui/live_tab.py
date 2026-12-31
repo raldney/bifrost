@@ -109,6 +109,7 @@ class LiveTabMixin(TablesMixin):
         selected = self._current_live_phase(snap)
         self._render_live_wt_detail(selected)
         self._render_live_logs()
+        self._refresh_footer()
 
     def _current_live_phase(self, snap: activity.LiveSnapshot) -> activity.WorktreeActivity | None:
         if not snap.worktrees:
@@ -172,14 +173,9 @@ class LiveTabMixin(TablesMixin):
 
     @on(DataTable.RowHighlighted, "#live-wt-table")
     def _live_wt_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if event.row_key is None or event.row_key.value is None:
+        if event.row_key.value is None:
             return
         self._live_selected_phase = str(event.row_key.value)
         if self._live_snapshot is not None:
             self._render_live_wt_detail(self._current_live_phase(self._live_snapshot))
-
-    @on(DataTable.RowSelected, "#live-wt-table")
-    def _open_live_phase(self, event: DataTable.RowSelected) -> None:
-        if event.row_key is None or event.row_key.value is None:
-            return
-        self._open_phase(str(event.row_key.value))
+        self._refresh_footer()
