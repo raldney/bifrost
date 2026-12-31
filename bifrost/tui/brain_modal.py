@@ -55,15 +55,28 @@ class NewNoteScreen(ModalScreen[dict[str, str] | None]):
         Binding("escape", "cancel", "cancel"),
     ]
 
-    def __init__(self, project_label: str) -> None:
+    def __init__(
+        self,
+        project_label: str,
+        *,
+        phase: str = "",
+        default_kind: str = "decision",
+    ) -> None:
         super().__init__()
         self._project_label = project_label
+        self._phase = phase
+        self._default_kind = default_kind
 
     def compose(self) -> ComposeResult:
+        heading = (
+            f"New note ({self._project_label} · {self._phase})"
+            if self._phase
+            else f"New brain note ({self._project_label})"
+        )
         with Vertical(id="note-dialog"):
-            yield Static(f"New brain note ({self._project_label})", id="note-dialog-title")
+            yield Static(heading, id="note-dialog-title")
             yield Label("Kind")
-            yield Select(_KINDS, value="decision", allow_blank=False, id="note-kind")
+            yield Select(_KINDS, value=self._default_kind, allow_blank=False, id="note-kind")
             yield Label("Title")
             yield Input(placeholder="Short, specific title", id="note-title")
             yield Label("Body")
@@ -78,7 +91,7 @@ class NewNoteScreen(ModalScreen[dict[str, str] | None]):
 
     def action_save(self) -> None:
         select = cast(Select[str], self.query_one("#note-kind", Select))
-        kind = select.value if isinstance(select.value, str) else "decision"
+        kind = select.value if isinstance(select.value, str) else self._default_kind
         title = self.query_one("#note-title", Input).value.strip()
         body = self.query_one("#note-body", Input).value.strip()
         tags = self.query_one("#note-tags", Input).value.strip()
@@ -90,7 +103,9 @@ class NewNoteScreen(ModalScreen[dict[str, str] | None]):
             self.query_one("#note-error", Static).update("Body is required.")
             self.query_one("#note-body", Input).focus()
             return
-        self.dismiss({"kind": kind, "title": title, "body": body, "tags": tags})
+        self.dismiss(
+            {"kind": kind, "title": title, "body": body, "tags": tags, "phase": self._phase}
+        )
 
     def action_cancel(self) -> None:
         self.dismiss(None)

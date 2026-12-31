@@ -11,7 +11,7 @@ from bifrost.tui import format as fmt
 from bifrost.tui import load
 from bifrost.tui.base import DOC_TITLE_WIDTH, LOADING
 from bifrost.tui.brain_modal import NewNoteScreen
-from bifrost.tui.tables import TablesMixin
+from bifrost.tui.tables import TablesMixin, is_header
 
 
 class BrainMixin(TablesMixin):
@@ -72,8 +72,11 @@ class BrainMixin(TablesMixin):
             return
         for hit in read.notes:
             tag = "[superseded] " if hit.status == "superseded" else ""
+            phase_tag = f"[{hit.phase}] " if hit.phase else ""
             title = fmt.clip(
-                f"{tag}{hit.title}", DOC_TITLE_WIDTH, ascii_only=self._appearance.ascii_only
+                f"{tag}{phase_tag}{hit.title}",
+                DOC_TITLE_WIDTH,
+                ascii_only=self._appearance.ascii_only,
             )
             table.add_row(Text(fmt.brain_kind_short(hit.kind)), Text(title), key=hit.path)
         if read.notes:
@@ -114,26 +117,86 @@ class BrainMixin(TablesMixin):
 
     def _show_brain_note(self, hit: brain_index.Hit) -> None:
         self._brain_shown = hit
-        meta = fmt.brain_meta_line(hit.kind, hit.status, hit.date, hit.id, hit.tags)
+        meta = fmt.brain_meta_line(
+            hit.kind, hit.status, hit.date, hit.id, hit.tags, phase=hit.phase
+        )
         self.query_one("#brain-meta", Static).update(Text(meta))
         self.query_one("#brain-view", MarkdownViewer).document.update(
             f"# {hit.title}\n\n{hit.body}\n"
         )
 
-    def action_new_brain_note(self) -> None:
-        if not self._brain_active():
-            return
-        label = self.selected.name if self.selected is not None else "inbox"
-        self.push_screen(NewNoteScreen(label), self._on_new_brain_note)
+    def _queue_branch(self, phase_id: str) -> str:
+        for item in self._data.queue:
+            if item.id == phase_id:
+                return item.branch
+        return ""
 
-    def _on_new_brain_note(self, values: dict[str, str] | None) -> None:
+    def _queue_note_context(self) -> tuple[str, str]:
+        table = self._table("#queue-table")
+        if not 0 <= table.cursor_row < table.row_count:
+            return "", ""
+        key = str(table.ordered_rows[table.cursor_row].key.value)
+        return ("", "") if is_header(key) else (key, self._queue_branch(key))
+
+    def _live_note_context(self) -> tuple[str, str]:
+        snap = self._live_snapshot
+        if snap is None or not snap.worktrees:
+            return "", ""
+        for wt in snap.worktrees:
+            if wt.phase_id == self._live_selected_phase:
+                return wt.phase_id, wt.branch
+        wt = snap.worktrees[0]
+        return wt.phase_id, wt.branch
+
+    def _reviews_note_context(self) -> tuple[str, str]:
+        order = (
+            ("#verdicts-table", "#pending-table")
+            if self.focused is self._table("#verdicts-table")
+            else ("#pending-table", "#verdicts-table")
+        )
+        for selector in order:
+            cells = self._cursor_cells(selector)
+            if cells is not None and len(cells) > 1:
+                phase_id = cells[1]
+                return phase_id, self._queue_branch(phase_id)
+        return "", ""
+
+    def _note_context(self) -> tuple[str, str]:
+        """`(phase_id, branch)` for the highlighted Norn on the active tab, or `('', '')`."""
+        tab = self._active_tab()
+        if tab == "queue":
+            return self._queue_note_context()
+        if tab == "live":
+            return self._live_note_context()
+        if tab == "reviews":
+            return self._reviews_note_context()
+        return "", ""
+
+    def action_new_brain_note(self) -> None:
+        label = self.selected.name if self.selected is not None else "inbox"
+        phase, branch = self._note_context()
+        default_kind = "note" if phase else "decision"
+        self.push_screen(
+            NewNoteScreen(label, phase=phase, default_kind=default_kind),
+            lambda values: self._on_new_brain_note(values, phase=phase, branch=branch),
+        )
+
+    def _on_new_brain_note(
+        self, values: dict[str, str] | None, *, phase: str = "", branch: str = ""
+    ) -> None:
         if values is None:
             return
         project = self.selected
         tags = tuple(t.strip() for t in values["tags"].split(",") if t.strip())
         self.run_worker(
             lambda: self._write_brain_note(
-                project, values["kind"], values["title"], values["body"], tags
+                project,
+                values["kind"],
+                values["title"],
+                values["body"],
+                tags,
+                phase=phase,
+                branch=branch,
             ),
             thread=True, group="brain-write", exclusive=True, exit_on_error=False,
         )  # fmt: skip
@@ -145,15 +208,25 @@ class BrainMixin(TablesMixin):
         title: str,
         body: str,
         tags: tuple[str, ...],
+        *,
+        phase: str = "",
+        branch: str = "",
     ) -> None:
         try:
             rel, warning = load.create_brain_note(
-                project, kind=kind, title=title, body=body, tags=tags
+                project,
+                kind=kind,
+                title=title,
+                body=body,
+                tags=tags,
+                phase=phase,
+                branch=branch,
             )
         except BifrostError as exc:
             self._post(self.notify, str(exc), severity="error")
             return
-        msg = f"Saved {rel}" + (f" ({warning})" if warning else "")
+        suffix = f" [{phase}]" if phase else ""
+        msg = f"Saved {rel}{suffix}" + (f" ({warning})" if warning else "")
         self._post(self.notify, msg)
         self._post(self._load_brain)
 

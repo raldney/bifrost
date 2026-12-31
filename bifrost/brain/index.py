@@ -60,7 +60,7 @@ _EFFECTIVE_STATUS = """CASE WHEN n.status = 'superseded' OR EXISTS(
   THEN 'archived' ELSE n.status END"""
 _COLUMNS = (
     "n.path, n.id, n.project, n.kind, " + _EFFECTIVE_STATUS + ", n.date, n.created, n.created_ts, "
-    "n.author, n.tags, n.title, n.body, n.supersedes_id"
+    "n.author, n.tags, n.title, n.body, n.supersedes_id, n.phase, n.branch"
 )
 
 
@@ -80,6 +80,8 @@ class Hit:
     body: str
     supersedes_id: str
     snippet: str = ""
+    phase: str = ""
+    branch: str = ""
 
 
 @dataclass(frozen=True)
@@ -93,6 +95,7 @@ class SearchQuery:
     since: float | None = None  # epoch, inclusive lower bound on created
     until: float | None = None  # epoch, exclusive upper bound on created
     offset: int = 0  # rows to skip, past the MAX_LIMIT window
+    phase: str | None = None  # exact match on note phase (Norn id)
 
 
 @dataclass(frozen=True)
@@ -391,18 +394,18 @@ def _head(body: str) -> str:
 def _hit(row: tuple[Any, ...], snippet: str | None = None) -> Hit:
     (path, note_id, project, kind, status, date, created, created_ts, author) = row[:9]
     tags: list[str] = json.loads(row[9])
-    title, body, supersedes_id = row[10:13]
+    title, body, supersedes_id, phase, branch = row[10:15]
     shown = _head(body) if snippet is None else snippet
     return Hit(
         path, note_id, project, kind, status, date, created, created_ts, author, tuple(tags),
-        title, body, supersedes_id, shown,
+        title, body, supersedes_id, shown, phase, branch,
     )  # fmt: skip
 
 
 def _where(q: SearchQuery) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     args: list[Any] = []
-    for column, value in (("project", q.project), ("kind", q.kind)):
+    for column, value in (("project", q.project), ("kind", q.kind), ("phase", q.phase)):
         if value is not None:
             clauses.append(f"n.{column} = ?")
             args.append(value)
@@ -443,7 +446,7 @@ def _search_fts(conn: sqlite3.Connection, q: SearchQuery, where: str, args: list
         "LIMIT ? OFFSET ?"
     )
     rows = conn.execute(sql, [match, *args, q.limit, q.offset]).fetchall()
-    return [_hit(r, r[13]) for r in rows]
+    return [_hit(r, r[15]) for r in rows]
 
 
 def _search(conn: sqlite3.Connection, q: SearchQuery) -> list[Hit]:

@@ -189,3 +189,95 @@ def test_brain_tab_narrow_floor_60x16_renders_cleanly(tmp_path: Path) -> None:
             assert brain_config.load_config().vault_path is not None
 
     anyio.run(go)
+
+
+def test_n_on_queue_and_phase_screen_attaches_notes_to_norn(tmp_path: Path) -> None:
+    from bifrost import core
+    from bifrost.tui.brain_modal import NewNoteScreen
+    from bifrost.tui.screens import PhaseScreen
+    from tests.conftest import phase, settle_workers
+
+    vault = tmp_path / "vault"
+    brain.init_vault(vault)
+    write_user_config(f'[brain]\nvault_path = "{vault}"\n')
+
+    repo = make_repo(tmp_path / "slicer")
+    state_root = tmp_path / "state"
+    proj_dir = state_root / "slicer-11223344"
+    proj_dir.mkdir(parents=True)
+    db = proj_dir / "state.db"
+    con = core.open_db(db)
+    try:
+        phase(con, "ut-1", priority=1)
+        phase(con, "ut-2", priority=2)
+    finally:
+        con.close()
+
+    registry = tmp_path / "projects.toml"
+    registry.write_text(f'[projects.slicer-11223344]\npath = "{repo}"\n', encoding="utf-8")
+
+    async def go() -> None:
+        app = BifrostApp(
+            state_root=state_root,
+            registry=registry,
+            appearance=themes.Appearance(theme=themes.NEUTRAL, ascii_only=True, forced=True),
+            poll_interval=3600.0,
+        )
+        async with app.run_test(size=(120, 35)) as pilot:
+            await settle_workers(app, pilot)
+
+            # Stay on the default Queue tab (cursor is on ut-1) and press `n`
+            assert app.query_one(TabbedContent).active == "queue"
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, NewNoteScreen)
+            modal_title = str(app.screen.query_one("#note-dialog-title", Static).render())
+            assert "ut-1" in modal_title
+            app.screen.query_one("#note-title", Input).value = "Watch retries"
+            app.screen.query_one("#note-body", Input).value = "Preserve idempotency key"
+            app.screen.query_one("#note-tags", Input).value = "worker"
+            await pilot.press("ctrl+s")
+            await settle_workers(app, pilot)
+
+            proj = app.selected
+            assert proj is not None
+            ut1_notes = load.phase_brain_notes(proj, "ut-1")
+            ut2_notes = load.phase_brain_notes(proj, "ut-2")
+            assert len(ut1_notes) == 1
+            assert ut1_notes[0].phase == "ut-1"
+            assert "ut-1" in ut1_notes[0].branch
+            assert ut1_notes[0].title == "Watch retries"
+            assert ut2_notes == ()
+
+            # Open ut-1 PhaseScreen and verify the note is displayed
+            app._open_phase("ut-1")  # pyright: ignore[reportPrivateUsage]
+            await settle_workers(app, pilot)
+            assert isinstance(app.screen, PhaseScreen)
+            detail_before = str(app.screen.query_one("#detail-text", Static).render())
+            assert "notes (1):" in detail_before
+            assert "Watch retries" in detail_before
+            assert "Preserve idempotency key" in detail_before
+
+            # Press `n` inside PhaseScreen to add a second note for ut-1
+            await pilot.press("n")
+            await pilot.pause()
+            assert isinstance(app.screen, NewNoteScreen)
+            app.screen.query_one("#note-title", Input).value = "Second note"
+            app.screen.query_one("#note-body", Input).value = "Added inside phase screen"
+            await pilot.press("ctrl+s")
+            await settle_workers(app, pilot)
+
+            assert isinstance(app.screen, PhaseScreen)
+            detail_after = str(app.screen.query_one("#detail-text", Static).render())
+            assert "notes (2):" in detail_after
+            assert "Second note" in detail_after
+
+            # Verify Brain tab also shows the phase badge and metadata
+            await pilot.press("escape")
+            await pilot.pause()
+            app.query_one(TabbedContent).active = "brain"
+            await settle_workers(app, pilot)
+            meta = str(app.query_one("#brain-meta", Static).render())
+            assert "phase: ut-1" in meta
+
+    anyio.run(go)

@@ -279,6 +279,30 @@ def load_brain(
         return BrainRead((), "error", "", str(exc))
 
 
+def phase_brain_notes(
+    project: overview.Project | None, phase_id: str, *, limit: int = 20
+) -> tuple[brain_index.Hit, ...]:
+    """Active Second Brain notes linked to `phase_id` (newest first); empty if vault unavailable."""
+    if not phase_id:
+        return ()
+    try:
+        cfg = brain_config.load_config()
+        if cfg.vault_path is None:
+            return ()
+        vault = brain_config.check_vault_path(cfg.vault_path, project.repo if project else None)
+        if not vault.is_dir():
+            return ()
+        slug = _brain_slug(project, cfg)
+        hits = brain_index.search(
+            vault,
+            brain_index.SearchQuery(project=slug, phase=phase_id, limit=limit),
+            time.time(),
+        )
+        return tuple(hits)
+    except (BifrostError, OSError, sqlite3.Error, ValueError):
+        return ()
+
+
 def create_brain_note(
     project: overview.Project | None,
     *,
@@ -286,6 +310,8 @@ def create_brain_note(
     title: str,
     body: str,
     tags: tuple[str, ...],
+    phase: str = "",
+    branch: str = "",
 ) -> tuple[str, str]:
     """Write a new brain note from the TUI; returns `(rel_path, commit_warning)`."""
     draft = brain.NoteDraft(
@@ -294,6 +320,8 @@ def create_brain_note(
         body=body,
         tags=tags,
         author=os.environ.get("USER") or "human",
+        phase=phase,
+        branch=branch,
         source="cli",
     )
     if project is not None and project.repo is not None:

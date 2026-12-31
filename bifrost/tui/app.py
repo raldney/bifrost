@@ -61,7 +61,7 @@ _VIEW_TABS: dict[str, str] = {
     "reload_docs": "docs, brain, dash, agents, live",
     "jump_to_queue": "docs",
     "toggle_history": "queue",
-    "new_brain_note": "brain",
+    "new_brain_note": "all tabs, phase",
     "toggle_brain_scope": "brain, dash, live",
     "cycle_brain_kind": "brain",
     "open_dash": "all tabs",
@@ -258,6 +258,7 @@ class BifrostApp(WritesMixin):
         )
         rows.append(("enter", "open the selected phase or review", "queue, reviews"))
         rows.append(("enter", "show the selected document", "docs"))
+        rows.append(("n", "new note for the phase", "phase"))
         rows.append(("o", "show the phase's document", "phase"))
         rows.append(("esc", "back from the phase screen", "phase"))
         return rows
@@ -369,6 +370,7 @@ class BifrostApp(WritesMixin):
             PhaseScreen(
                 self.selected, phase_id, theme=self.theme,
                 ascii_only=self._appearance.ascii_only,
+                on_note_saved=self._load_brain,
             ),
             callback=self._phase_closed,
         )  # fmt: skip
@@ -388,7 +390,7 @@ class BifrostApp(WritesMixin):
             return self._docs_active() and len(self.screen_stack) == 1
         if action == "reload_docs":
             return self._active_tab() in _RELOAD_TABS and len(self.screen_stack) == 1
-        if action in ("toggle_history", "open_dash", "open_live"):
+        if action in ("toggle_history", "open_dash", "open_live", "new_brain_note"):
             return len(self.screen_stack) == 1
         if action not in WRITE_TAB:
             return super().check_action(action, parameters)

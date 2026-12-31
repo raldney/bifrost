@@ -365,10 +365,15 @@ def brain_kind_short(kind: str) -> str:
 
 
 def brain_meta_line(
-    kind: str, status: str, date: str, note_id: str, tags: Sequence[str] = ()
+    kind: str,
+    status: str,
+    date: str,
+    note_id: str,
+    tags: Sequence[str] = (),
+    phase: str = "",
 ) -> str:
     """Header line above a brain note in the reader."""
-    parts = [kind, status, date, note_id]
+    parts = [kind, status, f"phase: {phase}" if phase else "", date, note_id]
     if tags:
         parts.append(", ".join(tags))
     return " · ".join(p for p in parts if p)
