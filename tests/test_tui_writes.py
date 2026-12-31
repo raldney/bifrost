@@ -573,3 +573,30 @@ def test_the_claim_agent_is_empty_without_bifrost_agent(
             return app.screen.query_one("#field-agent", Input).value
 
     assert run(scenario) == ""
+
+
+def test_claim_from_the_panel_follows_review_other_family(
+    world: dict[str, Path], notices: list[Notice], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """p-1's author is gemini-1: with the repository asking for another family, gemini-2 is
+    refused from the panel as from the terminal."""
+    monkeypatch.setenv("BIFROST_AGENT", "gemini-2")
+    (world["repo"] / ".bifrost").mkdir(exist_ok=True)
+    (world["repo"] / ".bifrost" / "config.toml").write_text("review_other_family = true\n")
+
+    async def scenario() -> None:
+        app = make_app(world["alpha"].parents[2])
+        async with app.run_test(size=(120, 30)) as pilot:
+            await settle(app, pilot)
+            tab(app, "reviews")
+            await pilot.pause()
+            await pilot.press("c")
+            await pilot.pause()
+            await pilot.press("enter")
+            await settle(app, pilot)
+
+    run(scenario)
+
+    review = review_ids(world["alpha"])[0]
+    assert review_row(world["alpha"], review)[0] == "PENDING"
+    assert any("review_other_family" in message for _, message in notices)

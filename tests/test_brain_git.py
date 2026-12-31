@@ -366,3 +366,132 @@ def test_every_git_call_is_hardened(vault: Path, monkeypatch: pytest.MonkeyPatch
             assert flag in cmd
     commit_cmd = next(c for c, _ in calls if "commit" in c)
     assert "--only" in commit_cmd and "--no-verify" in commit_cmd
+
+
+# ---------------------------------------------------------------- rename-aware commit (brain-7)
+
+
+OLD = "inbox/2026-11-25-ideia-aaaa1111.md"
+NEW = "projects/x/2026-11-25-ideia-aaaa1111.md"
+
+
+def _tracked_inbox(vault: Path) -> None:
+    (vault / OLD).parent.mkdir(parents=True, exist_ok=True)
+    (vault / OLD).write_text("inbox\n")
+    git(vault, "add", OLD)
+    git(vault, "-c", "user.name=h", "-c", "user.email=h@h", "commit", "-q", "-m", "inbox note")
+
+
+def _notes(vault: Path) -> list[str]:
+    return [f for f in git(vault, "ls-files").splitlines() if f != ".gitignore"]
+
+
+def _move(vault: Path) -> None:
+    (vault / NEW).parent.mkdir(parents=True, exist_ok=True)
+    (vault / NEW).write_text("moved\n")
+    (vault / OLD).unlink()
+
+
+def test_rename_commit_records_the_move_in_one_commit(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage decision - t", OLD, NEW) is True
+    assert commits(vault)[0] == "journal(x): triage decision - t"
+    changed = git(vault, "show", "--name-status", "--format=", "HEAD").split()
+    assert sorted(changed) == sorted(["D", OLD, "A", NEW])
+    assert _notes(vault) == [NEW]
+    assert staged(vault) == []
+
+
+def test_rename_commit_leaves_unrelated_staged_work_alone(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    other = new_file(vault, "human-draft.md")
+    git(vault, "add", other)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is True
+    assert staged(vault) == [other]
+
+
+def test_rename_refused_when_target_is_already_staged(vault: Path) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    git(vault, "add", NEW)
+    before = commits(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is False
+    assert commits(vault) == before
+    assert staged(vault) == [NEW]
+
+
+def test_rename_commit_failure_unstages_both_paths_and_commits_nothing(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _tracked_inbox(vault)
+    _move(vault)
+    before = commits(vault)
+    seen = _inject(monkeypatch, "fail")
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is False
+    assert any("reset" in c for c in seen)
+    assert commits(vault) == before
+    assert _notes(vault) == [OLD]
+    assert staged(vault) == []
+
+
+def test_rename_of_an_untracked_inbox_note_commits_only_the_new_file(vault: Path) -> None:
+    (vault / OLD).parent.mkdir(parents=True, exist_ok=True)
+    (vault / OLD).write_text("never committed\n")
+    _move(vault)
+    assert brain_git.commit_rename(vault, "journal(x): triage note - t", OLD, NEW) is True
+    assert git(vault, "show", "--name-status", "--format=", "HEAD").split() == ["A", NEW]
+    assert _notes(vault) == [NEW]
+
+
+# -------------------------------------------- brain-8: upstream state (read-only)
+
+
+def _commit_dated(cwd: Path, name: str, when: str) -> None:
+    (cwd / name).write_text("x\n")
+    git(cwd, "add", name)
+    subprocess.run(
+        ["git", "-C", str(cwd), "commit", "-q", "-m", name],
+        check=True,
+        env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when},
+    )
+
+
+def test_upstream_state_without_remote_reports_no_remote(tmp_path: Path) -> None:
+    local = tmp_path / "solo"
+    local.mkdir()
+    git(local, "init", "-q", "-b", "main")
+    git(local, "config", "user.email", "t@t")
+    git(local, "config", "user.name", "t")
+    _commit_dated(local, "a.md", "2020-01-01T00:00:00+0000")
+    state = brain_git.upstream_state(local)
+    assert (state.remote, state.tracking, state.unpushed, state.oldest_ts) == (
+        False,
+        False,
+        0,
+        None,
+    )
+
+
+def test_upstream_state_remote_without_upstream_is_not_tracking(repo: Path) -> None:
+    git(repo, "branch", "--unset-upstream")
+    state = brain_git.upstream_state(repo)
+    assert state.remote is True and state.tracking is False
+
+
+def test_upstream_state_counts_unpushed_commits_and_oldest_timestamp(repo: Path) -> None:
+    git(repo, "push", "-q", "-u", "origin", "main")
+    _commit_dated(repo, "old.md", "2020-01-01T00:00:00+0000")
+    _commit_dated(repo, "b.md", "2026-12-01T00:00:00+0000")
+    _commit_dated(repo, "c.md", "2026-12-02T00:00:00+0000")
+    state = brain_git.upstream_state(repo)
+    expected = datetime.fromisoformat("2020-01-01T00:00:00+00:00").timestamp()
+    assert (state.remote, state.tracking, state.unpushed) == (True, True, 3)
+    assert state.oldest_ts == expected
+
+
+def test_upstream_state_after_push_has_nothing_unpushed(repo: Path) -> None:
+    git(repo, "push", "-q", "-u", "origin", "main")
+    state = brain_git.upstream_state(repo)
+    assert (state.tracking, state.unpushed, state.oldest_ts) == (True, 0, None)

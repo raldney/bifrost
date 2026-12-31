@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import re
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
+
+from rich.text import Text
 
 from bifrost.overview import AgentSession, AgentStat, PendingReview, QueueItem
 from bifrost.tui import format as fmt
@@ -46,6 +50,7 @@ class DashKpis:
     online: int
     memory_count: int
     brain_recent: int | None
+    pr_open: int = 0
 
 
 def compute_kpis(
@@ -60,6 +65,7 @@ def compute_kpis(
     merged = sum(1 for item in queue if themes.phase_status_key(item.status) == "merged")
     pct = merged * 100 // alive if alive > 0 else 0
     approved = sum(1 for item in queue if item.status == "APPROVED")
+    pr_open = sum(1 for item in queue if item.status == "PR_OPEN")
     blocked = sum(1 for item in queue if item.status in ("BLOCKED", "CHANGES_REQUESTED"))
     return DashKpis(
         merged=merged,
@@ -71,6 +77,7 @@ def compute_kpis(
         online=len(agents),
         memory_count=memory_count,
         brain_recent=brain_recent,
+        pr_open=pr_open,
     )
 
 
@@ -87,14 +94,16 @@ def progress_bar(merged: int, alive: int, width: int = 12, *, ascii_only: bool) 
 def format_kpi_strip(kpis: DashKpis, *, scope: str, wide: bool, ascii_only: bool) -> str:
     """Compact 1-2 line KPI strip for wide (>=100) or narrow (<100) terminals."""
     bar = progress_bar(kpis.merged, kpis.alive, width=12 if wide else 8, ascii_only=ascii_only)
+    pr_narrow = f"  PR:{kpis.pr_open}" if kpis.pr_open > 0 else ""
+    pr_wide = f"   PR {kpis.pr_open}" if kpis.pr_open > 0 else ""
     if not wide:
         return (
-            f"{bar}  Pend:{kpis.pending}  Appr:{kpis.approved}  "
+            f"{bar}  Pend:{kpis.pending}  Appr:{kpis.approved}{pr_narrow}  "
             f"Blk:{kpis.blocked}  On:{kpis.online}  ({scope}, v:toggle)"
         )
     brain_part = f"   Brain: {kpis.brain_recent} (7d)" if kpis.brain_recent is not None else ""
     line1 = (
-        f"Progress {bar}   Pending {kpis.pending}   Approved {kpis.approved}   "
+        f"Progress {bar}   Pending {kpis.pending}   Approved {kpis.approved}{pr_wide}   "
         f"Blocked {kpis.blocked}   Online {kpis.online}"
     )
     line2 = f"Memory {kpis.memory_count} facts{brain_part}   Scope: {scope} (v: all/proj)"
@@ -126,6 +135,12 @@ def build_attention(
         if p.status == "APPROVED":
             detail = fmt.clip(f"{p.title} (approved)", 34, ascii_only=ascii_only)
             items.append(AttentionItem("MERGE", p.id, detail, "queue", p.id))
+    for p in queue:
+        if p.status == "PR_OPEN":
+            tag = fmt.pr_label(p.pr_url)
+            prefix = f"{tag} " if tag else ""
+            detail = fmt.clip(f"{prefix}{p.title} (PR open)", 34, ascii_only=ascii_only)
+            items.append(AttentionItem("PR", p.id, detail, "queue", p.id))
     for p in queue:
         if p.status == "CHANGES_REQUESTED":
             detail = fmt.clip(f"{p.title} (changes)", 34, ascii_only=ascii_only)
@@ -170,3 +185,95 @@ def sort_project_pulses(pulses: Sequence[ProjectPulse]) -> tuple[ProjectPulse, .
             key=lambda p: (-(p.pending + p.approved + p.blocked), -p.online, p.slug),
         )
     )
+
+
+@dataclass(frozen=True)
+class FrontProgress:
+    front: str
+    merged: int
+    alive: int
+    left: int
+    in_progress: int
+    review: int
+    blocked: int
+    open: int
+
+
+_FRONT_SUB_RE = re.compile(r"^([a-z]+-[a-z])\d")
+
+
+def front_key(phase_id: str) -> str:
+    """Group phase IDs by front (e.g. `aud-e12` -> `aud-e`, `split-4` -> `split`)."""
+    low = phase_id.lower()
+    m = _FRONT_SUB_RE.match(low)
+    if m:
+        return m.group(1)
+    return low.split("-", 1)[0]
+
+
+def compute_fronts(queue: Sequence[QueueItem]) -> tuple[FrontProgress, ...]:
+    """Per-front progress excluding DROPPED phases, sorted by most remaining work first."""
+    buckets: dict[str, dict[str, int]] = defaultdict(
+        lambda: {"merged": 0, "alive": 0, "in_progress": 0, "review": 0, "blocked": 0, "open": 0}
+    )
+    for item in queue:
+        if themes.phase_status_key(item.status) == "dropped":
+            continue
+        b = buckets[front_key(item.id)]
+        b["alive"] += 1
+        st = item.status
+        if st == "MERGED":
+            b["merged"] += 1
+        elif st == "IN_PROGRESS":
+            b["in_progress"] += 1
+        elif st in ("PENDING_REVIEW", "IN_REVIEW", "APPROVED", "PR_OPEN"):
+            b["review"] += 1
+        elif st in ("BLOCKED", "CHANGES_REQUESTED", "ABANDONED"):
+            b["blocked"] += 1
+        else:
+            b["open"] += 1
+    fronts = [
+        FrontProgress(
+            front=name,
+            merged=b["merged"],
+            alive=b["alive"],
+            left=b["alive"] - b["merged"],
+            in_progress=b["in_progress"],
+            review=b["review"],
+            blocked=b["blocked"],
+            open=b["open"],
+        )
+        for name, b in buckets.items()
+    ]
+    return tuple(sorted(fronts, key=lambda f: (-f.left, f.front)))
+
+
+def format_kpi_rich(kpis: DashKpis, *, scope: str, wide: bool, ascii_only: bool) -> Text:
+    """Styled KPI strip with remaining count and semantic colors."""
+    bar = progress_bar(kpis.merged, kpis.alive, width=14 if wide else 8, ascii_only=ascii_only)
+    left = max(0, kpis.alive - kpis.merged)
+    out = Text()
+    out.append("Progress ", style="dim")
+    out.append(bar, style="bold green" if left == 0 else "bold cyan")
+    out.append("   Left ", style="dim")
+    out.append(str(left), style="bold yellow" if left > 0 else "bold green")
+    out.append("   Pend ", style="dim")
+    out.append(str(kpis.pending), style="bold cyan" if kpis.pending > 0 else "dim")
+    out.append("   Appr ", style="dim")
+    out.append(str(kpis.approved), style="bold green" if kpis.approved > 0 else "dim")
+    if kpis.pr_open > 0:
+        out.append("   PR ", style="dim")
+        out.append(str(kpis.pr_open), style="bold magenta")
+    out.append("   Blk ", style="dim")
+    out.append(str(kpis.blocked), style="bold red" if kpis.blocked > 0 else "dim")
+    out.append("   On ", style="dim")
+    out.append(str(kpis.online), style="bold green" if kpis.online > 0 else "dim")
+    if wide:
+        out.append("\n")
+        out.append(f"Memory {kpis.memory_count} facts", style="dim")
+        if kpis.brain_recent is not None:
+            out.append(f"   Brain {kpis.brain_recent} (7d)", style="dim")
+        out.append(f"   Scope: {scope} (v: all/proj)", style="dim")
+    else:
+        out.append(f"   ({scope}, v:toggle)", style="dim")
+    return out

@@ -40,11 +40,16 @@ _DESCRIPTIONS: dict[str, str] = {
     ),
     "review_gate": (
         "Quality gate run by request_review over the changed files: a table with `commands` "
-        "(each with {files}), `cwd`, `extensions`, `timeout_s`. Absent = runs nothing."
+        "(each with {files}), `verify` (commands run as written, their result kept with the "
+        "review), `cwd`, `extensions`, `timeout_s` (each command), "
+        "`total_timeout_s` (the whole gate; none by default), "
+        "`tests_glob` (what counts as a test when "
+        "one is removed). Absent = runs nothing."
     ),
     "merge": (
-        "Native `bifrost merge`: `checks` (commands run in the phase's worktree), `cwd`, "
-        "`worktree` (integration checkout), `after` (hooks after the merge). Absent = plain merge."
+        'Native `bifrost merge` / `bifrost pr`: `strategy` ("direct" or "pr"), `pr_draft`, '
+        "`checks` (commands run in the phase's worktree), `cwd`, `worktree` (integration checkout),"
+        " `after` (hooks after the merge/PR). Absent = plain direct merge."
     ),
     "specs": (
         "Project rules for `bifrost specs check` (forbidden_patterns, required_existing_paths)."
@@ -56,7 +61,8 @@ _DESCRIPTIONS: dict[str, str] = {
     ),
     "phase_env": (
         "Extra environment variables `start_phase` returns to the agent, besides BIFROST_AGENT: "
-        "a table of NAME = value, where {agent} becomes the agent's id. Absent = none."
+        "a table of NAME = value, where {agent} becomes the agent's id, {phase} the phase "
+        "and {slot} or {slot+N} a number no other running phase has. Absent = none."
     ),
     "max_changed_files": "A review with more changed files than this is refused (0 = no limit).",
     "max_changed_lines": "The same for added + removed lines (0 = no limit).",
@@ -100,7 +106,10 @@ _EXAMPLES = {
         'runbooks_glob = ["docs/runbooks/*.md"], '
         'path_roots = ["backend", "frontend", "docs", "infra"] }'
     ),
-    "merge": '{ checks = ["make check"], cwd = ".", worktree = "../integration", after = [] }',
+    "merge": (
+        '{ strategy = "direct", pr_draft = false, checks = ["make check"], cwd = ".", '
+        'worktree = "../integration", after = [] }'
+    ),
 }
 _RAW = frozenset(
     {"review_gate", "merge", "sync", "docs", "phase_env"}

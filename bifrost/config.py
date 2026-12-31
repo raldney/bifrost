@@ -5,6 +5,7 @@ and the file; it is never ignored silently.
 """
 
 import re
+import shlex
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ FILES_PLACEHOLDER = "{files}"
 AGENT_PLACEHOLDER = "{agent}"
 DEFAULT_COMMON_RULES = Path("_common.md")
 _LEGACY_COMMON_RULES = Path("_comum.md")  # the default before the English rename
+_SLOT = re.compile(r"\{slot(?:\+(\d+))?\}")
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _SLOT = re.compile(r"\{slot(?:\+(\d+))?\}")
 _LEGACY_FILES_PLACEHOLDER = "{arquivos}"
@@ -74,7 +76,8 @@ class ReviewGate:
     commands: tuple[str, ...] = ()  # each one must contain {files}
     cwd: Path = Path()  # relative to the repo (worktree); paths are passed relative to it
     extensions: tuple[str, ...] = (".py",)
-    timeout_s: int = 300
+    timeout_s: int = 300  # for each command
+    total_timeout_s: int | None = None  # for the whole gate; absent = no total limit
     # run as they are on every request (the test suite): bifrost keeps command, exit code and the
     # tail of the output with the review, so "the tests pass" is not the author's word
     verify: tuple[str, ...] = ()
@@ -84,13 +87,16 @@ class ReviewGate:
 
 @dataclass(frozen=True)
 class MergeCfg:
-    """`[merge]`: what the native `bifrost merge` does besides `git merge --no-ff` + push."""
+    """`[merge]`: what `bifrost merge` (or `bifrost pr open` when `strategy = "pr"`) does."""
 
+    strategy: str = "direct"  # "direct" (git merge --no-ff + push) or "pr" (push branch + gh pr)
+    pr_draft: bool = False  # only for strategy = "pr": open PRs as draft by default
+    pr_require_owner: bool = False  # only for strategy = "pr": require TTY y/N before opening PR
     checks: tuple[str, ...] = ()  # run in the phase's worktree (under `cwd`); empty = nothing
     cwd: Path = Path()
     worktree: Path | None = None  # integration checkout; absent = the repo's current checkout
     worktrees: dict[str, Path] = field(default_factory=dict[str, Path])  # base -> checkout
-    after: tuple[str, ...] = ()  # hooks after the merge (BIFROST_* in the environment)
+    after: tuple[str, ...] = ()  # hooks after the merge/PR (BIFROST_* in the environment)
 
 
 @dataclass(frozen=True)
@@ -148,6 +154,11 @@ class Config:
     returned_expiry_minutes: int = 0
     plan_review: bool = False  # every phase needs an approved plan before its code review
     plan_reviewer: str = "agent"  # who approves a plan: "agent" (another agent) or "owner"
+
+    max_changed_files: int = 0  # a review with more changed files is refused; 0 = no limit
+    max_changed_lines: int = 0  # the same for added + removed lines; 0 = no limit
+    review_other_family: bool = False  # the reviewer must be of another agent family
+    stalled_after_minutes: int = 120  # a phase in progress with no commit this long is stalled
 
     def common_rules_file(self, units_dir: Path) -> Path:
         """The common rules of the units in `units_dir`. With the default name, a directory that
@@ -216,6 +227,25 @@ def _items(key: str, value: Any) -> list[str]:
     return items
 
 
+def command_list(key: str, value: Any) -> tuple[str, ...]:
+    """Commands run exactly as written (`[review_gate].verify`, a unit's `checks`): a list of
+    non-blank, well quoted strings. `{files}` is refused: nothing would replace it."""
+    if isinstance(value, tuple):
+        value = list(cast("tuple[Any, ...]", value))
+    commands = _items_tuple(key, value)
+    for c in commands:
+        if FILES_PLACEHOLDER in c or _LEGACY_FILES_PLACEHOLDER in c:
+            raise ValueError(
+                f"'{key}': {c!r} runs as written and takes no {FILES_PLACEHOLDER}; "
+                "a command over the changed files goes in `[review_gate].commands`"
+            )
+        try:
+            shlex.split(c)
+        except ValueError as e:
+            raise ValueError(f"'{key}': {c!r} is not a valid command ({e})") from e
+    return commands
+
+
 def _relative_path(key: str, value: Any) -> Path:
     path = Path(_text(key, value))
     if path.is_absolute() or ".." in path.parts:
@@ -276,14 +306,16 @@ def _item_set(key: str, value: Any) -> frozenset[str]:
 
 def _review_gate(key: str, value: Any) -> ReviewGate:
     table = _table(key, value)
-    valid = {"commands", "cwd", "extensions", "timeout_s", "verify", "tests_glob"}
+    valid = {
+        "commands", "cwd", "extensions", "timeout_s", "total_timeout_s", "verify", "tests_glob",
+    }  # fmt: skip
     unknown_keys = sorted(set(table) - valid)
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     raw_commands = _items_tuple(f"{key}.commands", table.get("commands", []))
-    verify = _items_tuple(f"{key}.verify", table.get("verify", []))
+    verify = command_list(f"{key}.verify", table.get("verify", []))
     if not raw_commands and not verify:
-        raise ValueError(f"'{key}' must have at least one command in `commands` or `verify`")
+        raise ValueError(f"'{key}' needs at least one command in `commands` or `verify`")
     commands = tuple(c.replace(_LEGACY_FILES_PLACEHOLDER, FILES_PLACEHOLDER) for c in raw_commands)
     for c in commands:
         if FILES_PLACEHOLDER not in c:
@@ -291,23 +323,58 @@ def _review_gate(key: str, value: Any) -> ReviewGate:
     cwd = _relative_path(f"{key}.cwd", table["cwd"]) if "cwd" in table else Path()
     ext = _items_tuple(f"{key}.extensions", table.get("extensions", [".py"]))
     timeout = _integer(f"{key}.timeout_s", table["timeout_s"]) if "timeout_s" in table else 300
-    tests_glob = (
-        _items_tuple(f"{key}.tests_glob", table["tests_glob"])
-        if "tests_glob" in table
-        else DEFAULT_TESTS_GLOB
-    )
+    total = None
+    if "total_timeout_s" in table:
+        total = _integer(f"{key}.total_timeout_s", table["total_timeout_s"])
+    globs = table.get("tests_glob", list(DEFAULT_TESTS_GLOB))
     return ReviewGate(
-        commands=commands, cwd=cwd, extensions=ext, timeout_s=timeout, verify=verify,
-        tests_glob=tests_glob,
-    )  # fmt: skip
+        commands=commands,
+        cwd=cwd,
+        extensions=ext,
+        timeout_s=timeout,
+        total_timeout_s=total,
+        verify=verify,
+        tests_glob=_items_tuple(f"{key}.tests_glob", globs),
+    )
+
+
+def _merge_strategy(key: str, value: Any) -> str:
+    if value not in ("direct", "pr"):
+        raise ValueError(f'\'{key}\' must be "direct" or "pr", got {value!r}')
+    return str(value)
+
+
+def _boolean(key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"'{key}' must be a boolean, got {value!r}")
+    return value
 
 
 def _merge(key: str, value: Any) -> MergeCfg:
     t = _table(key, value)
-    unknown_keys = sorted(set(t) - {"checks", "cwd", "worktree", "worktrees", "after"})
+    unknown_keys = sorted(
+        set(t)
+        - {
+            "strategy",
+            "pr_draft",
+            "pr_require_owner",
+            "checks",
+            "cwd",
+            "worktree",
+            "worktrees",
+            "after",
+        }
+    )
     if unknown_keys:
         raise ValueError(f"'{key}.{unknown_keys[0]}' is not a valid key")
     return MergeCfg(
+        strategy=_merge_strategy(f"{key}.strategy", t["strategy"]) if "strategy" in t else "direct",
+        pr_draft=_boolean(f"{key}.pr_draft", t["pr_draft"]) if "pr_draft" in t else False,
+        pr_require_owner=(
+            _boolean(f"{key}.pr_require_owner", t["pr_require_owner"])
+            if "pr_require_owner" in t
+            else False
+        ),
         checks=_items_tuple(f"{key}.checks", t.get("checks", [])),
         cwd=_relative_path(f"{key}.cwd", t["cwd"]) if "cwd" in t else Path(),
         worktree=Path(_text(f"{key}.worktree", t["worktree"])) if "worktree" in t else None,
@@ -496,11 +563,15 @@ def _normalize(raw: dict[str, Any]) -> tuple[dict[str, Any], list[tuple[str, str
     return output, found
 
 
-def _read_toml(file: Path) -> dict[str, Any]:
+def _parse_toml(text: str, source: str) -> dict[str, Any]:
     try:
-        return tomllib.loads(file.read_text(encoding="utf-8"))
+        return tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
-        raise BifrostError(f"{file}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: invalid TOML ({e})", code="CONFIG_INVALID") from e
+
+
+def _read_toml(file: Path) -> dict[str, Any]:
+    return _parse_toml(file.read_text(encoding="utf-8"), str(file))
 
 
 def legacy_keys(repo: Path) -> list[tuple[str, str]]:
@@ -530,19 +601,33 @@ def load(repo: Path) -> Config:
     file = repo / FILE
     if not file.is_file():
         return Config()
-    raw = _read_toml(file)
+    return parse(file.read_text(encoding="utf-8"), str(file))
+
+
+def parse(text: str, source: str) -> Config:
+    """The config written in `text`; `source` says where it was read, in the error messages."""
+    raw = _parse_toml(text, source)
     try:
         raw, _ = _normalize(raw)
     except ValueError as e:
-        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: {e}", code="CONFIG_INVALID") from e
+    if "factory" in raw:  # a branch must not choose what runs unattended on the owner's machine
+        # here, not at the top: `bifrost.brain` imports `core`, which imports this module
+        from bifrost.brain.config import user_config_path
+
+        raise BifrostError(
+            f'[factory] goes in {user_config_path()} as [factory."<repo root>"], '
+            f"never in {source}",
+            code="CONFIG_INVALID",
+        )
     unknown_keys = sorted(set(raw) - set(_READERS))
     if unknown_keys:
         raise BifrostError(
-            f"{file}: unknown key '{unknown_keys[0]}' (valid keys: {', '.join(_READERS)})",
+            f"{source}: unknown key '{unknown_keys[0]}' (valid keys: {', '.join(_READERS)})",
             code="CONFIG_INVALID",
         )
     try:
         values = {k: _READERS[k](k, v) for k, v in raw.items()}
     except ValueError as e:
-        raise BifrostError(f"{file}: {e}", code="CONFIG_INVALID") from e
+        raise BifrostError(f"{source}: {e}", code="CONFIG_INVALID") from e
     return Config(**values)

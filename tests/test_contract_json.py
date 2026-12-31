@@ -7,9 +7,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-from bifrost import cli, core, plan
+from bifrost import cli, core, flow, plan
 from tests.conftest import commit_file
+from tests.conftest import phase as queue_phase
 from tests.test_plan import unit
+from tests.test_reconcile_cli import merged_outside
 from tests.test_server import data, run_session
 from tests.test_server import phase as phase_dict
 
@@ -284,6 +286,25 @@ def test_cli_json_output_keys_are_stable(repo, tmp_path, capsys):
     }
 
 
+def test_flow_stats_json_keys_are_stable(con):
+    phase_row = {**phase_dict("a"), "touches": ("**",)}
+    del phase_row["id"]
+    core.upsert_phase(con, "a", **phase_row)
+    stats = flow.flow_stats(con)["t"]
+    assert _ks(stats) == sorted(
+        ["phases", "merged", "measured", "start_to_first_review_s", "rounds_per_phase",
+         "approval_to_merge_s", "merged_per_week", "returns_by_first_review_size", "apart"]
+    )  # fmt: skip
+    assert _ks(stats["approval_to_merge_s"]) == ["mean", "median", "n"]
+    sizes = stats["returns_by_first_review_size"]
+    assert _ks(sizes) == ["large", "medium", "small"]
+    assert _ks(sizes["small"]) == ["per_phase", "phases", "returns"]
+    assert _ks(stats["apart"]) == [
+        "merged_before_approval", "no_stage_times", "outside_flow", "unknown_merge_date",
+        "unreadable_size",
+    ]  # fmt: skip
+
+
 def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
     from bifrost import brain
 
@@ -300,7 +321,7 @@ def test_mcp_brain_tools_json_keys_are_stable(repo, tmp_path):
 
     run_session(repo, tmp_path / "s.db", "g1", runbook)
     hit = ["author", "body", "created", "created_ts", "date", "id", "kind", "path", "project",
-           "status", "supersedes_id", "tags", "title"]  # fmt: skip
+           "snippet", "status", "supersedes_id", "tags", "title"]  # fmt: skip
     envelope = ["cross_project", "hits", "note", "security_notice", "untrusted"]
     assert _sorted(obtained) == _sorted(
         {
@@ -360,3 +381,29 @@ def test_queue_item_keys_are_stable_for_every_action(con, repo):
         "plan_approved": ["action", "phase", "plan", "priority"],
         "read_answer": ["action", "answer", "kind", "phase", "priority", "request", "status"],
     }
+
+
+def test_merge_queue_json_keys_are_stable(repo, tmp_path, capsys):
+    base = ["--repo", str(repo), "--db", str(tmp_path / "s.db")]
+    for extra in ([], ["--batch"]):
+        assert cli.main([*base, "merge", "--queue", *extra]) == 0  # nothing approved
+        result = json.loads(capsys.readouterr().out)
+        assert _ks(result) == ["failed", "merged", "returned", "skipped"]
+
+
+def test_reconcile_json_keys_are_stable(con, repo, tmp_path, capsys, monkeypatch):
+    merged_outside(con, repo, "a")
+    queue_phase(con, "b")
+    args = ["--repo", str(repo), "--db", str(tmp_path / "estado" / "state.db"), "reconcile"]
+    assert cli.main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {"recordable", "refused", "counts"}
+    common = {"phase", "branch", "base", "status", "detail"}
+    assert set(report["recordable"][0]) == common | {"merge_sha", "merged_at", "proved_by"}
+    assert set(report["refused"][0]) == common | {"reason"}
+    assert set(report["counts"]) == {"recordable", "refused"}
+    monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    assert cli.main([*args, "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert set(json.loads(out[out.rindex("\n{") + 1 :])) == {"recorded", "skipped"}

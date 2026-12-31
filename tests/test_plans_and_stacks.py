@@ -209,7 +209,7 @@ def test_a_stacked_phase_starts_from_its_approved_parent(con, repo):
     assert [x["phase"] for x in queue["queue"]] == ["b"]  # `c` only depends: it still waits
     assert {"phase": "c", "reason": "waits for a"} in queue["waiting"]
     wt_b, data = started(con, repo, "g2", "b")
-    assert data["stacked_on"] == {"phase": "a", "branch": "feat/t-a"}
+    assert (data["stacked_on"], data["stacked_branch"]) == ("a", "feat/t-a")
     assert (wt_b / "a.txt").read_text() == "da mãe\n"  # grew from the parent's branch
 
 
@@ -306,8 +306,8 @@ def test_a_unit_that_absorbs_the_one_it_stacks_on_stacks_on_nothing(tmp_path):
 @pytest.mark.parametrize(
     ("line", "message"),
     [
-        ('checks = "true"', "checks must be a list"),
-        ("checks = [1]", "checks must be a list"),
+        ('checks = "true"', "'checks' must be a list"),
+        ("checks = [1]", "'checks' must be a list"),
         ('plan_review = "false"', "plan_review must be true or false"),
         ('stack_on = ["p-1"]', "stack_on must be the id"),
     ],
@@ -426,10 +426,8 @@ def test_blocking_lists_who_holds_the_queue_and_the_contended_paths(con, repo, t
 
 def batch_cfg(tmp_path, body=None):
     """`[merge].checks` = a script run in the integration checkout (the repo itself)."""
-    if body is None:
-        return Config()
     script = tmp_path / "check.py"
-    script.write_text(body)
+    script.write_text(body or "pass\n")
     return Config(merge=MergeCfg(checks=(f"{sys.executable} {script}",)))
 
 
@@ -513,6 +511,11 @@ def test_the_queue_puts_a_parent_before_the_phase_stacked_on_it(
     approved(con, repo, "g-z", "z", "z.txt")
     approved(con, repo, "g-b", "b", "b.txt")
     integration(repo)
+    (repo / ".bifrost").mkdir(exist_ok=True)
+    (repo / ".bifrost" / "config.toml").write_text('[merge]\nchecks = ["true"]\n')
+    git(repo, "add", ".bifrost/config.toml")
+    git(repo, "commit", "-qm", "merge checks")
+    git(repo, "push", "-q", "origin", "integ")
     monkeypatch.setattr(cli, "_interactive_terminal", lambda: True)
     monkeypatch.setattr(cli.owner, "ask_terminal", lambda _q: True)
     db = tmp_path / "estado" / "state.db"
@@ -547,7 +550,7 @@ def test_the_phase_detail_shows_the_notes_and_the_evidence(con, repo, tmp_path):
     )  # fmt: skip
     assert detail.last_review is not None
     (line,) = detail.last_review.evidence
-    assert line.startswith("check ok (") and line.endswith(ok)
+    assert line.startswith("check exit 0 (") and line.endswith(ok)
     text = fmt.detail_text(detail, ascii_only=True)
     assert "stacked on: a\n" in text and f"  {line}" in text
 
@@ -560,7 +563,7 @@ def test_the_tui_reads_a_database_written_before_this_version(con, repo, tmp_pat
     wt, _ = started(con, repo, "g1", "a")
     commit_file(wt, "a.txt")
     core.request_review(con, wt, "g1", "resumo", "ok", now=T0)
-    for column in ("stack_on", "plan_review", "review_mode", "checks", "slot"):
+    for column in ("stacked_on", "plan_review", "review_mode", "checks", "slot"):
         con.execute(f"ALTER TABLE phases DROP COLUMN {column}")
     con.execute("ALTER TABLE reviews DROP COLUMN evidence")
     con.execute("DROP TABLE plans")
@@ -659,7 +662,7 @@ def test_a_failing_after_hook_does_not_leave_the_rest_of_the_batch_approved(con,
     three_approved(con, repo)
     script = tmp_path / "after.py"
     script.write_text("import os, sys\nsys.exit(1 if os.environ['BIFROST_PHASE'] == 'a' else 0)\n")
-    cfg = Config(merge=MergeCfg(after=(f"{sys.executable} {script}",)))
+    cfg = Config(merge=MergeCfg(checks=("true",), after=(f"{sys.executable} {script}",)))
     r = merge_batch(con, repo, cfg, ["a", "b", "c"])
     assert r["merged"] == ["a", "b", "c"]
     (failure,) = r["failed"]
@@ -915,10 +918,14 @@ def test_an_error_after_every_phase_of_the_base_was_returned_is_still_told(
 ):
     from bifrost import merge
 
-    three_approved(con, repo)
-    commit_file(repo, "a.txt", "outra coisa\n", "conflita")  # phase a will conflict
+    three_approved(con, repo, ("QUEBRA\n", "x\n", "x\n"))
     commit_file(repo, "owner.txt", "v1\n")
     git(repo, "push", "-q", "origin", "integ")
+    body = (
+        "import pathlib, sys\n"
+        "bad = [p.name for p in pathlib.Path('.').glob('*.txt') if 'QUEBRA' in p.read_text()]\n"
+        "sys.exit(1 if bad else 0)\n"
+    )
     real = merge._settle
 
     def settle_then_edit(*args):
@@ -927,7 +934,7 @@ def test_an_error_after_every_phase_of_the_base_was_returned_is_still_told(
         return left
 
     monkeypatch.setattr(merge, "_settle", settle_then_edit)
-    r = merge_batch(con, repo, batch_cfg(tmp_path), ["a"])
+    r = merge_batch(con, repo, batch_cfg(tmp_path, body), ["a"])
     assert [x["phase"] for x in r["returned"]] == ["a"]
     (told,) = r["failed"]
     assert (told["phase"], told["base"], told["code"]) == ("", "integ", "MERGE_DIRTY")

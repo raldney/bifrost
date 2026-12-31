@@ -51,7 +51,7 @@ cannot be read shows `disconnected` and the app keeps retrying.
 | `c` | reviews | claim the review as the reviewing agent (`BIFROST_AGENT`, editable); `enter` confirms |
 | `k` | reviews | acknowledge the verdict on a review, as its author; `enter` confirms |
 | `g` | queue | grant returns on the phase (`--n`, default 1); `enter` confirms |
-| `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges |
+| `m` | queue | merge an `APPROVED` phase: the same checks as `bifrost merge`, then the owner's modal; only `y` merges. A critical phase first asks for its id, typed exactly |
 | `a` | queue | abandon the phase with a reason; only `y` abandons |
 | `o` | agents | connect the MCP client under the cursor to this project's repository (agent id editable); `enter` confirms |
 | `x` | agents | disconnect the MCP client under the cursor; `enter` confirms |
@@ -65,6 +65,10 @@ cannot be read shows `disconnected` and the app keeps retrying.
 Every write shows the exact effect and the equivalent CLI line before it runs. A key that cannot run says why
 (for example, `m` on a phase that is not `APPROVED`). A refused write changes nothing. The owner's modal answers
 only to `y`; `n` or `esc` cancels, and quitting while it is open cancels too.
+
+A critical phase (its own `critical` flag, or a critical path in its approved review) gets a stronger modal for
+`m`: the owner types the phase id exactly, presses `enter` to end the field, then `y`. An empty or different id
+keeps the modal open and says what to type. The CLI line of a critical merge has `--user-ok`.
 
 ## A new project from a task
 
@@ -245,6 +249,9 @@ runes stay, since none of them moves.
 Status glyphs always come with a word in the table and the detail view, so the meaning does not depend on
 color. Without Unicode, `NO_COLOR` and `TERM=dumb` give the ASCII set: `o` ready, `*` working, `~` in review,
 `<` changes requested, `^` approved, `x` blocked, `!` abandoned, `+` merged, `.` dropped.
+
+The phase detail also shows the gate evidence of the last review (each check's command, exit code and
+duration, and removed tests) and a note when a phase in progress is stalled.
 
 ## Projects
 

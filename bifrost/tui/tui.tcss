@@ -132,12 +132,28 @@ Screen.-narrow #brain-table {
     border-bottom: solid $primary;
 }
 
-/* The Dash tab: KPI strip + 2-column body (>= 100 cols), stacked below 100 cols. */
+/* The Dash tab: KPI strip + Fronts breakdown + 2-column body (>= 100 cols). */
 #dash-kpis {
     height: auto;
-    padding: 0 1;
+    padding: 1 2;
     background: $surface;
     color: $text;
+    border-bottom: solid $primary;
+}
+
+#dash-fronts {
+    height: auto;
+    max-height: 12;
+    border-bottom: solid $primary;
+}
+
+#dash-fronts-table {
+    height: auto;
+    max-height: 10;
+}
+
+#dash-pane .heading {
+    padding: 0 1;
 }
 
 #dash-body {

@@ -11,15 +11,17 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import uuid
-from datetime import UTC, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from bifrost import brain, connect
 from bifrost.brain import git as brain_git
@@ -34,6 +36,14 @@ SEARCH_LIMIT = 10
 DIGEST_DAYS = 7
 SENTENCE_ENDS = (". ", "! ", "? ")
 IDX_MISSING = "index.db is missing"
+# Doctor: inbox notes older than this are flagged. A `[brain]` key would be nicer, but
+# brain_config.py is outside this unit's touches, so it stays a constant for now.
+INBOX_STALE_DAYS = 14
+_INBOX_DAY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})-")
+_DETAIL_MAX = 300
+_DAY_S = 86400
+# `brain log` bodies may be longer than the MCP `journal` limit (brain.MAX_BODY_BYTES).
+CLI_MAX_BODY_BYTES = 64 * 1024
 
 
 def _err(code: str, message: str) -> BifrostError:
@@ -54,7 +64,11 @@ def register(sub: Any) -> None:
     init = cmds.add_parser("init", help="creates the vault and registers it in the user config")
     init.add_argument("vault_path")
     log = cmds.add_parser("log", help="captures a note (3-second positional capture)")
-    log.add_argument("text", nargs="?", help="note text; the title is its first sentence")
+    log.add_argument(
+        "text", nargs="?", help="note text, or - to read stdin; the title is its first sentence"
+    )
+    log.add_argument("--file", help="read the note body from this file")
+    log.add_argument("--edit", action="store_true", help="write the body in $EDITOR")
     log.add_argument("-k", "--kind", choices=KIND_CHOICES, default="note")
     log.add_argument("--title")
     log.add_argument("--project", help="project slug (default: the git repo of the cwd)")
@@ -64,12 +78,35 @@ def register(sub: Any) -> None:
     search.add_argument("--project")
     search.add_argument("-k", "--kind")
     search.add_argument("--all", action="store_true", help="every project")
+    search.add_argument(
+        "--all-status", action="store_true", help="include superseded and other non-active notes"
+    )
+    search.add_argument("--status", help="active (default), superseded, archived or any")
+    search.add_argument("--tag", help="only notes carrying this exact tag")
+    search.add_argument("--since", help="local day YYYY-MM-DD, inclusive")
+    search.add_argument("--until", help="local day YYYY-MM-DD, inclusive")
+    search.add_argument("--offset", type=int, default=0, help="skip this many hits")
     search.add_argument("--limit", type=int, default=SEARCH_LIMIT)
     search.add_argument("--json", action="store_true")
     digest = cmds.add_parser("digest", help="chronological Markdown summary of recent notes")
     digest.add_argument("--days", type=int, default=DIGEST_DAYS)
     digest.add_argument("--project")
     cmds.add_parser("reindex", help="forces a full reindex and prints the counts")
+    supersede = cmds.add_parser(
+        "supersede", help="writes a new note that replaces an older one (the old file is untouched)"
+    )
+    supersede.add_argument("note_id", help="the note being replaced")
+    supersede.add_argument("--by", required=True, metavar="NEW_ID", help="existing active note")
+    archive = cmds.add_parser(
+        "archive", help="writes a note that archives another (hidden by default)"
+    )
+    archive.add_argument("note_id")
+    archive.add_argument("--reason", help="why it is archived")
+    triage = cmds.add_parser("triage", help="lists the inbox, or moves one note into a project")
+    triage.add_argument("--note", help="inbox note id to move")
+    triage.add_argument("--project", help="target project slug")
+    triage.add_argument("--kind", help="decision, pitfall, meeting or note (default: keep)")
+    triage.add_argument("--tags", help="comma-separated tags (default: keep)")
 
 
 # ------------------------------------------------------------------ vault and project
@@ -125,8 +162,62 @@ def derive_title(text: str) -> str:
     return line[: brain.MAX_TITLE].rstrip()
 
 
+def _one_source(args: argparse.Namespace) -> None:
+    given = [args.text is not None, args.file is not None, args.edit]
+    if sum(given) > 1:
+        raise _err("BRAIN_INVALID_INPUT", "give only one of: text, -, --file or --edit")
+
+
+def _captured(stream: BinaryIO) -> str:
+    """Reads at most one byte over the limit, so a huge input is never held in memory."""
+    raw = stream.read(CLI_MAX_BODY_BYTES + 1)
+    if len(raw) > CLI_MAX_BODY_BYTES:
+        raise _err("BRAIN_INVALID_INPUT", f"body exceeds {CLI_MAX_BODY_BYTES} bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _err("BRAIN_INVALID_INPUT", "the body must be UTF-8 text") from exc
+    if not text.strip():
+        raise _err("BRAIN_INVALID_INPUT", "the captured body is empty; nothing was written")
+    return text
+
+
+def _from_file(path: str) -> str:
+    try:
+        with Path(path).expanduser().open("rb") as fh:
+            return _captured(fh)
+    except OSError as exc:
+        raise _err("BRAIN_INVALID_INPUT", f"cannot read --file {path}: {exc.strerror}") from exc
+
+
+def _from_editor() -> str:
+    editor = os.environ.get("EDITOR") or "vi"
+    fd, name = tempfile.mkstemp(prefix="bifrost-brain-", suffix=".md")
+    os.close(fd)
+    try:
+        result = subprocess.run([*shlex.split(editor), name], check=False)
+        if result.returncode != 0:
+            raise _err("BRAIN_INVALID_INPUT", "the editor failed; nothing was written")
+        with open(name, "rb") as fh:
+            return _captured(fh)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _body(args: argparse.Namespace) -> str:
+    """The body from the one input source given: positional text, `-` (stdin), --file or --edit."""
+    _one_source(args)
+    if args.edit:
+        return _from_editor()
+    if args.file is not None:
+        return _from_file(args.file)
+    if args.text == "-":
+        return _captured(sys.stdin.buffer)
+    return args.text or ""
+
+
 def _draft(args: argparse.Namespace) -> brain.NoteDraft:
-    text = (args.text or "").strip()
+    text = _body(args).strip()
     title = (args.title or derive_title(text)).strip()
     if not title:
         raise _err("BRAIN_INVALID_INPUT", "give the note text or --title")
@@ -163,7 +254,7 @@ def _atomic_create(target: Path, data: bytes) -> None:
 
 
 def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
-    brain.check_draft(draft)
+    brain.check_draft(draft, max_body_bytes=CLI_MAX_BODY_BYTES)
     note_id = uuid.uuid4().hex[:8]
     slug = _note_slug(draft.title)
     rel = Path(INBOX) / f"{when.date().isoformat()}-{slug}-{note_id}.md"
@@ -177,7 +268,7 @@ def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
         "kind": draft.kind,
         "status": "active",
         "date": when.date().isoformat(),
-        "created": when.replace(microsecond=0, tzinfo=None).isoformat(),
+        "created": when.replace(microsecond=0).isoformat(),
         "author": draft.author,
         "source": draft.source,
         "tags": list(draft.tags),
@@ -189,10 +280,10 @@ def _write_inbox(vault: Path, draft: brain.NoteDraft, when: datetime) -> Path:
 
 def _write_loose(cfg: BrainConfig, vault: Path, project: str | None, draft: brain.NoteDraft) -> str:
     """A note for a project given by name (or the inbox) when there is no repo to resolve."""
-    when = datetime.now(UTC)
+    when = datetime.now().astimezone()
     with brain_git.vault_lock(vault):
         rel = (
-            brain.write_note(vault, project, draft, now=when)
+            brain.write_note(vault, project, draft, now=when, max_body_bytes=CLI_MAX_BODY_BYTES)
             if project
             else _write_inbox(vault, draft, when)
         )
@@ -218,7 +309,7 @@ def _log(args: argparse.Namespace) -> int:
     cfg, vault = _config()
     draft = _draft(args)
     if args.project is None and _cwd_root() is not None:
-        result = brain.journal_note(Path.cwd(), draft)
+        result = brain.journal_note(Path.cwd(), draft, max_body_bytes=CLI_MAX_BODY_BYTES)
         if result.commit_warning:
             sys.stderr.write(f"warning: {result.commit_warning}\n")
         _out(f"{result.path.as_posix()} ({result.note_id})")
@@ -245,14 +336,25 @@ def _search(args: argparse.Namespace) -> int:
     project = None if args.all else args.project or _repo_project(cfg)
     if project is None and not args.all:
         raise _err("BRAIN_PROJECT_REQUIRED", "outside a git repository pass --project or --all")
-    query = brain_index.SearchQuery(args.query, project, kind, args.limit)
+    status = _status_arg(args)
+    since, until = brain_index.day_bounds(args.since, args.until)
+    query = brain_index.SearchQuery(
+        args.query, project, kind, args.limit, status, args.tag, since, until, args.offset
+    )  # fmt: skip
     hits = brain_index.search(vault, query, time.time())
     if args.json:
         _out(json.dumps([dataclasses.asdict(h) for h in hits], ensure_ascii=False, indent=2))
     else:
         for hit in hits:
             _out(_hit_line(hit))
+            _out(f"    {hit.snippet}")
     return 0
+
+
+def _status_arg(args: argparse.Namespace) -> str | None:
+    if args.all_status:
+        return brain_index.search_status(brain_index.ANY_STATUS)
+    return brain_index.search_status(args.status or brain_index.ACTIVE_STATUS)
 
 
 # ------------------------------------------------------------------ digest
@@ -268,8 +370,8 @@ def render_digest(hits: list[brain_index.Hit], days: int) -> str:
             hit
         )
     lines = [f"# Brain digest: last {days} days"]
-    for date, projects in tree.items():
-        lines += ["", f"## {date}"]
+    for day, projects in tree.items():
+        lines += ["", f"## {day}"]
         for project, kinds in projects.items():
             lines += ["", f"### {project}"]
             for kind, group in kinds.items():
@@ -295,12 +397,70 @@ def _reindex(_args: argparse.Namespace) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ supersede, archive, triage
+
+
+def _author() -> str:
+    return os.environ.get("USER") or "human"
+
+
+def _report_retirement(result: brain.NoteResult) -> int:
+    if result.commit_warning:
+        sys.stderr.write(f"warning: {result.commit_warning}\n")
+    _out(f"{result.path.as_posix()} ({result.note_id})")
+    return 0
+
+
+def _supersede(args: argparse.Namespace) -> int:
+    result = brain.supersede_note(Path.cwd(), args.note_id, args.by, author=_author())
+    return _report_retirement(result)
+
+
+def _archive(args: argparse.Namespace) -> int:
+    result = brain.archive_note(
+        Path.cwd(), args.note_id, reason=args.reason or "", author=_author()
+    )
+    return _report_retirement(result)
+
+
+def _tags(text: str) -> tuple[str, ...]:
+    return tuple(t.strip() for t in text.split(",") if t.strip())
+
+
+def _triage_list(vault: Path) -> int:
+    notes = brain.list_inbox(vault)
+    if not notes:
+        _out("inbox is empty")
+    for note in notes:
+        _out(f"{note.id}  {note.created}  {note.title}  {note.path}")
+    return 0
+
+
+def _triage(args: argparse.Namespace) -> int:
+    cfg, vault = _config()
+    if args.note is None and args.project is None:
+        return _triage_list(vault)
+    if args.note is None or args.project is None:
+        raise _err("BRAIN_INVALID_INPUT", "triage needs both --note and --project")
+    kind = _kind(args.kind) if args.kind else None
+    tags = _tags(args.tags) if args.tags is not None else None
+    opts = brain.TriageOptions(
+        kind=kind, tags=tags, auto_commit=cfg.auto_commit, max_body_bytes=CLI_MAX_BODY_BYTES
+    )
+    moved = brain.triage_inbox_note(vault, args.note, args.project, opts)
+    _out(f"{moved} ({args.note})")
+    return 0
+
+
 _HANDLERS = {
     "init": _init,
     "log": _log,
     "search": _search,
     "digest": _digest,
     "reindex": _reindex,
+    "supersede": _supersede,
+    "archive": _archive,
+    "triage": _triage,
 }
 
 
@@ -337,31 +497,94 @@ def _index_check(diag: brain_index.Diagnostics) -> connect.Check:
     return connect.Check("brain index", False, diag.index_error[:200], hint)
 
 
+def _warn(name: str, detail: str, hint: str) -> connect.Check:
+    return connect.Check(name, True, detail[:_DETAIL_MAX], hint, warning=True)
+
+
 def _health_warnings(diag: brain_index.Diagnostics) -> list[connect.Check]:
     out: list[connect.Check] = []
     if diag.duplicate_ids:
         ids = ", ".join(sorted(diag.duplicate_ids))
-        out.append(
-            connect.Check(
-                "brain ids",
-                True,
-                f"duplicate note ids: {ids}"[:300],
-                "give each note a unique id in its front matter",
-                warning=True,
-            )
-        )
+        out.append(_warn("brain ids", f"duplicate note ids: {ids}",
+                         "give each note a unique id in its front matter"))  # fmt: skip
     if diag.untracked:
         files = ", ".join(diag.untracked[:5])
-        out.append(
-            connect.Check(
-                "brain untracked",
-                True,
-                f"{len(diag.untracked)} untracked: {files}"[:300],
-                "commit them in the vault (git add && git commit)",
-                warning=True,
-            )
-        )
+        out.append(_warn("brain untracked", f"{len(diag.untracked)} untracked: {files}",
+                         "commit them in the vault (git add && git commit)"))  # fmt: skip
     return out
+
+
+def _content_warnings(diag: brain_index.Diagnostics, vault: Path) -> list[connect.Check]:
+    out: list[connect.Check] = []
+    if diag.oversized:
+        files = ", ".join(diag.oversized[:5])
+        out.append(_warn(
+            "brain oversized",
+            f"{len(diag.oversized)} Markdown file(s) over 1 MiB, not indexed: {files}",
+            f"split or shorten them, then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'split oversized notes'",
+        ))  # fmt: skip
+    if diag.broken_links:
+        links = ", ".join(diag.broken_links[:5])
+        out.append(_warn(
+            "brain links",
+            f"{len(diag.broken_links)} wikilink(s) resolve to no note: {links}",
+            f"create or fix the target, then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'fix wikilinks'",
+        ))  # fmt: skip
+    return out
+
+
+def _age_days(oldest_ts: float | None) -> int:
+    if oldest_ts is None:
+        return 0
+    return int((time.time() - oldest_ts) // _DAY_S)
+
+
+def _push_checks(vault: Path) -> list[connect.Check]:
+    """Read-only: reports unpushed commits, never runs push or pull."""
+    state = brain_git.upstream_state(vault)
+    if not state.remote:
+        return [_warn(
+            "brain push",
+            "no git remote configured: the vault exists only on this machine",
+            f"git -C {vault} remote add origin <url>",
+        )]  # fmt: skip
+    if not state.tracking:
+        return [_warn("brain push", "current branch has no upstream",
+                      f"git -C {vault} push -u origin HEAD")]  # fmt: skip
+    if not state.unpushed:
+        return []
+    age = _age_days(state.oldest_ts)
+    detail = f"{state.unpushed} commit(s) not pushed; oldest {age} day(s) old"
+    return [_warn("brain push", detail, f"git -C {vault} push")]
+
+
+def _inbox_day(name: str) -> date | None:
+    match = _INBOX_DAY_RE.match(name)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def _stale_inbox_checks(vault: Path) -> list[connect.Check]:
+    limit = date.today() - timedelta(days=INBOX_STALE_DAYS)
+    stale = [
+        p.name
+        for p in sorted((vault / INBOX).glob("*.md"))
+        if (day := _inbox_day(p.name)) is not None and day < limit
+    ]
+    if not stale:
+        return []
+    detail = (
+        f"{len(stale)} inbox note(s) older than {INBOX_STALE_DAYS} days: {', '.join(stale[:5])}"
+    )
+    hint = (f"triage them (bifrost brain triage), then: git -C {vault} add -A && "
+            f"git -C {vault} commit -m 'triage inbox'")  # fmt: skip
+    return [_warn("brain inbox", detail, hint)]
 
 
 def verify() -> list[connect.Check]:
@@ -381,4 +604,7 @@ def verify() -> list[connect.Check]:
         _git_check(vault),
         _index_check(diag),
         *_health_warnings(diag),
+        *_content_warnings(diag, vault),
+        *_push_checks(vault),
+        *_stale_inbox_checks(vault),
     ]

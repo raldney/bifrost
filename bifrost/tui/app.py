@@ -89,6 +89,7 @@ class BifrostApp(WritesMixin):
         Binding("g", "grant", "grant"),
         Binding("k", "ack", "ack"),
         Binding("s", "plan_sync", "sync"),
+        Binding("P", "pr_sync", "pr sync", show=False),
         Binding("m", "merge", "merge"),
         Binding("a", "abandon", "abandon"),
         # Not in the footer, which is full: the Agents tab shows these two next to its clients.
@@ -182,6 +183,11 @@ class BifrostApp(WritesMixin):
                 ):
                     yield Static("", id="dash-state", classes="state")
                     yield Static("", id="dash-kpis")
+                    with Vertical(id="dash-fronts"):
+                        yield Static(
+                            "FRONTS · REMAINING", id="dash-fronts-heading", classes="heading"
+                        )
+                        yield Table(id="dash-fronts-table", cursor_type="row")
                     with Horizontal(id="dash-body"):
                         with Vertical(id="dash-left"):
                             yield Static(
@@ -384,6 +390,9 @@ class BifrostApp(WritesMixin):
         if group == "tabs":
             for key in DATA_KEYS:
                 self._set_state(key, f"error: {message}", error=True)
+        elif group == "docs":
+            self._docs_loading = False
+            self._set_state("docs", f"error: {message}", error=True)
         elif group == "write":
             self._write_failed(message)
         elif group == "side-write":

@@ -55,6 +55,9 @@ class TablesMixin(AppBase):
         self._table("#memory-table").add_columns("TAG", "FACT", "ID")
         self._table("#events-table").add_columns("TIME", "AGENT", "KIND", "REF")
         self._table("#brain-table").add_columns("KIND", "TITLE")
+        self._table("#dash-fronts-table").add_columns(
+            "FRONT", "PROGRESS", "LEFT", "WIP", "BLK", "OPEN"
+        )
         self._table("#dash-attn-table").add_columns("KIND", "ID", "DETAIL")
         self._table("#dash-stats-table").add_columns("AGENT", "ON", "MRG", "RET/P", "BLK")
         self._table("#dash-projects-table").add_columns(
@@ -112,9 +115,17 @@ class TablesMixin(AppBase):
                         wide=self._wide,
                         ascii_only=ascii_only,
                     )
+                    if item.status == "PR_OPEN":
+                        tag = fmt.pr_label(item.pr_url)
+                        if tag:
+                            status = f"{status} {tag}"
+                    title = item.title
+                    if item.stacked_on and item.status not in ("MERGED", "DROPPED"):
+                        arrow = "<-" if ascii_only else "↳"
+                        title = f"{title} {arrow} {item.stacked_on}"
                     table.add_row(
                         Text(item.id),
-                        Text(fmt.clip(item.title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
+                        Text(fmt.clip(title, _QUEUE_TITLE_WIDTH, ascii_only=ascii_only)),
                         Text(item.lane or "-"),
                         Text(status),
                         Text(item.agent or "-"),

@@ -11,6 +11,7 @@ deterministic rules that answer "what is unblocked right now" (`ready_work`).
 
 import contextlib
 import dataclasses
+import fcntl
 import hashlib
 import json
 import os
@@ -22,12 +23,23 @@ import time
 import uuid
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from bifrost.config import DEFAULT_TESTS_GLOB, FILES_PLACEHOLDER, Config, ReviewGate
+from bifrost import gitproof, policy, procs
+from bifrost.config import (
+    FILES_PLACEHOLDER,
+    Config,
+    ReviewGate,
+    command_list,
+)
+from bifrost.env import for_checks
 from bifrost.errors import BifrostError
+from bifrost.evidence import scan_diff
 from bifrost.globs import matches
+from bifrost.log import log
 
 PHASE_LEASE_S = 30 * 60
 CLAIM_REVIEW_S = 2 * 60 * 60
@@ -64,6 +76,9 @@ CREATE TABLE IF NOT EXISTS phases (
     worktree TEXT,
     started INTEGER NOT NULL DEFAULT 0,
     merged_sha TEXT,
+    pr_url TEXT,
+    pr_sha TEXT,
+    stacked_on TEXT,
     claimed_by TEXT,
     lease_until REAL,
     dropped_at REAL,
@@ -87,7 +102,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     claimed_by TEXT, claim_until REAL,
     verdict TEXT, notes TEXT, findings TEXT,
     acked INTEGER NOT NULL DEFAULT 0,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    family TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_phase ON reviews(phase_id, id);
 CREATE INDEX IF NOT EXISTS idx_reviews_inbox ON reviews(implemented_by, acked)
@@ -97,7 +113,7 @@ CREATE TABLE IF NOT EXISTS agents (
     session TEXT PRIMARY KEY,
     agent TEXT NOT NULL,
     pid INTEGER NOT NULL,
-    cwd TEXT, client TEXT,
+    cwd TEXT, client TEXT, family TEXT,
     started_at REAL NOT NULL, last_seen REAL NOT NULL, ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_agents_open ON agents(agent) WHERE ended_at IS NULL;
@@ -192,30 +208,101 @@ def open_db(path: Path | str) -> sqlite3.Connection:
     return con
 
 
-# New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them).
-_ADDED_COLUMNS = (
-    ("phases", "extra_rounds", "INTEGER NOT NULL DEFAULT 0"),
-    ("phases", "dropped_at", "REAL"),
-    ("phases", "dropped_reason", "TEXT"),
-    ("phases", "checks", "TEXT NOT NULL DEFAULT '[]'"),
-    ("phases", "slot", "INTEGER"),
-    ("phases", "stack_on", "TEXT"),
-    ("phases", "plan_review", "INTEGER NOT NULL DEFAULT 0"),
-    ("phases", "review_mode", "TEXT NOT NULL DEFAULT 'agent'"),
-    ("reviews", "evidence", "TEXT"),
-    ("requests", "acked", "INTEGER NOT NULL DEFAULT 0"),
-)
+def _migrate_evidence(con: sqlite3.Connection, phase_columns: set[str]) -> None:
+    if "checks" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN checks TEXT NOT NULL DEFAULT '[]'")
+    review_cols = {r["name"] for r in con.execute("PRAGMA table_info(reviews)")}
+    if "evidence" not in review_cols:
+        con.execute("ALTER TABLE reviews ADD COLUMN evidence TEXT")
+    if "changed_lines" not in review_cols:
+        con.execute("ALTER TABLE reviews ADD COLUMN changed_lines INTEGER")
+
+
+def _migrate_plans_and_requests(con: sqlite3.Connection, phase_columns: set[str]) -> None:
+    if "plan_review" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN plan_review INTEGER NOT NULL DEFAULT 0")
+    if "review_mode" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN review_mode TEXT NOT NULL DEFAULT 'agent'")
+    request_cols = {r["name"] for r in con.execute("PRAGMA table_info(requests)")}
+    if "acked" not in request_cols:
+        con.execute("ALTER TABLE requests ADD COLUMN acked INTEGER NOT NULL DEFAULT 0")
 
 
 def _migrate(con: sqlite3.Connection) -> None:
-    present: dict[str, set[str]] = {}
-    for table, column, definition in _ADDED_COLUMNS:
-        if table not in present:
-            present[table] = {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
-        if column not in present[table]:
-            con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    """New columns in existing databases (`CREATE TABLE IF NOT EXISTS` does not add them)."""
+    columns = {r["name"] for r in con.execute("PRAGMA table_info(phases)")}
+    for name, ddl in (
+        ("extra_rounds", "INTEGER NOT NULL DEFAULT 0"),
+        ("dropped_at", "REAL"),
+        ("dropped_reason", "TEXT"),
+        ("pr_url", "TEXT"),
+        ("pr_sha", "TEXT"),
+        ("slot", "INTEGER"),
+    ):
+        if name not in columns:
+            con.execute(f"ALTER TABLE phases ADD COLUMN {name} {ddl}")
+    _migrate_evidence(con, columns)
+    if "stacked_on" not in columns:
+        con.execute("ALTER TABLE phases ADD COLUMN stacked_on TEXT")
+        if "stack_on" in columns:
+            con.execute("UPDATE phases SET stacked_on=stack_on WHERE stacked_on IS NULL")
+    _migrate_plans_and_requests(con, columns)
+    _migrate_sessions(con, columns)
+    _migrate_family(con)
     _drop_legacy_indexes(con)
     _index_one_open(con)
+    repair_stacked_bases(con)
+
+
+def _migrate_sessions(con: sqlite3.Connection, phase_columns: set[str]) -> None:
+    """The session that holds a claim, and when a session's process started."""
+    if "claimed_session" not in phase_columns:
+        con.execute("ALTER TABLE phases ADD COLUMN claimed_session TEXT")
+    if "pid_start" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
+        con.execute("ALTER TABLE agents ADD COLUMN pid_start TEXT")
+    if "run_token" not in {r["name"] for r in con.execute("PRAGMA table_info(agents)")}:
+        con.execute("ALTER TABLE agents ADD COLUMN run_token TEXT")
+
+
+def _migrate_family(con: sqlite3.Connection) -> None:
+    """The model family of a session and of a review's author. Older rows stay NULL and are
+    resolved when read: a server still running the old code keeps writing them."""
+    for table in ("agents", "reviews"):
+        if "family" not in {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}:
+            con.execute(f"ALTER TABLE {table} ADD COLUMN family TEXT")
+
+
+def repair_stacked_bases(con: sqlite3.Connection) -> None:
+    """Gives the root base back to a row whose `base_branch` was overwritten with its parent's
+    branch when it was stacked, following `stacked_on` upwards. A cycle or a missing parent leaves
+    the row as it is. Runs on every open (a server still running the old code can overwrite the
+    base again) and takes a write lock only when there is a row to fix."""
+    rows = {
+        r["id"]: r
+        for r in con.execute("SELECT id, branch, base_branch, stacked_on FROM phases ORDER BY id")
+    }
+    fixes: list[tuple[str, str]] = []
+    for row in rows.values():
+        base, node, visited, broken = row["base_branch"], row, {row["id"]}, ""
+        while node["stacked_on"]:
+            parent = rows.get(node["stacked_on"])
+            if parent is None:
+                broken = f"phase '{node['stacked_on']}' does not exist"
+                break
+            if base != parent["branch"]:
+                break
+            if parent["id"] in visited:
+                broken = "the stack is a cycle"
+                break
+            visited.add(parent["id"])
+            base, node = parent["base_branch"], parent
+        if broken:
+            log(f"base_branch of '{row['id']}' left as '{row['base_branch']}': {broken}")
+        elif base != row["base_branch"]:
+            fixes.append((base, row["id"]))
+    if fixes:
+        with transaction(con):
+            con.executemany("UPDATE phases SET base_branch=? WHERE id=?", fixes)
 
 
 def _drop_legacy_indexes(con: sqlite3.Connection) -> None:
@@ -291,13 +378,17 @@ def _now(now: float | None) -> float:
 # ── git ──────────────────────────────────────────────────────────────────────────────────────
 
 
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(
+    cwd: Path, *args: str, check: bool = True, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     r = subprocess.run(
         ["git", "-C", str(cwd), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
+        errors="replace",  # a diff may carry any bytes
         check=False,
+        env={**os.environ, **env} if env else None,
     )
     if check and r.returncode != 0:
         raise BifrostError(f"git {' '.join(args)} failed: {(r.stderr or r.stdout).strip()}")
@@ -305,7 +396,8 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 
 
 def _base_ref(cwd: Path, base_branch: str) -> str:
-    for ref in (f"origin/{base_branch}", base_branch):
+    # full names: a local branch or tag called `origin/<base>` must not take the remote's place
+    for ref in (f"refs/remotes/origin/{base_branch}", f"refs/heads/{base_branch}"):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
     raise BifrostError(
@@ -380,6 +472,10 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
     dependency this phase may start from once it is APPROVED, before its merge; `plan_review`
     asks for an approved plan before any code review; `review` says who reviews the code."""
     blocked_by = list(dict.fromkeys([*blocked_by, *([stack_on] if stack_on else [])]))
+    try:
+        checks = command_list("checks", checks)
+    except ValueError as e:
+        raise BifrostError(f"phase '{id}': {e}", code="INVALID_CHECKS") from e
     branch = branch or f"feat/{plan}-{phase}".replace(".", "-")
     if review not in REVIEW_MODES:
         raise BifrostError(
@@ -398,18 +494,20 @@ def upsert_phase(  # noqa: PLR0913 - one keyword per column of the phase record
             )
         con.execute(
             """INSERT INTO phases (id, plan, phase, slug, title, instructions, plan_path, priority,
-                                   critical, lane, touches, branch, base_branch, checks, stack_on,
-                                   plan_review, review_mode)
+                                   critical, lane, touches, branch, base_branch, checks,
+                                   stacked_on, plan_review, review_mode)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET plan=excluded.plan, phase=excluded.phase,
                  slug=excluded.slug, title=excluded.title, instructions=excluded.instructions,
                  plan_path=excluded.plan_path, priority=excluded.priority,
                  critical=excluded.critical, lane=excluded.lane, touches=excluded.touches,
-                 branch=excluded.branch, base_branch=excluded.base_branch,
-                 checks=excluded.checks, stack_on=excluded.stack_on,
+                 branch=excluded.branch, checks=excluded.checks,
+                 base_branch=excluded.base_branch,
+                 stacked_on=CASE WHEN phases.started=1
+                   THEN phases.stacked_on ELSE excluded.stacked_on END,
                  plan_review=excluded.plan_review, review_mode=excluded.review_mode""",
             (id, plan, phase, slug, title, instructions, plan_path, priority, int(critical), lane,
-             json.dumps(sorted(touches)), branch, base_branch, json.dumps(list(checks)),
+             json.dumps(sorted(touches)), branch, base_branch, json.dumps(checks),
              stack_on, int(plan_review), review),
         )  # fmt: skip
         con.execute("DELETE FROM edges WHERE to_id=? AND relation='blocks'", (id,))
@@ -433,8 +531,9 @@ def phase_status(
     config: Config | None = None,
 ) -> str:
     """OPEN, IN_PROGRESS, IN_REVIEW, CHANGES_REQUESTED, APPROVED (approved, waiting for the owner's
-    merge; holds the lane and the files), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED
-    (taken out of the plan for good by `abandon`; checked after MERGED and before the reviews).
+    merge or PR; holds the lane and the files), PR_OPEN (approved and PR opened; releases slot,
+    lane, touches and blockers), BLOCKED, ABANDONED (expired claim), MERGED or DROPPED (taken out
+    of the plan for good by `abandon`; checked after MERGED and before the reviews).
     Derived, never stored: there is no duplicated state between `phases` and `reviews`."""
     expiry_s = _cfg(config).returned_expiry_minutes * 60
     return _status_from(_phase(con, phase_id), _last_review(con, phase_id), _now(now), expiry_s)
@@ -458,6 +557,9 @@ def _status_from(
                 return "ABANDONED"
             return "CHANGES_REQUESTED" if r["verdict"] == "changes_requested" else "BLOCKED"
         if r["verdict"] == "approved":
+            cols = f.keys()
+            if "pr_url" in cols and f["pr_url"] and f["pr_sha"] == r["head_sha"]:
+                return "PR_OPEN"
             return "APPROVED"
         if r["verdict"] is None:
             return "IN_REVIEW"
@@ -477,8 +579,34 @@ def _pending_blockers(con: sqlite3.Connection, phase_id: str, now: float) -> lis
             "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
         ).fetchall()
     ]
-    parent = _get(_phase(con, phase_id), "stack_on")
+    parent = _get(_phase(con, phase_id), "stacked_on")
     return [i for i in ids if phase_status(con, i, now) not in _satisfied(i == parent)]
+
+
+_DONE = ("MERGED", "DROPPED")
+
+
+def _satisfied(stacked: bool) -> tuple[str, ...]:
+    """The statuses of a dependency that let the dependent start: over or with a PR open, or, for
+    the phase it stacks on, APPROVED (its branch is what the dependent grows from)."""
+    done = (*_DONE, "PR_OPEN")
+    return (*done, "APPROVED") if stacked else done
+
+
+def _unmerged(status: str, stacked: bool) -> bool:
+    """A dependency that was let through while its work is not in the base yet."""
+    return status == "PR_OPEN" or (stacked and status == "APPROVED")
+
+
+def _stack_candidates(con: sqlite3.Connection, phase_id: str, now: float) -> list[str]:
+    parent = _get(_phase(con, phase_id), "stacked_on")
+    return [
+        r["from_id"]
+        for r in con.execute(
+            "SELECT from_id FROM edges WHERE to_id=? AND relation='blocks'", (phase_id,)
+        ).fetchall()
+        if _unmerged(phase_status(con, r["from_id"], now), r["from_id"] == parent)
+    ]
 
 
 def _get(row: sqlite3.Row, column: str, default: Any = None) -> Any:
@@ -487,13 +615,33 @@ def _get(row: sqlite3.Row, column: str, default: Any = None) -> Any:
     return row[column] if column in row.keys() else default  # noqa: SIM118 - a Row has no `in`
 
 
-_DONE = ("MERGED", "DROPPED")
+def live_parent(con: sqlite3.Connection, f: sqlite3.Row) -> sqlite3.Row | None:
+    """The phase `f` is stacked on while its work is not in the base: not merged, not dropped."""
+    parent_id = _get(f, "stacked_on")
+    if not parent_id:
+        return None
+    parent = con.execute("SELECT * FROM phases WHERE id=?", (parent_id,)).fetchone()
+    if parent is None or parent["merged_sha"] or _get(parent, "dropped_at") is not None:
+        return None
+    return parent
 
 
-def _satisfied(stacked: bool) -> tuple[str, ...]:
-    """The statuses of a dependency that let the dependent start: over, or, for the phase it
-    stacks on, APPROVED (its branch is what the dependent grows from)."""
-    return (*_DONE, "APPROVED") if stacked else _DONE
+def pr_base(con: sqlite3.Connection, f: sqlite3.Row) -> str:
+    """The branch a PR of `f` targets: the parent's while the parent has its PR open, else the
+    root base."""
+    parent = live_parent(con, f)
+    if parent is not None and phase_status(con, parent["id"]) == "PR_OPEN":
+        return str(parent["branch"])
+    return str(f["base_branch"])
+
+
+def _ancestors(parents: dict[str, str], phase_id: str) -> set[str]:
+    seen: set[str] = set()
+    node = parents.get(phase_id)
+    while node is not None and node not in seen:
+        seen.add(node)
+        node = parents.get(node)
+    return seen
 
 
 def blockers(con: sqlite3.Connection, phase_id: str, now: float | None = None) -> list[str]:
@@ -521,13 +669,19 @@ class _Board:
             if self.status[i] not in _satisfied(i == parent)
         ]
 
+    def stack_candidates(self, phase_id: str) -> list[str]:
+        parent = self.parent.get(phase_id)
+        return [
+            i for i in self.waits_on.get(phase_id, []) if _unmerged(self.status[i], i == parent)
+        ]
+
 
 def _board(con: sqlite3.Connection, now: float, cfg: Config | None = None) -> _Board:
     phases = _phases(con)
     last = {
         r["phase_id"]: r
         for r in con.execute(
-            "SELECT phase_id, verdict FROM reviews"
+            "SELECT phase_id, verdict, head_sha FROM reviews"
             " WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY phase_id)"
         )
     }
@@ -537,7 +691,7 @@ def _board(con: sqlite3.Connection, now: float, cfg: Config | None = None) -> _B
     for r in con.execute("SELECT from_id, to_id FROM edges WHERE relation='blocks' ORDER BY rowid"):
         waits_on.setdefault(r["to_id"], []).append(r["from_id"])
     active = [f for f in phases if status[f["id"]] in ACTIVE_STATUSES]
-    parent = {f["id"]: f["stack_on"] for f in phases if f["stack_on"]}
+    parent = {f["id"]: f["stacked_on"] for f in phases if _get(f, "stacked_on")}
     return _Board(phases, status, waits_on, active, parent)
 
 
@@ -549,8 +703,14 @@ def _contended(touches: str, shared: tuple[str, ...]) -> list[str]:
 def _conflict(board: _Board, phase: sqlite3.Row, shared: tuple[str, ...] = ()) -> str | None:
     """Lane or files already in use by an active phase (units in a lane do not run together)."""
     mine = _contended(phase["touches"], shared)
+    mine_below = _ancestors(board.parent, phase["id"])
     for other in board.active:
-        if other["id"] == phase["id"] or _stacked_pair(phase, other):
+        # phases of one stack share a history on purpose: no lane or file conflict among them
+        if (
+            other["id"] == phase["id"]
+            or other["id"] in mine_below
+            or phase["id"] in _ancestors(board.parent, other["id"])
+        ):
             continue
         if phase["lane"] and phase["lane"] == other["lane"]:
             return f"lane {phase['lane']} occupied by {other['id']}"
@@ -585,7 +745,7 @@ def contested_with(
 def _stacked_pair(a: sqlite3.Row, b: sqlite3.Row) -> bool:
     """One stacks on the other: they share a history on purpose, so neither lane nor files are a
     conflict between the two."""
-    return a["stack_on"] == b["id"] or b["stack_on"] == a["id"]
+    return _get(a, "stacked_on") == b["id"] or _get(b, "stacked_on") == a["id"]
 
 
 def _cfg(config: Config | None) -> Config:
@@ -599,6 +759,13 @@ def _ineligible_reason(
     pending_blockers = board.pending_blockers(phase["id"])
     if pending_blockers:
         return "waits for " + ", ".join(pending_blockers)
+    unmerged = board.stack_candidates(phase["id"])
+    if len(unmerged) > 1:
+        kind = "PR_OPEN" if all(board.status[i] == "PR_OPEN" for i in unmerged) else "unmerged"
+        return (
+            f"cannot stack on multiple {kind} deps ({', '.join(unmerged)}); "
+            "merge at least one first"
+        )
     if (c := _conflict(board, phase, shared)) is not None:
         return c
     if len(board.active) >= limit:
@@ -606,12 +773,22 @@ def _ineligible_reason(
     return None
 
 
-def _renew(con: sqlite3.Connection, agent: str, now: float) -> None:
-    """Every call from the agent renews the claim on its phases that are still standing."""
+def _renew(con: sqlite3.Connection, agent: str, session: str | None, now: float) -> None:
+    """A call renews the claims of its own session that have not expired; a claim nobody's session
+    holds (after `reassign`, or from before sessions) is bound to it first. A caller without a
+    session renews only those. The caller holds the transaction."""
+    live = " AND started=1 AND merged_sha IS NULL AND lease_until>=?"
+    if session is not None:
+        if not _is_open(con, session):
+            return
+        con.execute(
+            "UPDATE phases SET claimed_session=? WHERE claimed_by=? AND claimed_session IS NULL"
+            + live,
+            (session, agent, now),
+        )
     con.execute(
-        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL"
-        " AND lease_until>=?",
-        (now + PHASE_LEASE_S, agent, now),
+        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND claimed_session IS ?" + live,
+        (now + PHASE_LEASE_S, agent, session, now),
     )
 
 
@@ -647,6 +824,7 @@ def ready_work(
     *,
     renew: bool = True,
     config: Config | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """The agent's queue: P1 fix what the reviewer sent back, send or fix a plan that is owed,
     decide another agent's pending plan (`review_plan`), and what was decided for this agent
@@ -657,8 +835,10 @@ def ready_work(
     waits from outside must not keep another agent's phases alive)."""
     now = _now(now)
     limit = _cfg(config).max_agents
+    reap_dead(con, now)  # whatever `renew` says: a dead session holds nothing
     if renew:
-        _renew(con, agent, now)
+        with transaction(con):
+            _renew(con, agent, session, now)
     p1: list[dict[str, Any]] = []
     candidates: list[dict[str, Any]] = []
     lanes: dict[str, str | None] = {}
@@ -691,13 +871,14 @@ def ready_work(
     p1 += _decided(con, agent, p1, deliver=renew)
     slots = max(limit - len(board.active), 0)
     p2, deferred = _limit_candidates(candidates, lanes, slots)
-    merged = sum(1 for f in board.phases if f["merged_sha"])
+    alive = [f for f in board.phases if board.status[f["id"]] != "DROPPED"]
+    merged = sum(1 for f in alive if board.status[f["id"]] == "MERGED")
     return {
         "agent": agent,
         "queue": p1 + p2,
         "waiting": (waiting + deferred)[:10],
         "active": [f["id"] for f in board.active],
-        "merged": f"{merged}/{len(board.phases)}",
+        "merged": f"{merged}/{len(alive)}",
     }
 
 
@@ -795,12 +976,14 @@ def start_phase(
     now: float | None = None,
     fetch: bool = True,
     config: Config | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
     """Claims the phase and creates the worktree `<repo>/.claude/worktrees/<branch>` from its base
     (not from the repository's default branch). Returns the agent's isolation variables."""
     now = _now(now)
     cfg = _cfg(config)
     limit = cfg.max_agents
+    reap_dead(con, now)
     with transaction(con):
         f = _phase(con, phase_id)
         st = phase_status(con, phase_id, now, config=cfg)
@@ -813,27 +996,49 @@ def start_phase(
         if reason is not None:
             code = "AGENT_LIMIT" if reason.startswith("limit of ") else "PHASE_BLOCKED"
             raise BifrostError(f"phase '{phase_id}' is not unblocked: {reason}", code=code)
-        previous = (f["started"], f["claimed_by"], f["lease_until"], f["worktree"], f["slot"])
-        stacked = _stack_branch(con, f)
+        previous = (
+            f["started"], f["claimed_by"], f["lease_until"], f["worktree"],
+            f["stacked_on"], f["slot"], f["claimed_session"],
+        )  # fmt: skip
         handover = _handover(con, f, agent)
         slot = _free_slot(con, f)
+        unmerged = _stack_candidates(con, phase_id, now)
+        stacked_on = unmerged[0] if len(unmerged) == 1 else f["stacked_on"]
         con.execute(
-            "UPDATE phases SET started=1, claimed_by=?, lease_until=?, slot=? WHERE id=?",
-            (agent, now + PHASE_LEASE_S, slot, phase_id),
+            "UPDATE phases SET started=1, claimed_by=?, claimed_session=?, lease_until=?,"
+            " stacked_on=?, slot=? WHERE id=?",
+            (agent, session, now + PHASE_LEASE_S, stacked_on, slot, phase_id),
         )
+        f = _phase(con, phase_id)
+        parent = live_parent(con, f)
+    # guarded by the session: a claim that changed hands meanwhile is left as its holder has it
+    mine = (phase_id, agent, session)
+    guard = " WHERE id=? AND claimed_by=? AND claimed_session IS ?"
     try:
-        destination, reused, warning = _prepare_worktree(repo, f, fetch, stacked)
+        destination, reused, warning = _prepare_worktree(repo, f, fetch, parent)
     except BaseException:
         # git failed after the claim was stored: put the phase back as it was, so the lane and the
         # agent slot are not stuck until the claim expires
-        con.execute(
-            "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?, slot=?"
-            " WHERE id=? AND claimed_by=?",
-            (*previous, phase_id, agent),
-        )
+        with transaction(con):
+            con.execute(
+                "UPDATE phases SET started=?, claimed_by=?, lease_until=?, worktree=?,"
+                " stacked_on=?, slot=?, claimed_session=?" + guard,
+                (*previous, *mine),
+            )
         raise
-    con.execute("UPDATE phases SET worktree=? WHERE id=?", (str(destination), phase_id))
-    _event(con, "phase_started", agent, phase_id, now, branch=f["branch"])
+    with transaction(con):
+        stored = con.execute(
+            "UPDATE phases SET worktree=?" + guard, (str(destination), *mine)
+        ).rowcount
+        if not stored:
+            raise BifrostError(
+                f"phase '{phase_id}' changed hands while its worktree was being prepared",
+                code="CLAIM_LOST",
+            )
+        _event(
+            con, "phase_started", agent, phase_id, now,
+            branch=f["branch"], stacked_on=f["stacked_on"],
+        )  # fmt: skip
     output: dict[str, Any] = {
         "phase": phase_id,
         "branch": f["branch"],
@@ -846,10 +1051,11 @@ def start_phase(
         "instructions": f["instructions"],
         "env": {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, phase_id, slot)},
     }
-    if stacked is not None:
-        output["stacked_on"] = {"phase": f["stack_on"], "branch": stacked}
     if handover is not None:
         output["handover"] = handover
+    if parent is not None:
+        output["stacked_on"] = parent["id"]
+        output["stacked_branch"] = parent["branch"]
     if warning:
         output["warning"] = warning
     return output
@@ -858,7 +1064,7 @@ def start_phase(
 def _free_slot(con: sqlite3.Connection, f: sqlite3.Row) -> int:
     """The lowest number (from 1) no other running phase holds: what `{slot}` in `[phase_env]`
     becomes, so each worktree gets its own port or database name. A phase keeps its number while
-    nobody else took it."""
+    nobody else took it. Call it inside the transaction that stores the number."""
     taken = {
         r["slot"]
         for r in con.execute(
@@ -872,6 +1078,16 @@ def _free_slot(con: sqlite3.Connection, f: sqlite3.Row) -> int:
     return next(n for n in range(1, len(taken) + 2) if n not in taken)
 
 
+def _ensure_slot(con: sqlite3.Connection, phase_id: str) -> int:
+    """The phase's slot, given now to one that has none: started before slots existed, or
+    restored from the state mirror."""
+    with transaction(con):
+        f = _phase(con, phase_id)
+        if f["slot"] is not None:
+            return int(f["slot"])
+        slot = _free_slot(con, f)
+        con.execute("UPDATE phases SET slot=? WHERE id=?", (slot, phase_id))
+    return slot
 def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, Any] | None:
     """What the agent taking a phase over needs from whoever held it before: who it was, how many
     rounds the phase went through and the last verdict with its findings. None on a first start."""
@@ -893,21 +1109,10 @@ def _handover(con: sqlite3.Connection, f: sqlite3.Row, agent: str) -> dict[str, 
     return trail
 
 
-def _stack_branch(con: sqlite3.Connection, f: sqlite3.Row) -> str | None:
-    """The branch the stacked phase `f` grows from and is compared against: its parent's, while
-    the parent is not merged. After that the base holds the parent's commits and the phase is
-    like any other."""
-    if not f["stack_on"]:
-        return None
-    parent = _phase(con, f["stack_on"])
-    over = parent["merged_sha"] or parent["dropped_at"] is not None
-    return None if over else str(parent["branch"])
-
-
 def _stack_ref(cwd: Path, branch: str) -> str:
     """The parent's branch as git knows it here: the local one (the freshest: its worktree lives
     in this repository), else the remote's."""
-    for ref in (f"refs/heads/{branch}", f"origin/{branch}"):
+    for ref in (f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"):
         if _git(cwd, "rev-parse", "--verify", "--quiet", ref, check=False).returncode == 0:
             return ref
     raise BifrostError(
@@ -916,8 +1121,14 @@ def _stack_ref(cwd: Path, branch: str) -> str:
     )
 
 
+def _compare_ref(cwd: Path, f: sqlite3.Row, parent: sqlite3.Row | None) -> str:
+    """What a phase grows from and is compared against: its parent's branch while the parent's
+    work is not in the base, else the base."""
+    return _stack_ref(cwd, parent["branch"]) if parent else _base_ref(cwd, f["base_branch"])
+
+
 def _prepare_worktree(
-    repo: Path, f: sqlite3.Row, fetch: bool, stacked: str | None = None
+    repo: Path, f: sqlite3.Row, fetch: bool, parent: sqlite3.Row | None
 ) -> tuple[Path, bool, str | None]:
     """Creates (or reuses) the phase's worktree. A failing fetch does not stop the work, but becomes
     a warning: the branch is created from the base's local ref, which may be behind the remote.
@@ -928,11 +1139,16 @@ def _prepare_worktree(
             f"fetch of origin/{f['base_branch']} failed ({error}); the branch uses the local ref, "
             "which may be out of date"
         )
+    if fetch and parent is not None:
+        # a parent known only to origin (state from another machine) needs its ref here; a
+        # failure is fine, an APPROVED parent may never have been pushed
+        _update_base(repo, parent["branch"])
     destination = repo / ".claude" / "worktrees" / _worktree_name(f["branch"])
     reused = destination.exists()
     if not reused:
-        ref = _stack_ref(repo, stacked) if stacked else _base_ref(repo, f["base_branch"])
-        exists = _git(repo, "rev-parse", "--verify", "--quiet", f["branch"], check=False)
+        ref = _compare_ref(repo, f, parent)
+        local = f"refs/heads/{f['branch']}"
+        exists = _git(repo, "rev-parse", "--verify", "--quiet", local, check=False)
         if exists.returncode == 0:
             _git(repo, "worktree", "add", "-q", str(destination), f["branch"])
         else:
@@ -991,9 +1207,62 @@ def _check_scope(f: sqlite3.Row, files: list[str], cfg: Config) -> None:
         )
 
 
-def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
-    """Runs `[review_gate]` over the changed files with the configured extensions that still exist
-    and live under `gate.cwd`. Refuses listing each failed command and the tail of its output."""
+@dataclass(frozen=True)
+class _Limits:
+    """`timeout_s` for each command and, when configured, one deadline for all of them."""
+
+    each: int
+    until: float | None  # `time.monotonic()`; None = no total limit
+
+    @classmethod
+    def of(cls, gate: ReviewGate) -> _Limits:
+        total = gate.total_timeout_s
+        return cls(gate.timeout_s, None if total is None else time.monotonic() + total)
+
+
+@dataclass(frozen=True)
+class _Run:
+    exit_code: int
+    output: str
+    broken: bool  # it could not run or did not end in time: says nothing about the change
+
+
+def _run_command(
+    command: list[str], cwd: Path, limits: _Limits, env: dict[str, str] | None = None
+) -> _Run:
+    left = None if limits.until is None else limits.until - time.monotonic()
+    if left is not None and left <= 0:
+        return _Run(124, "not run: the gate's total_timeout_s had already passed", True)
+    total_is_next = left is not None and left < limits.each
+    timeout = left if left is not None and total_is_next else limits.each
+    r = procs.run(command, cwd=cwd, timeout=timeout, env=env)
+    if r.ended == "not_started":
+        return _Run(127, f"could not start: {r.error}", True)
+    if r.ended == "finished" and r.broken:
+        return _Run(r.exit_code or 0, f"{r.output}\nkilled from outside, not a failure of it", True)
+    if r.ended == "timed_out":
+        name = "total_timeout_s" if total_is_next else "timeout_s"
+        return _Run(124, f"{r.output}\ntimed out ({name})", True)
+    return _Run(r.exit_code or 0, r.output, False)
+
+
+def _refuse_gate(headline: str, failures: list[tuple[bool, str]]) -> None:
+    """`REVIEW_GATE_ERROR` when nothing that ran failed: the change is not to blame."""
+    if not failures:
+        return
+    broken = all(b for b, _ in failures)
+    if broken:
+        headline = "the review gate could not run (not a failure of the change):"
+    raise BifrostError(
+        headline + "\n" + "\n\n".join(text for _, text in failures),
+        code="REVIEW_GATE_ERROR" if broken else "REVIEW_GATE_FAILED",
+    )
+
+
+def _run_gate(cwd: Path, files: list[str], gate: ReviewGate, limits: _Limits) -> None:
+    """Runs `[review_gate].commands` over the changed files with the configured extensions that
+    still exist and live under `gate.cwd`. Refuses listing each failed command and the tail of its
+    output."""
     base = (cwd / gate.cwd).resolve()
     targets: list[str] = []
     for a in files:
@@ -1002,32 +1271,28 @@ def _run_gate(cwd: Path, files: list[str], gate: ReviewGate) -> None:
             targets.append(p.relative_to(base).as_posix())
     if not targets:
         return
-    failures: list[str] = []
+    failures: list[tuple[bool, str]] = []
     for template in gate.commands:
-        parts = shlex.split(template)
-        cmd = [x for p in parts for x in (targets if p == FILES_PLACEHOLDER else [p])]
-        shown = " ".join(shlex.quote(x) for x in cmd)
         try:
-            r = subprocess.run(
-                cmd, cwd=base, capture_output=True, text=True, timeout=gate.timeout_s, check=False
-            )
-        except (OSError, subprocess.TimeoutExpired) as e:
-            failures.append(f"$ {shown}\n{type(e).__name__}: {e}")
+            parts = shlex.split(template)
+        except ValueError as e:
+            failures.append((True, f"$ {template}\ncould not be read: {e}"))
             continue
-        if r.returncode != 0:
-            output = "\n".join((r.stdout + r.stderr).strip().splitlines()[-40:])
-            failures.append(
-                f"$ {shown}  (exit {r.returncode}, cwd {gate.cwd.as_posix()})\n{output}"
-            )
-    if failures:
-        raise BifrostError(
-            "review_gate failed on the files changed by the phase; fix and commit before asking "
-            "for review:\n" + "\n\n".join(failures),
-            code="REVIEW_GATE_FAILED",
-        )
+        cmd = [x for p in parts for x in (targets if p == FILES_PLACEHOLDER else [p])]
+        r = _run_command(cmd, base, limits, for_checks())
+        if r.exit_code != 0:
+            shown = " ".join(shlex.quote(x) for x in cmd)
+            output = "\n".join(r.output.strip().splitlines()[-40:])
+            text = f"$ {shown}  (exit {r.exit_code}, cwd {gate.cwd.as_posix()})\n{output}"
+            failures.append((r.broken, text))
+    _refuse_gate(
+        "review_gate failed on the files changed by the phase; fix and commit before asking "
+        "for review:",
+        failures,
+    )
 
 
-def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
+def _check_size(cwd: Path, ref: str, head: str, files: list[str], cfg: Config) -> None:
     """Refuses a review above `max_changed_files` or `max_changed_lines`: a diff nobody can read
     gets approved without being read. The way out is to split the phase."""
     if cfg.max_changed_files and len(files) > cfg.max_changed_files:
@@ -1039,7 +1304,8 @@ def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
     if not cfg.max_changed_lines:
         return
     lines = 0
-    for row in _git(cwd, "diff", "--numstat", f"{ref}...HEAD").stdout.splitlines():
+    # -M: a moved file is not rewritten lines, whatever `diff.renames` says on this machine
+    for row in _git(cwd, "diff", "-M", "--numstat", f"{ref}...{head}").stdout.splitlines():
         added, removed, *_ = row.split("\t")
         lines += sum(int(n) for n in (added, removed) if n.isdigit())  # "-" marks a binary file
     if lines > cfg.max_changed_lines:
@@ -1051,92 +1317,144 @@ def _check_size(cwd: Path, ref: str, files: list[str], cfg: Config) -> None:
 
 
 def _run_checks(
-    base: Path, commands: list[str], timeout_s: int, extra_env: dict[str, str] | None = None
+    base: Path, commands: list[str], limits: _Limits, extra_env: dict[str, str]
 ) -> list[dict[str, Any]]:
-    """Runs each command as it is and returns what was seen: command, exit code, seconds and the
-    tail of the output. Refuses if any fails. `extra_env` goes on top of this process's
-    environment: the phase's own variables, so the suite uses the same ports and database names
-    the agent was given, not the server's."""
-    env = {**os.environ, **(extra_env or {})}
+    """Runs each command as written and returns what was seen: command, exit code, seconds and
+    the tail of the output. Refuses if any fails. `extra_env` is the phase's own variables, so
+    the suite uses the ports and names the agent was given."""
+    env = {**for_checks(), **extra_env}
     seen: list[dict[str, Any]] = []
-    failures: list[str] = []
+    failures: list[tuple[bool, str]] = []
     for command in commands:
         started = time.monotonic()
-        try:
-            r = subprocess.run(
-                shlex.split(command), cwd=base, capture_output=True, text=True,
-                timeout=timeout_s, check=False, env=env,
-            )  # fmt: skip
-            code, text = r.returncode, r.stdout + r.stderr
-        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-            code, text = 127, f"{type(e).__name__}: {e}"
-        tail = "\n".join(text.strip().splitlines()[-15:])
+        r = _run_command(shlex.split(command), base, limits, env)
+        tail = "\n".join(r.output.strip().splitlines()[-15:])[-2000:]
+        seconds = round(time.monotonic() - started, 1)
         seen.append(
-            {"command": command, "exit_code": code,
-             "seconds": round(time.monotonic() - started, 1), "tail": tail[-2000:]}
-        )  # fmt: skip
-        if code != 0:
-            failures.append(f"$ {command}  (exit {code}, cwd {base})\n{tail}")
-    if failures:
-        raise BifrostError(
-            "the phase's checks failed; fix and commit before asking for review:\n"
-            + "\n\n".join(failures),
-            code="REVIEW_GATE_FAILED",
+            {"command": command, "exit_code": r.exit_code, "seconds": seconds, "tail": tail}
         )
+        if r.exit_code != 0:
+            failures.append((r.broken, f"$ {command}  (exit {r.exit_code}, cwd {base})\n{tail}"))
+    _refuse_gate("the phase's checks failed; fix and commit before asking for review:", failures)
     return seen
 
 
-def _evidence(cwd: Path, ref: str, f: sqlite3.Row, cfg: Config) -> dict[str, Any]:
-    """What bifrost itself saw of this request, kept with the review: the checks it ran
-    (`[review_gate].verify`, then the phase's own `checks`) and the test files the branch
-    deleted. A deleted test makes the suite pass just like a fixed bug does, so the reviewer is
-    told. Empty when there is nothing to say."""
-    gate = cfg.review_gate
-    commands = [*(gate.verify if gate else ()), *json.loads(f["checks"] or "[]")]
-    evidence: dict[str, Any] = {}
-    if commands:
-        base = (cwd / gate.cwd).resolve() if gate else cwd
-        agent = f["claimed_by"] or ""
-        phase_env = cfg.phase_environment(agent, f["id"], f["slot"] or 0)
-        evidence["checks"] = _run_checks(
-            base, commands, gate.timeout_s if gate else 300,
-            {"BIFROST_AGENT": agent, **phase_env},
-        )  # fmt: skip
-    removed = _removed_tests(cwd, ref, gate.tests_glob if gate else DEFAULT_TESTS_GLOB)
-    if removed:
-        evidence["removed_tests"] = removed
-    return evidence
-
-
-def _removed_tests(cwd: Path, ref: str, globs: Iterable[str]) -> list[str]:
+def _removed_tests(cwd: Path, ref: str, head: str, globs: tuple[str, ...]) -> list[str]:
     """The test files the branch took away: deleted, or renamed to a path that is no test. One
     moved or renamed to another test path is still there, so it is not listed."""
-    globs = tuple(globs)
 
     def is_test(path: str) -> bool:
         return any(matches(path, g) for g in globs)
 
-    fields = _git(
-        cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...HEAD"
-    ).stdout.split("\0")
+    fields = iter(
+        _git(
+            cwd, "diff", "-M", "--diff-filter=DR", "--name-status", "-z", f"{ref}...{head}"
+        ).stdout.split("\0")
+    )  # fmt: skip
     removed: list[str] = []
-    i = 0
-    while i < len(fields) and fields[i]:
-        renamed = fields[i].startswith("R")  # `R<score>`, then the old and the new path
-        old = fields[i + 1]
-        new = fields[i + 2] if renamed else None
+    for status in fields:
+        if not status:
+            break
+        old = next(fields)
+        new = next(fields) if status.startswith("R") else None  # `R<score>`, old path, new path
         if is_test(old) and not (new and is_test(new)):
             removed.append(old)
-        i += 3 if renamed else 2
     return removed
 
 
+def _evidence(
+    cwd: Path, ref: str, head: str, f: sqlite3.Row, files: list[str], cfg: Config,
+    source: dict[str, str] | None, stored: sqlite3.Row | None,
+) -> dict[str, Any]:  # fmt: skip
+    """What bifrost itself saw of this request, kept with the review: the checks it ran
+    (`[review_gate].verify`, then the phase's own `checks`), the test files the branch took away,
+    the skips and check settings it changed and where the policy came from. A deleted test makes
+    the suite pass just like a fixed bug does, so the reviewer is told. Empty when there is
+    nothing to say. Asked again for the head of the `stored` review, what was seen then stands and
+    nothing runs."""
+    if stored is not None:
+        return _stored_evidence(stored)
+    gate = cfg.review_gate or ReviewGate()
+    limits = _Limits.of(gate)
+    if cfg.review_gate is not None:
+        _run_gate(cwd, files, gate, limits)
+    commands = [*gate.verify, *json.loads(f["checks"])]
+    evidence: dict[str, Any] = {}
+    if commands:
+        agent = f["claimed_by"]
+        env = {"BIFROST_AGENT": agent, **cfg.phase_environment(agent, f["id"], int(f["slot"]))}
+        base = (cwd / gate.cwd).resolve()
+        evidence["checks"] = _run_checks(base, commands, limits, env)
+    removed = _removed_tests(cwd, ref, head, gate.tests_glob)
+    if removed:
+        evidence["removed_tests"] = removed
+    diff = _git(
+        cwd, "diff", "-M", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+        "--dst-prefix=b/", f"{ref}...{head}",
+    ).stdout  # fmt: skip
+    evidence.update(scan_diff(diff))
+    if source:
+        evidence["policy"] = source
+    return evidence
+
+
+def _review_policy(cwd: Path, base: str, cfg: Config) -> tuple[Config, dict[str, str] | None]:
+    """`cfg` with the gate, `critical_paths` and `empty_touches` as the base commit has them, and
+    where they came from. A base with no config file leaves `cfg`, the one of the main checkout."""
+    found = policy.read(cwd, base)
+    theirs = found.config
+    if found.source == "checkout":
+        return cfg, {"source": "checkout"} if theirs != Config() else None
+    mine = replace(
+        cfg, review_gate=theirs.review_gate, critical_paths=theirs.critical_paths,
+        empty_touches=theirs.empty_touches,
+    )  # fmt: skip
+    return mine, {"source": found.source, "ref": str(found.ref), "commit": str(found.commit)}
+
+
+@contextmanager
+def _gate_lock(con: sqlite3.Connection, phase_id: str) -> Generator[None]:
+    """One gate at a time per phase, across processes: a file lock next to the database, gone
+    with the process that held it. A second request is refused, not queued."""
+    database = con.execute("PRAGMA database_list").fetchone()["file"]
+    if not database:  # in memory: nobody else can see this queue
+        yield
+        return
+    path = f"{database}.gate-{quote(phase_id, safe='')}.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise BifrostError(
+                f"the review gate of '{phase_id}' is already running; wait for it to end",
+                code="REVIEW_GATE_BUSY",
+            ) from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def _same_head_review(
+    con: sqlite3.Connection, phase_id: str, agent: str, head: str
+) -> sqlite3.Row | None:
+    """The open review this author already has for `head`: its gate ran and passed."""
+    r = con.execute(
+        "SELECT * FROM reviews WHERE phase_id=? AND verdict IS NULL"
+        " ORDER BY created_at DESC, id DESC LIMIT 1",
+        (phase_id,),
+    ).fetchone()
+    return r if r and r["head_sha"] == head and r["implemented_by"] == agent else None
 def _write_request(
-    con: sqlite3.Connection, f: sqlite3.Row, agent: str, data: tuple[Any, ...], now: float
+    con: sqlite3.Connection,
+    f: sqlite3.Row,
+    author: tuple[str, str | None],
+    data: tuple[Any, ...],
+    now: float,
 ) -> int:
     """Inside the transaction: keeps 1 open review per phase and returns its id."""
     open_rows = con.execute(
-        "SELECT id, status, claimed_by, claim_until FROM reviews"
+        "SELECT id, status, claimed_by, claim_until, implemented_by FROM reviews"
         " WHERE phase_id=? AND verdict IS NULL ORDER BY created_at, id",
         (f["id"],),
     ).fetchall()
@@ -1152,45 +1470,162 @@ def _write_request(
                 code="REVIEW_IN_PROGRESS",
             )
     open_review = open_rows[-1] if open_rows else None
-    _supersede(con, [o["id"] for o in open_rows[:-1]])
+    agent, family = author
+    # a review another name opened is closed, not rewritten: its author stays on record
+    if open_review is not None and open_review["implemented_by"] != agent:
+        open_review = None
+        _supersede(con, [o["id"] for o in open_rows])
+    else:
+        _supersede(con, [o["id"] for o in open_rows[:-1]])
     # asking again proves the author read the earlier verdicts of this phase: they leave the inbox
     con.execute(
-        "UPDATE reviews SET acked=1 WHERE phase_id=? AND implemented_by=?"
-        " AND verdict IS NOT NULL AND acked=0",
-        (f["id"], agent),
+        "UPDATE reviews SET acked=1 WHERE phase_id=? AND verdict IS NOT NULL AND acked=0",
+        (f["id"],),
     )
     if open_review is not None:
         con.execute(
             """UPDATE reviews SET head_sha=?, summary=?, tests=?, changed_files=?, commits=?,
-               stat=?, criticality=?, evidence=?, status='PENDING', claimed_by=NULL,
-               claim_until=NULL WHERE id=?""",
-            (*data, open_review["id"]),
+               stat=?, criticality=?, evidence=?, changed_lines=?, family=?, status='PENDING',
+               claimed_by=NULL, claim_until=NULL WHERE id=?""",
+            (*data, family, open_review["id"]),
         )
         review_id = open_review["id"]
     else:
         review_id = con.execute(
             """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
-               changed_files, commits, stat, criticality, evidence, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (f["id"], agent, *data, now),
+               changed_files, commits, stat, criticality, evidence, changed_lines, family,
+               created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (f["id"], agent, *data, family, now),
         ).lastrowid
     return int(review_id or 0)
 
 
-def _check_may_request(con: sqlite3.Connection, f: sqlite3.Row, agent: str, cfg: Config) -> None:
-    """What the database alone says about a review request: the phase is alive, it is the
-    agent's, its plan (when one is required) is approved and it has returns left."""
-    if f["dropped_at"] is not None and not f["merged_sha"]:
+def _claimant_may_ask(
+    con: sqlite3.Connection, f: sqlite3.Row, session: str | None, st: str
+) -> bool:
+    """The claim is the caller's session's, or nobody's; a phase sent back also goes to a successor
+    of an ended session, under the same name."""
+    held = f["claimed_session"]
+    if held is None or held == session:
+        return True
+    return st == "CHANGES_REQUESTED" and not _is_open(con, held)
+
+
+def _claim_snapshot(con: sqlite3.Connection, phase_id: str, now: float) -> tuple[Any, ...]:
+    """What must not change while the gate runs: the claim, the state and the head under review."""
+    f = _phase(con, phase_id)
+    r = _last_review(con, phase_id)
+    review = (r["id"], r["head_sha"], r["verdict"]) if r else None
+    return f["claimed_by"], f["claimed_session"], phase_status(con, phase_id, now), review
+
+
+def _require_clean(cwd: Path) -> None:
+    dirty = _git(cwd, "status", "--porcelain").stdout.strip()
+    if dirty:
         raise BifrostError(
-            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
-            code="PHASE_DROPPED",
+            "there are uncommitted files; commit to the branch before the review:\n" + dirty
         )
+
+
+def _claim_for(
+    con: sqlite3.Connection, f: sqlite3.Row, agent: str, session: str | None, now: float
+) -> tuple[Any, ...]:
+    """Refuses a claim held by another session; returns what to compare before writing."""
+    claim = _claim_snapshot(con, f["id"], now)
+    if not _claimant_may_ask(con, f, session, claim[2]):
+        raise BifrostError(
+            f"phase '{f['id']}' is reserved by another session of {agent}; if it is ABANDONED, "
+            "resume it with start_phase, else ask the owner to `bifrost reassign` it",
+            code="PHASE_RESERVED_BY_OTHER_AGENT",
+        )
+    return claim
+
+
+def _claim_unchanged(
+    con: sqlite3.Connection, phase_id: str, claim: tuple[Any, ...], now: float
+) -> None:
+    if _claim_snapshot(con, phase_id, now) != claim:
+        raise BifrostError(
+            f"the claim on '{phase_id}' changed while the checks ran (holder, state or "
+            "reviewed head); nothing was stored",
+            code="CLAIM_CHANGED",
+        )
+
+
+def _claimable(
+    con: sqlite3.Connection, f: sqlite3.Row, agent: str, session: str | None, now: float
+) -> tuple[Any, ...]:
+    """Refuses a closed phase and a claim that is not the caller's; returns the claim."""
+    _refuse_closed(f)
     if f["claimed_by"] != agent:
         raise BifrostError(
             f"phase '{f['id']}' is reserved for {f['claimed_by']}, not for {agent}",
             code="PHASE_RESERVED_BY_OTHER_AGENT",
         )
-    if (f["plan_review"] or cfg.plan_review) and plan_state(con, f["id"]) != "approved":
+    return _claim_for(con, f, agent, session, now)
+
+
+def check_same_repository(repo: Path, cwd: Path) -> None:
+    """Refuses a `cwd` that is not a checkout of `repo`. Another clone has its own `origin/<base>`,
+    and with it a gate, a scope check and critical paths of its own choosing."""
+
+    def common(where: Path) -> str:
+        found = _git(where, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)
+        return os.path.realpath(found.stdout.strip()) if found.returncode == 0 else ""
+
+    if not common(cwd) or common(cwd) != common(repo):
+        raise BifrostError(
+            f"{cwd} is not a worktree of {repo}; pass the `worktree` start_phase returned",
+            code="REVIEW_WRONG_REPOSITORY",
+        )
+
+
+def review_phase(con: sqlite3.Connection, cwd: Path, config: Config | None = None) -> sqlite3.Row:
+    """The phase `request_review` from `cwd` is about: the one of the branch checked out there."""
+    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    bases = {r["base_branch"] for r in _phases(con) if not r["stacked_on"]}
+    if branch in _cfg(config).protected_branches or branch in bases:
+        raise BifrostError(
+            f"'{branch}' is a protected or integration branch; "
+            "ask for a review of the phase's branch (pass `cwd` = the phase's worktree, "
+            "the `worktree` returned by start_phase)",
+            code="BRANCH_PROTECTED",
+        )
+    return _phase_of_branch(con, branch)
+
+
+def phase_of_review(con: sqlite3.Connection, review_id: int) -> str | None:
+    """The phase a review belongs to, or None when there is no such review."""
+    row = con.execute("SELECT phase_id FROM reviews WHERE id=?", (review_id,)).fetchone()
+    return None if row is None else str(row["phase_id"])
+def request_review(
+    con: sqlite3.Connection,
+    cwd: Path,
+    agent: str,
+    summary: str,
+    tests: str,
+    *,
+    now: float | None = None,
+    config: Config | None = None,
+    session: str | None = None,
+) -> dict[str, Any]:
+    """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses:
+    dirty tree, zero commits over the base, protected or integration branch, files outside
+    `touches`, a claim held by another session, a gate already running for the phase. The gate,
+    `critical_paths` and `empty_touches` are the base's. An open review of the same head is
+    rewritten with the new `summary` and `tests` without running the gate again."""
+    fixed = now
+    now = _now(now)
+    cfg = _cfg(config)
+    if not summary.strip() or not tests.strip():
+        raise BifrostError(
+            "summary and tests are required (tests: commands run and their result)",
+            code="REVIEW_DATA_REQUIRED",
+        )
+    f = review_phase(con, cwd, cfg)
+    _claimable(con, f, agent, session, now)
+    if (_get(f, "plan_review") or cfg.plan_review) and plan_state(con, f["id"]) != "approved":
         raise BifrostError(
             f"phase '{f['id']}' needs an approved plan before a code review: send it with "
             "submit_plan and wait for the verdict",
@@ -1208,75 +1643,52 @@ def _check_may_request(con: sqlite3.Connection, f: sqlite3.Row, agent: str, cfg:
             f"report to the owner; they can allow one more with `bifrost grant-round {f['id']}`",
             code="RETURN_LIMIT_REACHED",
         )
-
-
-def request_review(
-    con: sqlite3.Connection,
-    cwd: Path,
-    agent: str,
-    summary: str,
-    tests: str,
-    *,
-    now: float | None = None,
-    config: Config | None = None,
-) -> dict[str, Any]:
-    """Opens (or replaces, in the same round) the review of the current branch's phase. Refuses:
-    dirty tree, zero commits over the base, protected or integration branch, files outside
-    `touches`."""
-    now = _now(now)
-    cfg = _cfg(config)
-    if not summary.strip() or not tests.strip():
-        raise BifrostError(
-            "summary and tests are required (tests: commands run and their result)",
-            code="REVIEW_DATA_REQUIRED",
-        )
-    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-    bases = {r["base_branch"] for r in _phases(con)}
-    if branch in cfg.protected_branches or branch in bases:
-        raise BifrostError(
-            f"'{branch}' is a protected or integration branch; "
-            "ask for a review of the phase's branch (pass `cwd` = the phase's worktree, "
-            "the `worktree` returned by start_phase)",
-            code="BRANCH_PROTECTED",
-        )
-    f = _phase_of_branch(con, branch)
-    _check_may_request(con, f, agent, cfg)
-    dirty = _git(cwd, "status", "--porcelain").stdout.strip()
-    if dirty:
-        raise BifrostError(
-            "there are uncommitted files; commit to the branch before the review:\n" + dirty
-        )
+    _require_clean(cwd)
     # a stacked phase is compared against its parent's branch: the reviewer sees its own work only
-    stacked = _stack_branch(con, f)
-    ref = _stack_ref(cwd, stacked) if stacked else _base_ref(cwd, f["base_branch"])
-    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..HEAD").stdout.strip())
+    ref = _compare_ref(cwd, f, live_parent(con, f))
+    # one commit for everything the review says, even if HEAD moves while the checks run
+    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
+    commits = int(_git(cwd, "rev-list", "--count", f"{ref}..{head}").stdout.strip())
     if commits == 0:
         raise BifrostError(f"0 commits in {ref}..HEAD: nothing to review")
-    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...HEAD").stdout
+    output = _git(cwd, "diff", "--no-renames", "--name-only", "-z", f"{ref}...{head}").stdout
     files = [
         a for a in output.split("\0") if a
     ]  # -z: no quoting and no splitting on spaces/accents
+    cfg, source = _review_policy(cwd, f["base_branch"], cfg)
     _check_scope(f, files, cfg)
-    _check_size(cwd, ref, files, cfg)
-    if cfg.review_gate is not None:
-        _run_gate(cwd, files, cfg.review_gate)
-    evidence = _evidence(cwd, ref, f, cfg)
+    _check_size(cwd, ref, head, files, cfg)
     critical = f["critical"] or any(cfg.is_critical(a) for a in files)
-    stat = _git(cwd, "diff", "--shortstat", f"{ref}...HEAD").stdout.strip()
-    head = _git(cwd, "rev-parse", "HEAD").stdout.strip()
-    data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat,
-             _CRITICAL if critical else "normal",
-             json.dumps(evidence) if evidence else None)  # fmt: skip
-    with transaction(con):
-        review_id = _write_request(con, f, agent, data, now)
-        _renew(con, agent, now)
-        _event(con, "review_requested", agent, f["id"], now, review=review_id, commits=commits)
+    stat = _git(
+        cwd, "diff", "-M", "--shortstat", f"{ref}...{head}", env={"LC_ALL": "C"}
+    ).stdout.strip()
+    lines = sum(int(n) for n in re.findall(r"(\d+) (?:insertion|deletion)", stat))
+    level = _CRITICAL if critical else "normal"
+    with _gate_lock(con, f["id"]):
+        # read again under the lock: the claim may have changed hands since `f` was read
+        claim = _claimable(con, _phase(con, f["id"]), agent, session, now)
+        stored = _same_head_review(con, f["id"], agent, head)
+        _ensure_slot(con, f["id"])
+        f = _phase(con, f["id"])
+        found = _evidence(cwd, ref, head, f, files, cfg, source, stored)
+        seen = json.dumps(found) if found else None
+        data = (head, summary.strip(), tests.strip(), json.dumps(files), commits, stat, level,
+                seen, lines)  # fmt: skip
+        with transaction(con):
+            now = _now(fixed)  # the gate takes minutes
+            _claim_unchanged(con, f["id"], claim, now)
+            author = (agent, _family_of(con, agent, session))
+            review_id = _write_request(con, f, author, data, now)
+            if session is not None:
+                con.execute("UPDATE phases SET claimed_session=? WHERE id=?", (session, f["id"]))
+            _renew(con, agent, session, now)
+            _event(con, "review_requested", agent, f["id"], now, review=review_id, commits=commits)
     result: dict[str, Any] = {
         "review": review_id, "phase": f["id"], "head_sha": head, "commits": commits,
-        "files": files, "criticality": data[-2],
+        "files": files, "criticality": level,
     }  # fmt: skip
-    if evidence:
-        result["evidence"] = evidence
+    if found:
+        result["evidence"] = found
     return result
 
 
@@ -1289,27 +1701,33 @@ def plan_state(con: sqlite3.Connection, phase_id: str) -> str | None:
     return None if r is None else str(r["status"])
 
 
+def _stored_evidence(review: sqlite3.Row) -> dict[str, Any]:
+    """`reviews.evidence`, or nothing in a database written before the column existed: the panel
+    reads those on a read-only connection, which nothing migrates."""
+    stored = dict(review).get("evidence")
+    return json.loads(stored) if stored else {}
+
+
 def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict[str, Any]]:
     """Reviews waiting for a reviewer (PENDING, or claimed with an expired claim). Summary only.
-    `compare_with` names the branch `files` and `stat` were measured against, the one to diff the
-    head with: the base, or the parent's branch for a phase stacked on one not merged yet (then
-    `stacked_on` names the parent). Against the base, such a diff would show the parent's work.
-    It is a name, not a ref: `request_review` resolved the base as `origin/<name>` first and the
-    parent's branch as the local one first (`_base_ref`, `_stack_ref`)."""
+    `compare_with` names the branch `files` and `stat` were measured against: the base, or the
+    parent's branch for a phase stacked on one not merged yet (then `stacked_on` names the
+    parent). It is a name, not a ref: the base is `origin/<name>` first, the parent's branch is
+    the local one first."""
     now = _now(now)
     lines = con.execute(
         """SELECT r.*, p.title, p.branch, p.base_branch FROM reviews r
            JOIN phases p ON p.id = r.phase_id
            WHERE r.verdict IS NULL AND (r.status='PENDING' OR r.claim_until < ?)
+             AND p.merged_sha IS NULL AND p.dropped_at IS NULL
            ORDER BY r.id""",
         (now,),
     ).fetchall()
-    phases = {f["id"]: f for f in _phases(con)}
-    modes = {i: _get(f, "review_mode", "agent") for i, f in phases.items()}
+    modes = {f["id"]: _get(f, "review_mode", "agent") for f in _phases(con)}
 
     def comparison(phase_id: str, base: str) -> dict[str, str]:
-        parent = phases.get(_get(phases[phase_id], "stack_on") or "")
-        if parent is None or parent["merged_sha"] or parent["dropped_at"] is not None:
+        parent = live_parent(con, _phase(con, phase_id))
+        if parent is None:
             return {"compare_with": base}
         return {"compare_with": parent["branch"], "stacked_on": parent["id"]}
 
@@ -1319,8 +1737,8 @@ def list_pending(con: sqlite3.Connection, now: float | None = None) -> list[dict
          "base_branch": r["base_branch"], "head_sha": r["head_sha"], "summary": r["summary"],
          "tests": r["tests"], "files": json.loads(r["changed_files"]), "stat": r["stat"],
          "criticality": _criticality(r["criticality"]),
-         "evidence": json.loads(_get(r, "evidence") or "{}"),
-         "reviewer": modes[r["phase_id"]], **comparison(r["phase_id"], r["base_branch"])}
+         "evidence": _stored_evidence(r), "reviewer": modes[r["phase_id"]],
+         **comparison(r["phase_id"], r["base_branch"])}
         for r in lines
     ]  # fmt: skip
 
@@ -1332,21 +1750,78 @@ def claimable_reviews(
     *,
     config: Config | None = None,
 ) -> list[dict[str, Any]]:
-    """`list_pending` minus what `claim_review` would refuse: what a wait for reviews wakes up
-    for. A `review = "human"` phase is the owner's; with `agent`, its own phases and (under
-    `review_other_family`) those of its family are left out too. Waking an agent for a review it
-    cannot take only makes it try, be refused and wait again."""
-    family = agent_family(agent) if agent and _cfg(config).review_other_family else None
+    """`list_pending` minus what `claim_review` would refuse `agent`: what a wait for reviews
+    wakes up for. A `review = "human"` phase is the owner's; without an agent, every
+    agent-reviewable pending review."""
+    pending = list_pending(con, now)
 
     def may(r: dict[str, Any]) -> bool:
         if r["reviewer"] == "human":
             return agent == OWNER
         if agent is None:
             return True
-        author = r["implemented_by"]
-        return author != agent and (family is None or family != agent_family(author))
+        return _reviewer_refusal(con, agent, r["phase"], config=config) is None
 
-    return [r for r in list_pending(con, now) if may(r)]
+    return [r for r in pending if may(r)]
+
+
+def _reviewer_refusal(
+    con: sqlite3.Connection,
+    agent: str,
+    phase_id: str,
+    *,
+    config: Config | None,
+    session: str | None = None,
+) -> BifrostError | None:
+    """Why `agent` may not review the phase, or None. Its authors are whoever asked for any round
+    of it and whoever holds it now; with `review_other_family`, none of them may share the
+    reviewer's family, and a family nobody can tell refuses too."""
+    f = _phase(con, phase_id)
+    authors: list[tuple[str, str | None]] = [
+        (r["implemented_by"], r["family"])
+        for r in con.execute(
+            "SELECT implemented_by, family FROM reviews WHERE phase_id=? ORDER BY id", (phase_id,)
+        )
+    ]
+    if f["claimed_by"]:
+        authors.append((f["claimed_by"], _family_of(con, f["claimed_by"], f["claimed_session"])))
+    if any(agent == name for name, _ in authors):
+        return BifrostError("the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR")
+    if not _cfg(config).review_other_family or agent == OWNER:
+        return None
+    mine = _family_of(con, agent, session)
+    # pairs, not a dict: one name may have had another family in an earlier round
+    known = [(name, family or _family_of(con, name)) for name, family in authors]
+    same = next((name for name, family in known if mine and family == mine), None)
+    if same is not None:
+        return BifrostError(
+            f"{agent} and the author {same} are both '{mine}': this repository asks for a "
+            "reviewer of another agent family (review_other_family)",
+            code="REVIEWER_SAME_FAMILY",
+        )
+    unknown = [agent] if mine is None else sorted({n for n, family in known if not family})
+    if unknown:
+        return BifrostError(
+            f"the agent family of {', '.join(unknown)} is unknown, and this repository asks for "
+            "a reviewer of another one (review_other_family): set BIFROST_FAMILY in the MCP "
+            "client configuration",
+            code="REVIEWER_FAMILY_UNKNOWN",
+        )
+    return None
+
+
+def _refuse_closed(f: sqlite3.Row) -> None:
+    """A merged or dropped phase takes no more reviews."""
+    if f["merged_sha"]:
+        raise BifrostError(
+            f"phase '{f['id']}' is already merged; it takes no more reviews",
+            code="PHASE_ALREADY_MERGED",
+        )
+    if f["dropped_at"] is not None:
+        raise BifrostError(
+            f"phase '{f['id']}' was dropped from the plan; it takes no more reviews",
+            code="PHASE_DROPPED",
+        )
 
 
 def claim_review(
@@ -1356,9 +1831,10 @@ def claim_review(
     now: float | None = None,
     *,
     config: Config | None = None,
+    session: str | None = None,
 ) -> None:
-    """Claims the review atomically; refuses when the reviewer is the author and, with
-    `review_other_family`, when both are of the same agent family (the same model reviewing
+    """Claims the review atomically; refuses who worked on any round of the phase and, with
+    `review_other_family`, a reviewer of an author's agent family (the same model reviewing
     itself keeps the author's blind spots). A phase with `review = "human"` is claimed by the
     owner only (`bifrost claim --agent owner`, at a terminal)."""
     now = _now(now)
@@ -1366,27 +1842,17 @@ def claim_review(
         r = con.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
         if r is None:
             raise BifrostError(f"review {review_id} does not exist", code="REVIEW_NOT_FOUND")
-        if r["implemented_by"] == agent:
-            raise BifrostError(
-                "the reviewer cannot be the phase's author", code="REVIEWER_IS_AUTHOR"
-            )
-        if _phase(con, r["phase_id"])["review_mode"] == "human" and agent != OWNER:
+        phase_row = _phase(con, r["phase_id"])
+        _refuse_closed(phase_row)
+        if _get(phase_row, "review_mode", "agent") == "human" and agent != OWNER:
             raise BifrostError(
                 f"phase '{r['phase_id']}' is reviewed by a person (review = \"human\"): the owner "
                 f"claims it with `bifrost claim {review_id} --agent {OWNER}`",
                 code="REVIEW_HUMAN_ONLY",
             )
-        family = agent_family(agent)
-        if (
-            _cfg(config).review_other_family
-            and family is not None
-            and family == agent_family(r["implemented_by"])
-        ):
-            raise BifrostError(
-                f"{agent} and the author {r['implemented_by']} are both '{family}': this "
-                "repository asks for a reviewer of another agent family (review_other_family)",
-                code="REVIEWER_SAME_FAMILY",
-            )
+        refusal = _reviewer_refusal(con, agent, r["phase_id"], config=config, session=session)
+        if refusal is not None:
+            raise refusal
         available = r["verdict"] is None and (
             r["status"] == "PENDING" or (r["claim_until"] or 0) < now
         )
@@ -1477,9 +1943,10 @@ def _verify_merge(repo: Path, base_branch: str, head_sha: str, fetch: bool) -> N
             code="MERGE_NOT_VERIFIED",
         )
     ref = _base_ref(repo, base_branch)
+    shown = ref.removeprefix("refs/remotes/").removeprefix("refs/heads/")
     if _git(repo, "merge-base", "--is-ancestor", head_sha, ref, check=False).returncode != 0:
         raise BifrostError(
-            f"{head_sha[:8]} is not an ancestor of {ref}: the merge was not verified",
+            f"{head_sha[:8]} is not an ancestor of {shown}: the merge was not verified",
             code="MERGE_NOT_VERIFIED",
         )
 
@@ -1572,6 +2039,9 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
         )
     f = _phase(con, r["phase_id"])
     checked_findings = _check_verdict(r, f, repo, verdict, notes, findings, user_ok, fetch)
+    merged_at = None
+    if verdict == "merged":
+        merged_at = merge_date(con, repo, f, r["head_sha"])
     with transaction(con):
         condition = (
             "verdict IN ('approved','changes_requested')"
@@ -1591,7 +2061,10 @@ def submit_review(  # noqa: PLR0913 - the verdict's fields, keyword-only after `
                 code="REVIEW_CHANGED",
             )
         if verdict == "merged":
-            con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (r["head_sha"], f["id"]))
+            set_merged(
+                con, f["id"], r["head_sha"], via="submit_review", merged_at=merged_at,
+                agent=agent, now=now,
+            )  # fmt: skip
         if verdict in ("changes_requested", "blocked"):
             _returned_now(con, f["id"], now)
         _event(con, "review_decided", agent, f["id"], now, review=review_id, verdict=verdict)
@@ -1639,11 +2112,11 @@ def return_to_author(
         review_id = con.execute(
             """INSERT INTO reviews (phase_id, implemented_by, head_sha, summary, tests,
                changed_files, commits, stat, criticality, status, claimed_by, verdict, notes,
-               findings, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?)""",
+               findings, family, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?, 'DONE', ?, 'changes_requested', ?, ?, ?, ?)""",
             (phase_id, r["implemented_by"], r["head_sha"], r["summary"], r["tests"],
              r["changed_files"], r["commits"], r["stat"], r["criticality"], SYSTEM_REVIEWER,
-             notes, json.dumps(findings), now),
+             notes, json.dumps(findings), r["family"], now),
         ).lastrowid  # fmt: skip
         _returned_now(con, phase_id, now)
         _event(con, "review_decided", SYSTEM_REVIEWER, phase_id, now, review=review_id,
@@ -1662,17 +2135,24 @@ def _returned_now(con: sqlite3.Connection, phase_id: str, now: float) -> None:
 
 
 def inbox(
-    con: sqlite3.Connection, agent: str, now: float | None = None, *, renew: bool = True
+    con: sqlite3.Connection,
+    agent: str,
+    now: float | None = None,
+    *,
+    renew: bool = True,
+    session: str | None = None,
 ) -> list[dict[str, Any]]:
     """Verdicts not yet read. Reading does not remove them: only `ack` does (the message does not
     vanish if the session drops midway). `renew=False` reads without touching the agent's claim
     (whoever waits from outside, like `bifrost wait`, must not keep another agent's phases
     alive)."""
     if renew:
-        _renew(con, agent, _now(now))
+        with transaction(con):
+            _renew(con, agent, session, _now(now))
     lines = con.execute(
-        "SELECT * FROM reviews WHERE implemented_by=? AND verdict IS NOT NULL AND acked=0"
-        " ORDER BY id",
+        "SELECT r.* FROM reviews r JOIN phases p ON p.id = r.phase_id"
+        " WHERE COALESCE(p.claimed_by, r.implemented_by)=?"
+        " AND r.verdict IS NOT NULL AND r.acked=0 ORDER BY r.id",
         (agent,),
     ).fetchall()
     return [
@@ -1684,7 +2164,9 @@ def inbox(
 
 def ack(con: sqlite3.Connection, agent: str, review_id: int) -> None:
     n = con.execute(
-        "UPDATE reviews SET acked=1 WHERE id=? AND implemented_by=? AND verdict IS NOT NULL",
+        "UPDATE reviews SET acked=1 WHERE id=? AND verdict IS NOT NULL AND ? ="
+        " (SELECT COALESCE(p.claimed_by, reviews.implemented_by) FROM phases p"
+        " WHERE p.id = reviews.phase_id)",
         (review_id, agent),
     ).rowcount
     if n == 0:
@@ -1715,7 +2197,7 @@ def status(
     config: Config | None = None,
 ) -> dict[str, Any]:
     """Overview for the user (`bifrost status`). With `repo`, a phase in progress also says how
-    long it has gone without a commit (`idle_minutes`) and whether that is past
+    long it has gone without a commit (`idle_minutes`) and whether that reached
     `stalled_after_minutes` (`stalled`)."""
     now = _now(now)
     cfg = _cfg(config)
@@ -1732,6 +2214,8 @@ def status(
             "id": f["id"], "status": st, "lane": f["lane"], "agent": f["claimed_by"],
             "branch": f["branch"],
         }  # fmt: skip
+        if _get(f, "pr_url"):
+            row["pr_url"] = f["pr_url"]
         waiting = f["id"] in asking and st in ACTIVE_STATUSES
         if st == "IN_PROGRESS" and repo is not None:
             row["idle_minutes"] = _idle_minutes(con, repo, f, now)
@@ -1755,16 +2239,16 @@ def _status_extras(
     reviews when it is a person, and the phase it stacks on (with `parent_moved` when the parent's
     branch has commits this one does not: merge it in)."""
     extras: dict[str, Any] = {}
-    if (f["plan_review"] or cfg.plan_review) and st in ACTIVE_STATUSES:
+    if (_get(f, "plan_review") or cfg.plan_review) and st in ACTIVE_STATUSES:
         extras["plan"] = plan_state(con, f["id"]) or "missing"
-    if f["review_mode"] != "agent":
+    if _get(f, "review_mode", "agent") != "agent":
         extras["review"] = f["review_mode"]
-    if f["stack_on"]:
-        extras["stacked_on"] = f["stack_on"]
-        parent = _stack_branch(con, f)
-        if parent is not None and repo is not None and st in ACTIVE_STATUSES:
+    parent = live_parent(con, f)
+    if parent is not None:
+        extras["stacked_on"] = parent["id"]
+        if repo is not None and st in ACTIVE_STATUSES:
             behind = _git(
-                repo, "merge-base", "--is-ancestor", f"refs/heads/{parent}",
+                repo, "merge-base", "--is-ancestor", f"refs/heads/{parent['branch']}",
                 f"refs/heads/{f['branch']}", check=False,
             ).returncode  # fmt: skip
             extras["parent_moved"] = behind == 1  # 1 = not an ancestor; other codes = no such ref
@@ -1776,7 +2260,8 @@ def blocking(
 ) -> dict[str, Any]:
     """Where the queue is held. `phases`: each phase other phases wait for, with those it holds
     and the minutes since it was first started (None: nobody started it), the one holding most
-    first. `paths`: each `touches` pattern two or more live phases contend for."""
+    first. `paths`: each `touches` pattern two or more phases still to be merged contend for (a
+    PR_OPEN phase has released its files)."""
     now = _now(now)
     cfg = _cfg(config)
     board = _board(con, now, cfg)
@@ -1799,17 +2284,16 @@ def blocking(
         for b, ids in held.items()
     ]  # fmt: skip
     phases.sort(key=lambda x: (-len(x["blocks"]), x["phase"]))
-    wanted: dict[str, list[str]] = {}
-    for f in live:
-        for pattern in _contended(f["touches"], cfg.shared_paths):
-            wanted.setdefault(pattern, [])
-    for pattern, ids in wanted.items():
-        ids += [
-            f["id"]
-            for f in live
-            if _overlaps([pattern], _contended(f["touches"], cfg.shared_paths))
-        ]
-    paths = [{"path": k, "phases": v} for k, v in sorted(wanted.items()) if len(v) > 1]
+    touches = {
+        f["id"]: _contended(f["touches"], cfg.shared_paths)
+        for f in live
+        if board.status[f["id"]] != "PR_OPEN"
+    }
+    paths = [
+        {"path": pattern, "phases": [i for i, t in touches.items() if _overlaps([pattern], t)]}
+        for pattern in sorted({p for t in touches.values() for p in t})
+    ]
+    paths = [x for x in paths if len(x["phases"]) > 1]
     paths.sort(key=lambda x: (-len(x["phases"]), x["path"]))
     return {"phases": phases, "paths": paths}
 
@@ -1906,8 +2390,10 @@ def reassign(
 ) -> dict[str, Any]:
     """The owner hands the phase's claim to another agent, keeping branch, worktree and commits.
     The holder's heartbeats renew the claim while its session is open, so without this the claim
-    never expires. Refused while a review is open or approved (the verdict belongs to the author),
-    and for a phase nobody started (OPEN: the agent just runs start_phase)."""
+    never expires. The same name is accepted when the session holding the claim has ended:
+    otherwise a successor under that name could not take a BLOCKED phase. Refused while a review
+    is open or approved (the verdict belongs to the author), and for a phase nobody started
+    (OPEN: the agent just runs start_phase)."""
     now = _now(now)
     name = agent.strip()
     if not name:
@@ -1920,14 +2406,20 @@ def reassign(
                 f"phase '{phase_id}' is {st}; only {', '.join(_REASSIGNABLE)} can be reassigned",
                 code="PHASE_STATUS_INVALID",
             )
-        if f["claimed_by"] == name:
+        held = f["claimed_session"]
+        # the same name is a change only when the session that holds the claim has ended
+        if f["claimed_by"] == name and (held is None or _is_open(con, held)):
             raise BifrostError(
                 f"phase '{phase_id}' is already with {name}", code="PHASE_ALREADY_WITH_AGENT"
             )
         con.execute(
-            "UPDATE phases SET claimed_by=?, lease_until=?, started=1 WHERE id=?",
+            "UPDATE phases SET claimed_by=?, claimed_session=NULL, lease_until=?, started=1"
+            " WHERE id=?",
             (name, now + PHASE_LEASE_S, phase_id),
         )
+        if st in ("CHANGES_REQUESTED", "BLOCKED") and (last := _last_review(con, phase_id)):
+            # the previous holder may have read it: the new one has not
+            con.execute("UPDATE reviews SET acked=0 WHERE id=?", (last["id"],))
         _event(con, "phase_reassigned", "owner", phase_id, now, previous=f["claimed_by"], to=name)
     return {
         "phase": phase_id,
@@ -1973,15 +2465,124 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
 # ── administration: merge already done, export and seed ─────────────────────────────────────────
 
 
-def mark_merged(
-    con: sqlite3.Connection, repo: Path, phase_id: str, sha: str, *, fetch: bool = True
+def _heads(con: sqlite3.Connection, repo: Path, f: sqlite3.Row) -> set[str]:
+    """What is known to be a head of the phase: every reviewed head and the branch's tip."""
+    rows = con.execute("SELECT head_sha FROM reviews WHERE phase_id=?", (f["id"],))
+    heads = {str(r["head_sha"]) for r in rows}
+    for ref in (f"refs/heads/{f['branch']}", f"refs/remotes/origin/{f['branch']}"):
+        heads.add(_git(repo, "rev-parse", "--verify", "--quiet", ref, check=False).stdout.strip())
+    return heads
+
+
+def merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
+    """The date of the merge commit that brought `sha` into the phase's base, or None when git
+    does not say. `sha` is that commit or the head it merged; the date of a head never counts.
+    It only informs: nothing that goes wrong here may stop a merge from being recorded."""
+    try:
+        return _find_merge_date(con, repo, f, sha)
+    except Exception as e:  # a push may already be out: the record matters, the date does not
+        log(f"merge date of {f['id']} unknown: {type(e).__name__}: {e}")
+        return None
+
+
+def _find_merge_date(con: sqlite3.Connection, repo: Path, f: sqlite3.Row, sha: str) -> float | None:
+    """What `merge_date` returns, when git and the database answer."""
+    history = gitproof.read_history(repo, _base_ref(repo, f["base_branch"]))
+    full = _git(repo, "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}", check=False)
+    wanted = full.stdout.strip()
+    commits = history.commits
+    by_sha = {c.sha: c for c in commits}
+    line: set[str] = set()  # the base's own commits, following first parents from its tip
+    tip = by_sha.get(commits[0].sha)
+    while tip is not None:
+        line.add(tip.sha)
+        tip = by_sha.get(tip.parents[0]) if tip.parents else None
+    merges = [c for c in commits if c.parents[1:2] == (wanted,)]
+    if not merges and wanted in line and wanted not in _heads(con, repo, f):
+        merges = [c for c in (by_sha[wanted],) if len(c.parents) > 1]  # `sha` is the merge
+    # a reverted merge proves nothing, and one made on the base counts before one made inside
+    # some branch
+    standing = [c for c in merges if c.sha not in history.reverted]
+    if not standing:
+        return None
+    return min(standing, key=lambda c: (c.sha not in line, c.date)).date
+
+
+def note_merged(
+    con: sqlite3.Connection,
+    phase_id: str,
+    sha: str,
+    *,
+    via: str,
+    merged_at: float | None,
+    agent: str | None = None,
+    now: float | None = None,
 ) -> None:
-    """Marks the phase as merged (phases that entered the base before bifrost existed). The SHA only
-    counts if it is an ancestor of the phase's base: the same test as `submit_review(merged)`."""
+    """The one `phase_merged` of a phase. `merged_at` None = the date is unknown. The caller
+    holds the transaction that set `merged_sha`."""
+    _event(con, "phase_merged", agent, phase_id, now, via=via, sha=sha, merged_at=merged_at)
+
+
+def set_merged(
+    con: sqlite3.Connection,
+    phase_id: str,
+    sha: str,
+    *,
+    via: str,
+    merged_at: float | None,
+    agent: str | None = None,
+    now: float | None = None,
+) -> None:
+    """Stores `merged_sha`; the first time, also the event. The caller holds the transaction."""
+    first = _phase(con, phase_id)["merged_sha"] is None
+    con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+    left = con.execute("SELECT id FROM reviews WHERE phase_id=? AND verdict IS NULL", (phase_id,))
+    _supersede(con, [int(r["id"]) for r in left])  # nothing is left to decide
+    if first:
+        note_merged(con, phase_id, sha, via=via, merged_at=merged_at, agent=agent, now=now)
+
+
+def mark_merged(
+    con: sqlite3.Connection,
+    repo: Path,
+    phase_id: str,
+    sha: str,
+    *,
+    fetch: bool = True,
+    verify: bool = True,
+    via: str = "mark_merged",
+) -> None:
+    """Marks the phase as merged. By default (`verify=True`) the SHA only counts if it is an
+    ancestor of the phase's base: the same test as `submit_review(merged)`. Pass `verify=False`
+    for PR squash/rebase merges where the remote created a new commit SHA."""
     f = _phase(con, phase_id)
-    _verify_merge(repo, f["base_branch"], sha, fetch)
+    if verify:
+        _verify_merge(repo, f["base_branch"], sha, fetch)
+    merged_at = None if f["merged_sha"] else merge_date(con, repo, f, sha)
     with transaction(con):
-        con.execute("UPDATE phases SET merged_sha=? WHERE id=?", (sha, phase_id))
+        set_merged(con, phase_id, sha, via=via, merged_at=merged_at)
+
+
+_MARKABLE = ("OPEN", "ABANDONED", "CHANGES_REQUESTED", "BLOCKED", "APPROVED")
+
+
+def mark_merged_by_owner(
+    con: sqlite3.Connection, repo: Path, phase_id: str, sha: str, *, fetch: bool = True
+) -> dict[str, Any]:
+    """`bifrost mark-merged`: the owner records a phase whose work reached the base outside the
+    flow (no claim, review or `bifrost merge`). The SHA must be an ancestor of the phase's base.
+    Refused for a merged or dropped phase and while someone works on it (IN_PROGRESS,
+    IN_REVIEW)."""
+    if _phase(con, phase_id)["merged_sha"]:
+        raise BifrostError(f"phase '{phase_id}' is already merged", code="PHASE_ALREADY_MERGED")
+    st = phase_status(con, phase_id)
+    if st not in _MARKABLE:
+        raise BifrostError(
+            f"phase '{phase_id}' is {st}; only {', '.join(_MARKABLE)} can be marked merged",
+            code="PHASE_STATUS_INVALID",
+        )
+    mark_merged(con, repo, phase_id, sha.strip(), fetch=fetch)
+    return {"phase": phase_id, "merged_sha": sha.strip()}
 
 
 def export_jsonl(
@@ -2070,7 +2671,7 @@ def seed(
     marked: list[str] = []
     for f in phases:
         if f.get("merged_sha"):
-            mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch)
+            mark_merged(con, repo, f["id"], f["merged_sha"], fetch=fetch, via="seed")
             marked.append(f["id"])
     return {"phases": len(phases), "merged_verified": marked}
 
@@ -2113,12 +2714,16 @@ def agent_connect(
     pid: int,
     cwd: str | None = None,
     client: str | None = None,
+    family: str | None = None,
+    run_token: str | None = None,
     now: float | None = None,
 ) -> str:
     """Opens an agent session (the MCP server calls this on startup) and returns its id."""
     now = _now(now)
     with transaction(con):
-        return _insert_session(con, agent, pid=pid, cwd=cwd, client=client, now=now)
+        return _insert_session(
+            con, agent, pid=pid, cwd=cwd, client=client, family=family, run_token=run_token, now=now
+        )
 
 
 def _insert_session(
@@ -2128,20 +2733,53 @@ def _insert_session(
     pid: int,
     cwd: str | None,
     client: str | None,
+    family: str | None,
+    run_token: str | None,
     now: float,
 ) -> str:
     """Inserts the session and its event. The caller must already hold the write lock."""
     session = uuid.uuid4().hex[:12]
+    stat = _proc_stat(pid)
+    family = _resolve_family(agent, client, family)
     con.execute(
-        "INSERT INTO agents (session, agent, pid, cwd, client, started_at, last_seen)"
-        " VALUES (?,?,?,?,?,?,?)",
-        (session, agent, pid, cwd, client, now, now),
+        "INSERT INTO agents (session, agent, pid, pid_start, cwd, client, family, run_token,"
+        " started_at, last_seen) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (session, agent, pid, stat[1] if stat else None, cwd, client, family, run_token, now, now),
     )
     _event(con, "agent_connected", agent, session, now, pid=pid, client=client)
     return session
 
 
 _FAMILY = re.compile(r"(?P<base>.+)-(?P<n>\d+)")
+
+# `BIFROST_CLIENT` as `connect` writes it (and the client's own id) -> family of its models
+_CLIENT_FAMILY = {"claude-code": "claude", "claude": "claude", "codex": "codex",
+                  "gemini-cli": "gemini", "gemini": "gemini", "agy": "gemini"}  # fmt: skip
+# `opencode` is left out on purpose: it runs the models of several providers
+
+
+def _resolve_family(agent: str, client: str | None, declared: str | None = None) -> str | None:
+    """Declared (`BIFROST_FAMILY`), else the client's, else the name's numeric suffix."""
+    if declared and declared.strip():
+        return declared.strip().lower()
+    if known := _CLIENT_FAMILY.get(client or ""):
+        return known
+    base = agent_family(agent)
+    return base.lower() if base else None
+
+
+def _family_of(con: sqlite3.Connection, agent: str, session: str | None = None) -> str | None:
+    """The family of `agent`: what its session recorded (by id, else the newest of the name, an
+    open one first), else what its name says."""
+    where, key = ("session", session) if session else ("agent", agent)
+    row = con.execute(
+        f"SELECT client, family FROM agents WHERE {where}=?"
+        " ORDER BY ended_at IS NOT NULL, started_at DESC LIMIT 1",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return _resolve_family(agent, None)
+    return row["family"] or _resolve_family(agent, row["client"])
 
 
 def agent_family(value: str) -> str | None:
@@ -2163,6 +2801,8 @@ def agent_connect_slot(
     pid: int,
     cwd: str | None = None,
     client: str | None = None,
+    family: str | None = None,
+    run_token: str | None = None,
     now: float | None = None,
 ) -> tuple[str, str]:
     """Opens a session in the family `base` under the lowest free number (`base-1`, `base-2`...)
@@ -2171,56 +2811,138 @@ def agent_connect_slot(
     the write lock: two concurrent connections never get the same name."""
     now = _now(now)
     with transaction(con):
-        busy: set[int] = set()
-        for r in con.execute("SELECT * FROM agents WHERE ended_at IS NULL").fetchall():
-            if not _in_slot(r["agent"], base):
-                continue
-            if _lost(r, now, SESSION_EXPIRED_S, verify_pid=True):
-                _close_lost(con, r, now)
-                continue
-            busy.add(int(r["agent"].rsplit("-", 1)[1]))
-        n = 1
-        while n in busy:
-            n += 1
-        name = f"{base}-{n}"
-        session = _insert_session(con, name, pid=pid, cwd=cwd, client=client, now=now)
+        name = _free_name(base, _busy_names(con, base, now))
+        session = _insert_session(
+            con, name, pid=pid, cwd=cwd, client=client, family=family, run_token=run_token, now=now
+        )
     return name, session
+
+
+def _busy_names(con: sqlite3.Connection, base: str, now: float) -> set[str]:
+    """Names of the family held by a session still there; the lost ones are closed on the way.
+    The caller must hold the write lock."""
+    busy: set[str] = set()
+    for r in con.execute("SELECT * FROM agents WHERE ended_at IS NULL").fetchall():
+        if not _in_slot(r["agent"], base):
+            continue
+        if _lost(r, now, SESSION_EXPIRED_S, verify_pid=True):
+            _close_lost(con, r, now)
+        else:
+            busy.add(r["agent"])
+    return busy
+
+
+def _free_name(base: str, busy: set[str]) -> str:
+    n = 1
+    while f"{base}-{n}" in busy:
+        n += 1
+    return f"{base}-{n}"
+
+
+# The claim is still its session's. A server started before `claimed_session` existed takes a phase
+# over without writing it, and the row then names the session of the previous holder.
+_HOLDER = (
+    " claimed_by=(SELECT h.agent FROM agents AS h WHERE h.session=phases.claimed_session)"
+)
+
+
+def agent_wake(
+    con: sqlite3.Connection,
+    agent: str,
+    session: str,
+    *,
+    pid: int,
+    cwd: str | None = None,
+    client: str | None = None,
+    now: float | None = None,
+) -> tuple[str, str]:
+    """`(name, session id)` for a live process that holds `session`. While that session is open,
+    the same pair. Once closed (it went silent), it is never reopened: a new session is opened,
+    under the same name when nobody took it, and the unexpired claims of the old one move to it."""
+    if _is_open(con, session):
+        return agent, session
+    now = _now(now)
+    with transaction(con):
+        base = agent_family(agent)
+        name = agent
+        if base is not None and agent in (busy := _busy_names(con, base, now)):
+            name = _free_name(base, busy)
+        old = con.execute(
+            "SELECT family, run_token FROM agents WHERE session=?", (session,)
+        ).fetchone()
+        new = _insert_session(
+            con, name, pid=pid, cwd=cwd, client=client,
+            family=old["family"] if old else None,
+            run_token=old["run_token"] if old else None, now=now,
+        )  # fmt: skip
+        con.execute(
+            "UPDATE phases SET claimed_session=?, claimed_by=? WHERE claimed_session=?"
+            " AND started=1 AND merged_sha IS NULL AND lease_until>=? AND" + _HOLDER,
+            (new, name, session, now),
+        )
+    return name, new
+
+
+def _is_open(con: sqlite3.Connection, session: str) -> bool:
+    row = con.execute("SELECT 1 FROM agents WHERE session=? AND ended_at IS NULL", (session,))
+    return row.fetchone() is not None
 
 
 def agent_heartbeat(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
     """Session heartbeat. While the agent's MCP server keeps beating, the phases it claimed stay
     its own: someone who spends more than 30 min implementing, without calling any tool, cannot be
-    taken as gone. If the session drops, the heartbeats stop and the claim expires."""
+    taken as gone. A closed session renews nothing, and no expired claim comes back."""
     now = _now(now)
-    r = con.execute(
-        "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (session,)
-    ).fetchone()
-    if r is None:
-        return
-    con.execute("UPDATE agents SET last_seen=? WHERE session=?", (now, session))
+    with transaction(con):
+        if not _is_open(con, session):
+            return
+        con.execute("UPDATE agents SET last_seen=? WHERE session=?", (now, session))
+        con.execute(
+            "UPDATE phases SET lease_until=? WHERE claimed_session=? AND started=1"
+            " AND merged_sha IS NULL AND lease_until>=? AND" + _HOLDER,
+            (now + PHASE_LEASE_S, session, now),
+        )
+
+
+def agent_touch(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
+    """Every tool call also counts as a sign of life from the session."""
     con.execute(
-        "UPDATE phases SET lease_until=? WHERE claimed_by=? AND started=1 AND merged_sha IS NULL",
-        (now + PHASE_LEASE_S, r["agent"]),
+        "UPDATE agents SET last_seen=? WHERE session=? AND ended_at IS NULL", (_now(now), session)
     )
 
 
-def agent_touch(con: sqlite3.Connection, agent: str, now: float | None = None) -> None:
-    """Every tool call also counts as a sign of life from the agent."""
-    con.execute(
-        "UPDATE agents SET last_seen=? WHERE agent=? AND ended_at IS NULL", (_now(now), agent)
-    )
+def _expire_claims(con: sqlite3.Connection, session: str, now: float) -> None:
+    """The session is gone for good: its phases in progress become ABANDONED at once. Phases in
+    review, sent back or approved do not depend on the lease. The caller holds the write lock."""
+    held = con.execute(
+        "SELECT id FROM phases WHERE claimed_session=? AND lease_until>=? AND" + _HOLDER,
+        (session, now),
+    ).fetchall()
+    for r in held:
+        if phase_status(con, r["id"], now) == "IN_PROGRESS":
+            con.execute("UPDATE phases SET lease_until=? WHERE id=?", (now - 1, r["id"]))
 
 
 def agent_disconnect(con: sqlite3.Connection, session: str, now: float | None = None) -> None:
     now = _now(now)
     with transaction(con):
-        r = con.execute(
-            "SELECT agent FROM agents WHERE session=? AND ended_at IS NULL", (session,)
-        ).fetchone()
+        r = con.execute("SELECT agent, ended_at FROM agents WHERE session=?", (session,)).fetchone()
         if r is None:
             return
-        con.execute("UPDATE agents SET ended_at=? WHERE session=?", (now, session))
-        _event(con, "agent_disconnected", r["agent"], session, now)
+        if r["ended_at"] is None:
+            con.execute("UPDATE agents SET ended_at=? WHERE session=?", (now, session))
+            _event(con, "agent_disconnected", r["agent"], session, now)
+        _expire_claims(con, session, now)  # also of a session already closed for silence
+
+
+def _proc_stat(pid: int) -> tuple[str, str] | None:
+    """(state, start time) of the process, or None where there is no readable `/proc`."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        fields = stat.rsplit(")", 1)[1].split()  # the command name may hold spaces
+        return fields[0], fields[19]
+    except OSError, IndexError:
+        return None
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2233,18 +2955,55 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _dead(r: sqlite3.Row) -> bool:
+    """The process is gone: no such pid, a zombie, or the pid now belongs to another process.
+    Without `/proc` a reused pid cannot be told apart."""
+    if not _pid_alive(r["pid"]):
+        return True
+    stat = _proc_stat(r["pid"])
+    if stat is None:
+        return False
+    return stat[0] in ("Z", "X") or bool(r["pid_start"] and r["pid_start"] != stat[1])
+
+
+def reap_dead(con: sqlite3.Connection, now: float | None = None) -> None:
+    """Closes the sessions whose process died and frees their phases, also those of a session
+    already closed for silence. Takes the write lock only when there is something to do."""
+    now = _now(now)
+    rows = con.execute(
+        "SELECT * FROM agents WHERE ended_at IS NULL OR session IN (SELECT claimed_session"
+        " FROM phases WHERE claimed_session IS NOT NULL AND merged_sha IS NULL"
+        " AND lease_until>=? AND" + _HOLDER + ")",
+        (now,),
+    ).fetchall()
+    for r in rows:
+        if not _dead(r):
+            continue
+        with transaction(con):
+            if r["ended_at"] is None:
+                _close_lost(con, r, now)
+            else:
+                _expire_claims(con, r["session"], now)
+
+
 def _lost(r: sqlite3.Row, now: float, expired_s: float, verify_pid: bool) -> bool:
     """No heartbeat for `expired_s`, or the process is gone."""
-    return r["last_seen"] < now - expired_s or (verify_pid and not _pid_alive(r["pid"]))
+    return r["last_seen"] < now - expired_s or (verify_pid and _dead(r))
 
 
-def _close_lost(con: sqlite3.Connection, r: sqlite3.Row, now: float) -> None:
-    """Closes a lost session as of its last sign of life. The caller must hold the write lock."""
-    con.execute(
+def _close_lost(
+    con: sqlite3.Connection, r: sqlite3.Row, now: float, *, verify_pid: bool = True
+) -> None:
+    """Closes a lost session as of its last sign of life; if its process died, frees its phases
+    too (a silent live one keeps its lease). The caller must hold the write lock."""
+    closed = con.execute(
         "UPDATE agents SET ended_at=? WHERE session=? AND ended_at IS NULL",
         (r["last_seen"], r["session"]),
-    )
-    _event(con, "agent_lost", r["agent"], r["session"], now, pid=r["pid"])
+    ).rowcount
+    if closed:
+        _event(con, "agent_lost", r["agent"], r["session"], now, pid=r["pid"])
+    if verify_pid and _dead(r):
+        _expire_claims(con, r["session"], now)
 
 
 def agents_online(
@@ -2264,7 +3023,7 @@ def agents_online(
     for r in open_rows:
         if _lost(r, now, expired_s, verify_pid):
             with transaction(con):
-                _close_lost(con, r, now)
+                _close_lost(con, r, now, verify_pid=verify_pid)
             continue
         online.append(
             {"agent": r["agent"], "session": r["session"], "pid": r["pid"], "cwd": r["cwd"],

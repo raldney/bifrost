@@ -9,6 +9,7 @@ import subprocess
 import time
 from collections.abc import Generator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from bifrost.errors import BifrostError
@@ -153,3 +154,52 @@ def untracked(vault: Path, rels: Sequence[str]) -> list[str]:
     """The subset of `rels` that exists on disk and git does not track yet."""
     tracked = set(_lines(_git(vault, "ls-files", "--", *rels)))
     return [r for r in rels if r not in tracked and (vault / r).is_file()]
+
+
+def _unstage(vault: Path, targets: Sequence[str]) -> None:
+    _git(vault, "reset", "-q", "--", *targets)
+
+
+def commit_rename(vault: Path, message: str, old: str, new: str) -> bool:
+    """Commits a move as ONE commit: `old` is deleted when it is tracked (an inbox note that was
+    never committed contributes nothing), `new` is added. `False` means nothing was committed and
+    both paths are back to their state in HEAD; the caller undoes the files."""
+    targets = [old, new]
+    if _preflight(vault, targets) or not _has_head(vault):
+        return False
+    paths = targets if _lines(_git(vault, "ls-files", "--", old)) else [new]
+    identity = _identity(vault)
+    try:
+        staged_ok = _git(vault, "add", "-A", "--", *paths).returncode == 0
+        done = staged_ok and _git(
+            vault, "commit", "--only", "--no-verify", "-m", message, "--", *paths,
+            identity=identity,
+        ).returncode == 0  # fmt: skip
+    except BaseException:
+        _unstage(vault, targets)
+        raise
+    if not done:
+        _unstage(vault, targets)
+    return done
+
+
+# ------------------------------------------------------------------ upstream (read-only)
+
+
+@dataclass(frozen=True)
+class Upstream:
+    remote: bool
+    tracking: bool
+    unpushed: int
+    oldest_ts: float | None
+
+
+def upstream_state(vault: Path) -> Upstream:
+    """Remote and upstream presence plus the commits not yet on `@{u}`. Read-only: never pushes."""
+    if not _lines(_git(vault, "remote")):
+        return Upstream(remote=False, tracking=False, unpushed=0, oldest_ts=None)
+    if _git(vault, "rev-parse", "--verify", "-q", "@{u}").returncode != 0:
+        return Upstream(remote=True, tracking=False, unpushed=0, oldest_ts=None)
+    stamps = [int(s) for s in _lines(_git(vault, "log", "--format=%ct", "@{u}..HEAD"))]
+    oldest = float(min(stamps)) if stamps else None
+    return Upstream(remote=True, tracking=True, unpushed=len(stamps), oldest_ts=oldest)

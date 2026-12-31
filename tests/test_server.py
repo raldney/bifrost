@@ -41,8 +41,9 @@ async def _session(env: dict[str, str], runbook) -> Any:
         return await runbook(s)
 
 
-def run_session(repo, db, agent, runbook, admin=False):
+def run_session(repo, db, agent, runbook, admin=False, extra_env=None):
     env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": agent}
+    env.update(extra_env or {})
     if admin:
         env["BIFROST_ADMIN"] = "1"
     return asyncio.run(_session(env, runbook))
@@ -85,7 +86,7 @@ def test_the_admin_upsert_writes_every_field_of_the_phase(repo, tmp_path):
 
     assert not run_session(repo, db, "c1", runbook, admin=True).is_error
     row = core.open_db(db).execute("SELECT * FROM phases WHERE id='b'").fetchone()
-    assert (row["checks"], row["stack_on"]) == ('["true"]', "a")
+    assert (row["checks"], row["stacked_on"]) == ('["true"]', "a")
     assert (row["plan_review"], row["review_mode"]) == (1, "human")
 
 
@@ -228,6 +229,9 @@ def benv(repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BrainEn
     monkeypatch.setenv("BIFROST_AGENT", "g1")
     monkeypatch.setenv("BIFROST_LOG_FILE", str(log))
     monkeypatch.delenv("BIFROST_QUIET")  # conftest silences it; here the log is the subject
+    # a suite run by the runner inherits its limits; these calls are in this process
+    for name in ("BIFROST_ONLY_PHASE", "BIFROST_ROLE", "BIFROST_RUN_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(server, "_code_changed", lambda: False)
     return BrainEnv(repo, db, vault, log)
 
@@ -278,7 +282,9 @@ def test_journal_supersedes_marks_the_old_note(benv):
     first = tool("journal", jr(title="Old way")).structured_content
     tool("journal", jr(title="New way", supersedes=first["id"]))
     hits = tool("recall", {"query": "way"}).structured_content["hits"]
-    assert {h["title"]: h["status"] for h in hits} == {"Old way": "superseded", "New way": "active"}
+    assert {h["title"]: h["status"] for h in hits} == {"New way": "active"}
+    old = tool("recall", {"note_id": first["id"]}).structured_content["note"]
+    assert old["status"] == "superseded"
 
 
 def test_journal_invalid_kind_reaches_client_with_code(benv):
@@ -554,3 +560,65 @@ def test_remember_docstring_no_longer_claims_decisions_and_instructions_mention_
     desc = tools["remember"].description or ""
     assert "decision" not in desc.lower().replace("not for decisions", "")
     assert "journal" in desc and "journal" in server.INSTRUCTIONS
+
+
+# brain-10: filters, snippets and paging through MCP recall
+
+
+def test_recall_filters_by_tag_status_and_pages(benv):
+    tool("journal", jr(title="Cache a", tags=["cache"]))
+    tool("journal", jr(title="Cache b", tags=["cache"]))
+    tool("journal", jr(title="Outra", tags=["other"]))
+    r = tool("recall", {"query": "cache", "tag": "cache", "limit": 1, "offset": 1})
+    hits = r.structured_content["hits"]
+    assert len(hits) == 1 and hits[0]["title"] in {"Cache a", "Cache b"}
+    assert "snippet" in hits[0]
+    archived = tool("recall", {"query": "cache", "tag": "cache", "status": "archived"})
+    assert archived.structured_content["hits"] == []
+
+
+def test_recall_invalid_filters_reach_the_client_with_codes(benv):
+    assert "[BRAIN_INVALID_STATUS]" in tool_error("recall", {"query": "x", "status": "bogus"})
+    assert "[BRAIN_INVALID_DATE]" in tool_error("recall", {"query": "x", "since": "2026-02-30"})
+    assert "[BRAIN_INVALID_INPUT]" in tool_error("recall", {"query": "x", "offset": -1})
+
+
+TAG_S, DAY_S = "PRIVTAG-41e0b2", "2026-11-01"
+
+
+def test_log_redacts_the_new_recall_arguments(benv):
+    tool("journal", jr(title=TITLE_S, body=BODY_S, tags=[TAG_S]))
+    tool("journal", jr(title="Sem tag", body=BODY_S))
+    r = tool("recall", {"tag": TAG_S, "since": DAY_S, "until": DAY_S, "offset": 0})
+    assert len(r.structured_content["hits"]) == 0  # the filter applied: the day is outside
+    r = tool("recall", {"tag": TAG_S, "since": "2000-01-01", "until": "2100-12-31"})
+    assert [h["title"] for h in r.structured_content["hits"]] == [TITLE_S]
+    tool("recall", {"query": "x", "tag": TAG_S, "status": "archived"})
+    text = log_text(benv)
+    for sentinel in (TAG_S, DAY_S):
+        assert sentinel.lower() not in text.lower()
+    assert "recall(" in text
+
+
+def test_the_admin_upsert_writes_the_checks_of_the_phase(repo, tmp_path):
+    db = tmp_path / "s.db"
+
+    async def runbook(s):
+        return await s.call_tool("upsert_phase", phase("a", checks=["true"]))
+
+    assert not run_session(repo, db, "c1", runbook, admin=True).is_error
+    row = core.open_db(db).execute("SELECT checks FROM phases WHERE id='a'").fetchone()
+    assert row["checks"] == '["true"]'
+
+
+def test_upsert_phase_takes_stack_on(repo, tmp_path):
+    db = tmp_path / "s.db"
+    fields = {"plan": "t", "slug": "s", "title": "T", "instructions": "x", "base_branch": "integ"}
+
+    async def runbook(s):
+        await s.call_tool("upsert_phase", {"id": "a", "phase": "a", **fields})
+        await s.call_tool("upsert_phase", {"id": "b", "phase": "b", "stack_on": "a", **fields})
+
+    run_session(repo, db, "c1", runbook, admin=True)
+    con = core.open_db(db)
+    assert con.execute("SELECT stacked_on FROM phases WHERE id='b'").fetchone()[0] == "a"

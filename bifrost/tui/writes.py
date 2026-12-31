@@ -158,6 +158,18 @@ class WritesMixin(LiveMixin):
             ),
         )
 
+    def action_pr_sync(self) -> None:
+        """Runs `bifrost pr sync` on the selected project and reloads all tabs."""
+        project = self._writable("pr_sync", needs_repo=True)
+        if project is None or project.repo is None:
+            return
+        repo = project.repo
+        self._start_write(
+            "pr sync",
+            lambda: actions.pr_sync(project.db, repo, opener=self._opener),
+            load.ALL_TABS,
+        )
+
     def action_merge(self) -> None:
         """Merges the selected phase after the owner's yes (the modal, shown by the worker at the
         point of the CLI's confirmation). Offered on the queue only."""
@@ -387,13 +399,29 @@ class WritesMixin(LiveMixin):
     def _present_owner(
         self, question: str, preview: actions.Preview, answer: queue.SimpleQueue[bool]
     ) -> None:
-        dialog = dialogs.ConfirmScreen(
-            title=question,
-            fields=(),
-            describe=lambda _values: preview,
-            check=lambda _values: None,
-            explicit_y=True,
-        )
+        if preview.typed:  # a critical phase: its id must be typed exactly before `y` counts
+            typed = preview.typed
+
+            def check_typed(values: Mapping[str, str]) -> str | None:
+                if values["typed"].strip() == typed:
+                    return None
+                return f"type {typed} exactly to confirm the merge"
+
+            dialog = dialogs.ConfirmScreen(
+                title=question,
+                fields=(Field("typed", f"type the phase id ({typed}) to confirm"),),
+                describe=lambda _values: preview,
+                check=check_typed,
+                explicit_y=True,
+            )
+        else:
+            dialog = dialogs.ConfirmScreen(
+                title=question,
+                fields=(),
+                describe=lambda _values: preview,
+                check=lambda _values: None,
+                explicit_y=True,
+            )
         self.push_screen(dialog, callback=lambda values: answer.put(values is not None))
 
     def _open_log(self, header: str) -> None:

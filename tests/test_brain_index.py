@@ -5,8 +5,10 @@ import os
 import sqlite3
 import subprocess
 import threading
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -250,7 +252,8 @@ def test_newer_active_note_makes_older_superseded_without_touching_it(vault: Pat
     )
     brain_index.reindex(vault, T0_TS)
     status = {
-        h.id: h.status for h in brain_index.search(vault, SearchQuery("cache", "alpha"), T0_TS)
+        h.id: h.status
+        for h in brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
     }
     assert status == {"old00001": "superseded", "new00001": "active"}
     assert old.read_bytes() == before
@@ -695,7 +698,7 @@ def test_supersedes_marks_old_note_and_never_edits_it(world: tuple[Path, Path, P
     )
     assert old_file.read_bytes() == before
     got = brain.recall(alpha, brain.RecallQuery("cache"), now=T0 + timedelta(seconds=2))
-    assert {h.id: h.status for h in got.hits} == {old.note_id: "superseded", new.note_id: "active"}
+    assert {h.id: h.status for h in got.hits} == {new.note_id: "active"}
     assert f'supersedes_id: "{old.note_id}"' in (vault / new.path).read_text() or (
         f"supersedes_id: {old.note_id}" in (vault / new.path).read_text()
     )
@@ -845,3 +848,449 @@ def test_integrity_error_does_not_trigger_rebuild(
     with pytest.raises(sqlite3.IntegrityError):
         brain_index.with_index(vault, violate, T0_TS)
     assert rebuilt == []
+
+
+# ---------------------------------------------------------------- brain-6: schema, status, clock
+
+
+def _stale_db(vault: Path, *, stamp: int) -> None:
+    """Old layout: `supersedes_id` gone; `stamp` is the user_version left behind."""
+    with closing(sqlite3.connect(vault / ".brain" / "index.db")) as conn:
+        conn.execute("ALTER TABLE notes DROP COLUMN supersedes_id")
+        conn.execute(f"PRAGMA user_version = {stamp}")
+        conn.commit()
+
+
+def _two_cache_notes(vault: Path) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache a", nid="a1"))
+    put(vault, "projects/alpha/b.md", note_text("cache b", nid="b1"))
+    brain_index.reindex(vault, T0_TS)
+
+
+def _spy_rebuild(monkeypatch: pytest.MonkeyPatch) -> list[bool]:
+    real = brain_index._rebuild  # pyright: ignore[reportPrivateUsage]
+    calls: list[bool] = []
+
+    def spy(*args: object, **kwargs: object) -> None:
+        calls.append(True)
+        real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(brain_index, "_rebuild", spy)
+    return calls
+
+
+def test_previous_schema_version_is_rebuilt_without_losing_notes(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_cache_notes(vault)
+    before = db_rows(vault, "SELECT path, id, title, body FROM notes ORDER BY path")
+    _stale_db(vault, stamp=0)
+    calls = _spy_rebuild(monkeypatch)
+    assert sorted(find(vault, "cache")) == ["projects/alpha/a.md", "projects/alpha/b.md"]
+    assert calls == [True]
+    assert db_rows(vault, "SELECT path, id, title, body FROM notes ORDER BY path") == before
+    assert db_rows(vault, "PRAGMA user_version") == [(brain_index.SCHEMA_VERSION,)]
+
+
+def test_stale_columns_under_current_version_are_rebuilt(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _two_cache_notes(vault)
+    _stale_db(vault, stamp=brain_index.SCHEMA_VERSION)
+    calls = _spy_rebuild(monkeypatch)
+    assert sorted(find(vault, "cache")) == ["projects/alpha/a.md", "projects/alpha/b.md"]
+    assert calls == [True]
+
+
+def test_fresh_index_is_stamped_and_not_rebuilt(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache a", nid="a1"))
+    calls = _spy_rebuild(monkeypatch)
+    brain_index.reindex(vault, T0_TS)
+    assert find(vault, "cache") == ["projects/alpha/a.md"]
+    assert calls == []
+    assert db_rows(vault, "PRAGMA user_version") == [(brain_index.SCHEMA_VERSION,)]
+
+
+def _superseded_pair(vault: Path) -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    put(
+        vault,
+        "projects/alpha/new.md",
+        note_text("cache v2", nid="new00001", supersedes_id="old00001"),
+    )
+    brain_index.reindex(vault, T0_TS)
+
+
+def test_default_search_and_digest_hide_superseded_notes(vault: Path) -> None:
+    _superseded_pair(vault)
+    assert find(vault, "cache") == ["projects/alpha/new.md"]
+    assert find(vault, "") == ["projects/alpha/new.md"]
+    assert [h.id for h in brain_index.digest(vault, "alpha", 7, T0_TS)] == ["new00001"]
+
+
+def test_all_status_returns_superseded_with_its_status(vault: Path) -> None:
+    _superseded_pair(vault)
+    hits = brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
+    assert {h.id: h.status for h in hits} == {"old00001": "superseded", "new00001": "active"}
+
+
+def test_naive_and_offset_created_keep_their_epoch(vault: Path) -> None:
+    put(
+        vault,
+        "projects/alpha/naive.md",
+        note_text("cache n", nid="n1", created="2026-11-25T20:00:00"),
+    )
+    put(
+        vault,
+        "projects/alpha/aware.md",
+        note_text("cache o", nid="o1", created="2026-11-25T20:00:00-03:00"),
+    )
+    brain_index.reindex(vault, T0_TS)
+    ts = {h.id: h.created_ts for h in brain_index.search(vault, SearchQuery("", "alpha"), T0_TS)}
+    assert ts == {"n1": T0_TS, "o1": T0_TS + 3 * 3600}
+
+
+def test_status_filter_keeps_cross_project_isolation(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, beta = world
+    configure(vault, cross=True)
+    old = brain.journal_note(beta, draft("cache beta v1"), now=T0)
+    new = brain.journal_note(
+        beta, draft("cache beta v2", supersedes_id=old.note_id), now=T0 + timedelta(minutes=1)
+    )
+    later = T0 + timedelta(minutes=2)
+    assert brain.recall(alpha, brain.RecallQuery("cache"), now=later).hits == ()
+    scoped = brain.recall(beta, brain.RecallQuery("cache"), now=later)
+    assert [h.id for h in scoped.hits] == [new.note_id]
+    widened = brain.recall(alpha, brain.RecallQuery("cache", all_projects=True), now=later)
+    assert [h.id for h in widened.hits] == [new.note_id]
+
+
+# ---------------------------------------------------------------- archived (brain-7)
+
+
+def _archived_pair(vault: Path, *, archiver_status: str = "active", project: str = "alpha") -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    put(
+        vault,
+        f"projects/{project}/arq.md",
+        note_text(
+            "arquivada", nid="arq00001", project=project, archives_id="old00001",
+            status=archiver_status,
+        ),
+    )  # fmt: skip
+    brain_index.reindex(vault, T0_TS)
+
+
+def test_active_archive_note_makes_old_one_archived_and_hides_it(vault: Path) -> None:
+    before = put(vault, "projects/alpha/old.md", note_text("cache v1", nid="old00001"))
+    _archived_pair(vault)
+    raw = before.read_bytes()
+    assert find(vault, "cache") == []
+    hits = brain_index.search(vault, SearchQuery("cache", "alpha", status=None), T0_TS)
+    assert {h.id: h.status for h in hits} == {"old00001": "archived"}
+    assert before.read_bytes() == raw
+
+
+def test_archived_is_reported_by_all_status_and_get_note(vault: Path) -> None:
+    _archived_pair(vault)
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "archived"
+
+
+def test_inactive_archiver_does_not_archive(vault: Path) -> None:
+    _archived_pair(vault, archiver_status="draft")
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "active"
+
+
+def test_archive_from_another_project_does_not_count(vault: Path) -> None:
+    _archived_pair(vault, project="beta")
+    hit = brain_index.get_note(vault, "old00001", "alpha", T0_TS)
+    assert hit is not None and hit.status == "active"
+
+
+def test_own_status_archived_is_reported(vault: Path) -> None:
+    put(vault, "projects/alpha/old.md", note_text("cache", nid="o1", status="archived"))
+    brain_index.reindex(vault, T0_TS)
+    hit = brain_index.get_note(vault, "o1", "alpha", T0_TS)
+    assert hit is not None and hit.status == "archived"
+
+
+# ---------------------------------------------------------------- CLI retirement (brain-7)
+
+
+def test_supersede_note_writes_a_new_note_and_leaves_the_old_bytes(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    new = brain.journal_note(alpha, draft("cache v2"), now=T0 + timedelta(seconds=1))
+    old_file = vault / old.path
+    before = old_file.read_bytes()
+    result = brain.supersede_note(alpha, old.note_id, new.note_id, now=T0 + timedelta(seconds=2))
+    assert old_file.read_bytes() == before
+    marker = vault / result.path
+    assert f"supersedes_id: {old.note_id}" in marker.read_text() or (
+        f'supersedes_id: "{old.note_id}"' in marker.read_text()
+    )
+    hits = brain_index.search(
+        vault, SearchQuery("cache", "alpha", status=None), T0.replace(tzinfo=UTC).timestamp() + 9
+    )
+    assert {h.id: h.status for h in hits}[old.note_id] == "superseded"
+    assert old.path not in find(vault, "cache v1")
+
+
+def test_supersede_note_by_must_be_an_existing_active_note_of_the_project(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, beta = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    other = seed_beta(vault, beta)
+    with pytest.raises(BifrostError) as unknown:
+        brain.supersede_note(alpha, old.note_id, "zzzz0000", now=T0)
+    with pytest.raises(BifrostError) as cross:
+        brain.supersede_note(alpha, old.note_id, other.note_id, now=T0)
+    with pytest.raises(BifrostError) as itself:
+        brain.supersede_note(alpha, old.note_id, old.note_id, now=T0)
+    assert code_of(unknown) == "BRAIN_NOTE_NOT_FOUND"
+    assert code_of(cross) == "BRAIN_NOTE_NOT_FOUND"
+    assert code_of(itself) == "BRAIN_INVALID_INPUT"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+def test_supersede_unknown_old_id_writes_nothing(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, _ = world
+    brain.journal_note(alpha, draft("cache v1"), now=T0)
+    with pytest.raises(BifrostError) as exc:
+        brain.supersede_note(alpha, "zzzz0000", "zzzz1111", now=T0)
+    assert code_of(exc) == "BRAIN_NOTE_NOT_FOUND"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+def test_archive_note_hides_the_old_note_and_never_edits_it(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    old_file = vault / old.path
+    before = old_file.read_bytes()
+    result = brain.archive_note(
+        alpha, old.note_id, reason="saiu de uso", now=T0 + timedelta(seconds=1)
+    )
+    assert old_file.read_bytes() == before
+    assert "archives_id" in (vault / result.path).read_text()
+    assert old.path not in find(vault, "cache v1")
+    hits = brain_index.search(
+        vault, SearchQuery("cache", "alpha", status=None), T0.replace(tzinfo=UTC).timestamp() + 9
+    )
+    assert {h.id: h.status for h in hits}[old.note_id] == "archived"
+
+
+def test_archive_note_unknown_or_foreign_id_is_refused_and_writes_nothing(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, beta = world
+    other = seed_beta(vault, beta)
+    for bad in ("zzzz0000", other.note_id):
+        with pytest.raises(BifrostError) as exc:
+            brain.archive_note(alpha, bad, now=T0)
+        assert code_of(exc) == "BRAIN_NOTE_NOT_FOUND"
+    assert not list((vault / "projects" / "alpha").glob("2026-*.md"))
+
+
+def test_archive_reason_with_a_secret_is_refused_and_writes_nothing(
+    world: tuple[Path, Path, Path],
+) -> None:
+    vault, alpha, _ = world
+    old = brain.journal_note(alpha, draft("cache v1"), now=T0)
+    with pytest.raises(BifrostError) as exc:
+        brain.archive_note(alpha, old.note_id, reason="token=abcdefghijklmnop1234", now=T0)
+    assert code_of(exc) == "BRAIN_SECRET_DETECTED"
+    assert len(list((vault / "projects" / "alpha").glob("2026-*.md"))) == 1
+
+
+# ---------------------------------------------------------------- brain-8: doctor data
+
+
+def test_oversized_lists_only_markdown_over_the_limit(vault: Path) -> None:
+    put(vault, "projects/alpha/big.md", "x" * (brain_index.MAX_FILE_BYTES + 1))
+    put(vault, "projects/alpha/edge.md", "y" * brain_index.MAX_FILE_BYTES)
+    assert brain_index.diagnostics(vault).oversized == ["projects/alpha/big.md"]
+
+
+def test_broken_wikilink_is_reported_and_known_targets_are_not(vault: Path) -> None:
+    put(vault, "projects/alpha/alpha.md", "# alpha\n")
+    put(vault, "projects/alpha/a.md", note_text("cache", "veja [[ghost]] e [[alpha]]", nid="a1"))
+    assert brain_index.diagnostics(vault).broken_links == ["projects/alpha/a.md -> [[ghost]]"]
+
+
+def test_wikilink_resolves_by_id_file_name_alias_with_pipe_and_heading(vault: Path) -> None:
+    put(vault, "projects/alpha/b.md", note_text("Outra", "x", nid="bbbb2222"))
+    alias = brain.dump_frontmatter(
+        {"id": "cccc3333", "title": "Gama", "aliases": ["Apelido Gama"], "project": "alpha"}
+    )
+    put(vault, "projects/alpha/c.md", f"{alias}\n# Gama\n\ncorpo\n")
+    put(
+        vault,
+        "projects/alpha/a.md",
+        note_text("cache", "[[bbbb2222]] [[b|texto]] [[b#secao]] [[Apelido Gama]]", nid="a1"),
+    )
+    assert brain_index.diagnostics(vault).broken_links == []
+
+
+def test_restore_drill_rebuilds_the_same_counts_from_markdown_only(
+    vault: Path, tmp_path: Path
+) -> None:
+    put(vault, "projects/alpha/a.md", note_text("cache", nid="a1"))
+    put(vault, "projects/alpha/b.md", note_text("fila", nid="b2"))
+    put(vault, "inbox/2026-11-25-ideia-c3.md", note_text("ideia", nid="c3", project="inbox"))
+    git(vault, "add", "-A")
+    git(vault, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "vault")
+    before = brain_index.reindex(vault, T0_TS)
+    before_rows = db_rows(vault, "SELECT count(*) FROM notes")
+    restored = tmp_path / "restored"
+    git(tmp_path, "clone", "-q", str(vault), str(restored))
+    assert not (restored / ".brain").exists()
+    after = brain_index.reindex(restored, T0_TS)
+    assert before.indexed == after.indexed == 3
+    assert db_rows(restored, "SELECT count(*) FROM notes") == before_rows == [(3,)]
+    assert db_rows(restored, "SELECT count(*) FROM notes_fts") == [(3,)]
+
+
+# ── brain-10: tag / date / status filters, snippets, offset ───────────────────────────
+
+
+def put_note(vault: Path, rel: str, title: str, nid: str, **over: Any) -> None:
+    meta: dict[str, brain.Value] = {
+        "id": nid, "title": title, "project": "alpha", "kind": "decision", "status": "active",
+        "date": "2026-11-25", "created": "2026-11-25T20:00:00", "author": "agent-a", "tags": [],
+    }  # fmt: skip
+    body = str(over.pop("body", "corpo"))
+    meta.update({k: list(v) if isinstance(v, tuple) else v for k, v in over.items()})
+    meta["date"] = str(meta["created"])[:10]
+    put(vault, rel, f"{brain.dump_frontmatter(meta)}\n# {title}\n\n{body}\n")
+
+
+def hits_of(vault: Path, q: SearchQuery) -> list[brain_index.Hit]:
+    return brain_index.search(vault, q, T0_TS)
+
+
+def test_tag_filter_matches_the_exact_tag(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "uma", nid="a0000001", tags=("cache",))
+    put_note(vault, "projects/alpha/b.md", "duas", nid="b0000002", tags=("cachex",))
+    put_note(vault, "projects/alpha/c.md", "tres", nid="c0000003", tags=("x", "cache"))
+    put_note(vault, "projects/alpha/d.md", "quatro", nid="d0000004")
+    q = SearchQuery(project="alpha", tag="cache")
+    assert sorted(h.path for h in hits_of(vault, q)) == [
+        "projects/alpha/a.md",
+        "projects/alpha/c.md",
+    ]
+
+
+def test_since_is_inclusive_and_until_is_exclusive(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "uma", nid="a0000001")  # created == T0
+    since_in = SearchQuery(project="alpha", since=T0_TS)
+    since_out = SearchQuery(project="alpha", since=T0_TS + 1)
+    until_in = SearchQuery(project="alpha", until=T0_TS + 1)
+    until_out = SearchQuery(project="alpha", until=T0_TS)
+    assert [h.id for h in hits_of(vault, since_in)] == ["a0000001"]
+    assert hits_of(vault, since_out) == []
+    assert [h.id for h in hits_of(vault, until_in)] == ["a0000001"]
+    assert hits_of(vault, until_out) == []
+
+
+def test_tag_status_and_date_combine(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "ativa", nid="a0000001", tags=("cache",))
+    put_note(
+        vault, "projects/alpha/b.md", "velha", nid="b0000002", tags=("cache",),
+        status="superseded",
+    )  # fmt: skip
+    put_note(
+        vault, "projects/alpha/c.md", "antiga", nid="c0000003", tags=("cache",),
+        created="2026-01-01T10:00:00",
+    )  # fmt: skip
+    combined = SearchQuery(project="alpha", tag="cache", since=T0_TS - 86400)
+    assert [h.id for h in hits_of(vault, combined)] == ["a0000001"]
+    superseded = SearchQuery(project="alpha", tag="cache", status="superseded")
+    assert [h.id for h in hits_of(vault, superseded)] == ["b0000002"]
+
+
+def test_fts_snippet_wraps_the_matched_term(vault: Path) -> None:
+    put_note(vault, "projects/alpha/a.md", "escolha", nid="a0000001", body="Use the CACHE here")
+    got = hits_of(vault, SearchQuery("cache", "alpha"))
+    assert [h.snippet for h in got] == ["Use the [CACHE] here"]
+
+
+def test_snippet_without_query_is_the_start_of_the_body(vault: Path) -> None:
+    long_body = "palavra " * 60
+    put_note(vault, "projects/alpha/a.md", "longa", nid="a0000001", body=long_body)
+    (hit,) = hits_of(vault, SearchQuery(project="alpha"))
+    assert len(hit.body) > brain_index.SNIPPET_CHARS
+    assert hit.snippet == hit.body[: brain_index.SNIPPET_CHARS]
+
+
+def test_offset_pages_past_the_first_window(vault: Path) -> None:
+    for i in range(25):
+        put_note(
+            vault, f"projects/alpha/n{i:02d}.md", f"nota {i}", nid=f"{i:08x}",
+            created=f"2026-11-25T20:{i:02d}:00",
+        )  # fmt: skip
+    first = hits_of(vault, SearchQuery(project="alpha", limit=20))
+    second = hits_of(vault, SearchQuery(project="alpha", limit=20, offset=20))
+    assert len(first) == 20 and len(second) == 5
+    assert {h.id for h in first}.isdisjoint({h.id for h in second})
+
+
+def test_filtered_recall_never_returns_another_projects_notes_or_snippets(
+    world: tuple[Path, Path, Path],
+) -> None:
+    _vault, alpha, beta = world
+    brain.journal_note(beta, draft("segredo beta", "segredo da beta", tags=("cache",)), now=T0)
+    mine = brain.journal_note(
+        alpha, draft("cache alpha", "cache da alpha", tags=("cache",)), now=T0
+    )
+    later = T0 + timedelta(seconds=10)
+    leaked = brain.recall(alpha, brain.RecallQuery("segredo", tag="cache", status="any"), now=later)
+    assert leaked.hits == ()
+    got = brain.recall(alpha, brain.RecallQuery("cache", tag="cache"), now=later)
+    assert [h.id for h in got.hits] == [mine.note_id]
+    assert all("segredo" not in h.snippet for h in got.hits)
+
+
+def test_invalid_filters_fail_closed_with_a_named_code(world: tuple[Path, Path, Path]) -> None:
+    _vault, alpha, _ = world
+    brain.journal_note(alpha, draft("cache um", tags=("cache",)), now=T0)
+    cases = [
+        (brain.RecallQuery("cache", since="2026-13-01"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", until="25/11/2026"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", since="2026-12-01", until="2026-11-01"), "BRAIN_INVALID_DATE"),
+        (brain.RecallQuery("cache", status="deleted"), "BRAIN_INVALID_STATUS"),
+        (brain.RecallQuery("cache", offset=-1), "BRAIN_INVALID_INPUT"),
+    ]
+    for query, code in cases:
+        with pytest.raises(BifrostError) as exc:
+            brain.recall(alpha, query, now=T0 + timedelta(seconds=10))
+        assert code_of(exc) == code
+
+
+def test_local_day_bounds_are_inclusive_on_both_ends(world: tuple[Path, Path, Path]) -> None:
+    _, alpha, _ = world
+    brain.journal_note(alpha, draft("cache dia", tags=("cache",)), now=T0)
+    day = T0.replace(tzinfo=UTC).astimezone().date().isoformat()
+    after = (T0.replace(tzinfo=UTC).astimezone().date() + timedelta(days=1)).isoformat()
+    later = T0 + timedelta(seconds=10)
+    same_day = brain.recall(alpha, brain.RecallQuery("cache", since=day, until=day), now=later)
+    assert [h.title for h in same_day.hits] == ["cache dia"]
+    next_day = brain.recall(alpha, brain.RecallQuery("cache", since=after), now=later)
+    assert next_day.hits == ()
+
+
+def test_status_any_lists_every_status(world: tuple[Path, Path, Path]) -> None:
+    vault, alpha, _ = world
+    put_note(vault, "projects/alpha/old.md", "cache velha", nid="old00001", status="superseded")
+    later = T0 + timedelta(seconds=10)
+    assert brain.recall(alpha, brain.RecallQuery("cache"), now=later).hits == ()
+    got = brain.recall(alpha, brain.RecallQuery("cache", status="any"), now=later)
+    assert [h.id for h in got.hits] == ["old00001"]

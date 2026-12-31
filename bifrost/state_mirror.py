@@ -25,12 +25,14 @@ def read_path(repo: Path) -> Path:
     return legacy if not (repo / FILE).exists() and legacy.exists() else repo / FILE
 
 
+# the worktree path, the slot and the claiming session belong to this machine, not to the plan
+_LOCAL = ("worktree", "slot", "claimed_session")
+
+
 def _lines(con: sqlite3.Connection) -> list[dict[str, Any]]:
     output: list[dict[str, Any]] = []
     for r in con.execute("SELECT * FROM phases ORDER BY id"):
-        # the worktree path and the slot belong to this machine, not to the plan
-        local = ("worktree", "slot")
-        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k not in local}})  # noqa: SIM118
+        output.append({"t": "phase", **{k: r[k] for k in r.keys() if k not in _LOCAL}})  # noqa: SIM118
     output += [
         {"t": "edge", **dict(r)}
         for r in con.execute("SELECT * FROM edges ORDER BY from_id, to_id, relation")
@@ -69,6 +71,11 @@ def _insert(con: sqlite3.Connection, table: str, d: dict[str, Any]) -> bool:
     )
 
 
+def _imported_as_merged(con: sqlite3.Connection, phase: dict[str, Any]) -> None:
+    """The mirror carries no date of the merge, and there is no repository here to ask."""
+    core.note_merged(con, phase["id"], phase["merged_sha"], via="state_import", merged_at=None)
+
+
 def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     """Adds to the database what is missing; never overwrites an existing phase, edge, review,
     plan or request. Without the plans, a phase with an approved plan would be asked for it again
@@ -80,13 +87,24 @@ def import_jsonl(con: sqlite3.Connection, file: Path) -> dict[str, int]:
     with core.transaction(con):
         for order in _TABLES:
             for d in (x for x in lines if x["t"] == order):
-                d = {k: v for k, v in d.items() if k != "t"}
+                d = {k: v for k, v in d.items() if k != "t" and k not in _LOCAL}
                 if _insert(con, _TABLES[order], d):
                     added[order] += 1
-                elif order == "phase" and d.get("merged_sha"):
-                    n = con.execute(
-                        "UPDATE phases SET merged_sha=? WHERE id=? AND merged_sha IS NULL",
-                        (d["merged_sha"], d["id"]),
-                    ).rowcount
-                    added["merged_sha"] += n
+                    if order == "phase" and d.get("merged_sha"):
+                        _imported_as_merged(con, d)
+                elif order == "phase":
+                    if d.get("merged_sha"):
+                        n = con.execute(
+                            "UPDATE phases SET merged_sha=? WHERE id=? AND merged_sha IS NULL",
+                            (d["merged_sha"], d["id"]),
+                        ).rowcount
+                        added["merged_sha"] += n
+                        if n:
+                            _imported_as_merged(con, d)
+                    if d.get("pr_url"):
+                        con.execute(
+                            "UPDATE phases SET pr_url=?, pr_sha=? WHERE id=? AND pr_url IS NULL",
+                            (d["pr_url"], d.get("pr_sha"), d["id"]),
+                        )
+    core.repair_stacked_bases(con)
     return added

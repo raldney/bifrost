@@ -371,3 +371,11 @@ def test_cycle_and_touches_conflict_with_english_keys(repo):
 def test_default_fields_are_not_unknown(repo, units):
     unit(units, "c", 'id = "t-c"\ntitle = "C"\nkind = "unit"\nstatus = "draft"\narea = "x"')
     assert specs.verify(repo, units).problems == ()
+
+
+def test_checks_is_a_list_of_commands(repo, units):
+    unit(units, "c", 'id = "t-c"\ntitle = "C"\nchecks = ["pytest -q"]')
+    assert specs.verify(repo, units).problems == ()
+    unit(units, "c", 'id = "t-c"\ntitle = "C"\nchecks = "pytest -q"')
+    p = single(specs.verify(repo, units))
+    assert (p.file, p.field_name) == ("ut-c.md", "checks")

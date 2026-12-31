@@ -70,7 +70,7 @@ def submit(
             ).lastrowid
             or 0
         )
-        core._renew(con, agent, now)
+        core._renew(con, agent, None, now)
         core._event(con, "plan_submitted", agent, phase_id, now, plan=plan_id)
     return {"plan": plan_id, "phase": phase_id, "status": "pending"}
 

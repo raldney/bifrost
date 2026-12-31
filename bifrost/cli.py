@@ -1,6 +1,7 @@
 """bifrost CLI: inspection, seed and the actions only the user takes (critical-phase go-ahead)."""
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import os
@@ -19,6 +20,9 @@ from bifrost import (
     core,
     docscheck,
     env,
+    factory_config,
+    factory_run,
+    flow,
     gc,
     guard,
     memory,
@@ -29,13 +33,18 @@ from bifrost import (
     owner,
     plan,
     plans,
+    pr,
+    reconcile,
     requests,
+    signals,
     specs,
     state_mirror,
     sync,
 )
 from bifrost import init as init_module
 from bifrost.brain import cli as brain_cli
+from bifrost.brain.config import user_config_path
+from bifrost.config import Config
 from bifrost.log import log
 from bifrost.tui import themes as tui_themes
 
@@ -118,14 +127,14 @@ def _follow(con: sqlite3.Connection, args: argparse.Namespace) -> None:
 def _wait(
     con: sqlite3.Connection,
     args: argparse.Namespace,
-    cfg: config_module.Config | None,
-    review_cfg: config_module.Config | None = None,
+    cfg: Config | None,
+    review_cfg: Config | None = None,
 ) -> Any:
     """Blocks until there is what the caller waits for and prints the finding (exit 0), or until
     time runs out (exit 2). Meant to run in the background: when it ends, whoever launched it is
-    woken up. Read-only; never renews a claim nor takes anything. `--reviews` wakes for a review
-    the waiting agent may claim: the agent is the one given to it, else `--inbox`'s or
-    `--ready`'s; with none, any review an agent may take."""
+    woken up. Read-only; never renews a claim nor takes anything. `--reviews` wakes only for a
+    review the waiting agent may claim: the agent given to it, else `--inbox`'s or `--ready`'s;
+    with none, any pending review."""
     if not args.reviews and not args.inbox and not args.ready:
         raise core.BifrostError(
             "say what to wait for: --reviews, --inbox AGENT and/or --ready AGENT"
@@ -266,28 +275,26 @@ def _print(parsed: Any) -> None:
 
 
 def _extras(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    match args.command:
-        case "grant-round":
-            return core.grant_round(con, args.phase, args.n, config=config_module.load(repo))
-        case "abandon":
-            return core.abandon(con, args.phase, args.reason)
-        case "reassign":
-            return core.reassign(con, args.phase, args.agent)
-        case "stats":
-            return _stats(con, repo)
-        case "merge":
-            if args.queue:
-                return _merge_queue(con, repo, args)
-            if not args.phase:
-                raise core.BifrostError("merge needs a phase, or --queue for every approved one")
-            return _merge_command(con, repo, args)
-        case "gc":
-            return gc.collect(con, repo, dry_run=args.dry_run)
-        case "requests" | "plan-review":
-            answer = _requests_command if args.command == "requests" else _plan_review_command
-            return answer(con, repo, args)
-        case _:
-            return _state(con, repo, args)
+    handlers = {
+        "grant-round": lambda: core.grant_round(
+            con, args.phase, args.n, config=config_module.load(repo)
+        ),
+        "abandon": lambda: core.abandon(con, args.phase, args.reason),
+        "mark-merged": lambda: core.mark_merged_by_owner(
+            con, repo, args.phase, args.sha, fetch=not args.no_fetch
+        ),
+        "reassign": lambda: core.reassign(con, args.phase, args.agent),
+        "reconcile": lambda: _reconcile(con, repo, args),
+        "stats": lambda: _stats(con, repo),
+        "run": lambda: _run_factory(con, repo, args),
+        "merge": lambda: _merge(con, repo, args),
+        "pr": lambda: _pr_command(con, repo, args),
+        "gc": lambda: gc.collect(con, repo, dry_run=args.dry_run),
+        "requests": lambda: _requests_command(con, repo, args),
+        "plan-review": lambda: _plan_review_command(con, repo, args),
+    }
+    handler = handlers.get(args.command)
+    return handler() if handler is not None else _state(con, repo, args)
 
 
 def _requests_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -338,9 +345,43 @@ def _stats(con: sqlite3.Connection, repo: Path) -> Any:
         print("\ncontended paths (path: the phases that want it):")
     for path in held["paths"]:
         print(f"  {path['path']}: {', '.join(path['phases'])}")
+    _print_flow(flow.flow_stats(con))
     return None
 
 
+def _duration(seconds: float | None) -> str:
+    if seconds is None:
+        return "-"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h" if seconds < 86400 else f"{seconds / 86400:.1f} d"
+
+
+def _print_flow(plans: dict[str, Any]) -> None:
+    for name, p in plans.items():
+        print(
+            f"\nflow of plan {name}: {p['merged']}/{p['phases']} merged,"
+            f" {p['measured']} measured (mean / median)"
+        )
+        for label, key in (
+            ("start -> review request", "start_to_first_review_s"),
+            ("approval -> merge", "approval_to_merge_s"),
+        ):
+            x = p[key]
+            print(f"  {label:24} {_duration(x['mean'])} / {_duration(x['median'])} ({x['n']})")
+        rounds = p["rounds_per_phase"]
+        mean, median = ("-", "-") if not rounds["n"] else (rounds["mean"], rounds["median"])
+        print(f"  {'review rounds':24} {mean} / {median}")
+        weeks = ", ".join(f"{w}: {n}" for w, n in p["merged_per_week"].items())
+        print(f"  {'merged per week':24} {weeks or '-'}")
+        sizes = ", ".join(
+            f"{size}: {'-' if s['per_phase'] is None else s['per_phase']} ({s['phases']})"
+            for size, s in p["returns_by_first_review_size"].items()
+        )
+        print(f"  {'returns/phase by size':24} {sizes}")
+        apart = ", ".join(f"{k.replace('_', ' ')}: {n}" for k, n in p["apart"].items() if n)
+        if apart:
+            print(f"  {'counted apart':24} {apart}")
 def _agent_stats(con: sqlite3.Connection) -> None:
     s = core.stats(con)
     header = (
@@ -357,70 +398,122 @@ def _agent_stats(con: sqlite3.Connection) -> None:
         )
 
 
-def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
-    """`bifrost merge --queue`: every APPROVED phase, in queue order, after ONE answer from the
-    owner. Each phase still goes through the whole native merge (head check, `[merge].checks`,
-    push, proof in git); the first failure stops the queue and what was merged stays merged. A
-    failing `[merge].after` hook is not such a failure: the phase is merged by then, so it is
-    listed in `failed` and the queue goes on. A phase that cannot be offered (critical without
-    `--user-ok`, head moved) is skipped and listed."""
-    cfg = config_module.load(repo)
+def _merge(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost merge`: one phase, or with `--queue` every approved one. An argument that would be
+    ignored is refused."""
+    if args.queue:
+        return _merge_queue(con, repo, args)
+    if args.batch:
+        raise core.BifrostError("--batch needs --queue")
+    if not args.phase:
+        raise core.BifrostError("merge needs a phase, or --queue for every approved one")
+    return _merge_command(con, repo, args)
+
+
+def _check_queue(cfg: Config, args: argparse.Namespace) -> None:
+    """What `--queue` cannot be combined with."""
+    if args.phase:
+        raise core.BifrostError("give a phase or --queue, not both")
+    if args.message:
+        raise core.BifrostError("--message is for one phase: --queue writes each phase's own")
     if args.script or cfg.integration_script is not None:
         raise core.BifrostError("--queue works with the native merge only (no integration script)")
-    ready, skipped = _mergeable(con, repo, user_ok=args.user_ok)
+    if cfg.merge.strategy == "pr":
+        raise core.BifrostError(
+            'this repository uses [merge] strategy = "pr"; run `bifrost pr open PHASE` instead',
+            code="MERGE_STRATEGY_IS_PR",
+        )
+
+
+def _merge_queue(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost merge --queue`: every APPROVED phase, parents first, after ONE answer from the
+    owner. Without `--batch` each phase goes through the whole native merge and the first failure
+    stops the queue, keeping what was merged; a failing `[merge].after` hook is not such a
+    failure (the phase is merged by then), so it is listed in `failed` and the queue goes on.
+    With `--batch` see `merge.merge_batch`. A phase that cannot be offered (critical, head moved,
+    parent left out) is skipped and listed: one answer never covers a critical phase, so
+    `--user-ok` changes nothing here."""
+    cfg = config_module.load(repo)
+    _check_queue(cfg, args)
+    with merge.lock(repo):  # before asking: a second merge gets no question
+        return _ask_and_merge(con, repo, cfg, batch=args.batch)
+
+
+def _ask_and_merge(
+    con: sqlite3.Connection, repo: Path, cfg: Config, *, batch: bool
+) -> dict[str, Any]:
+    ready, skipped = _mergeable(con, repo)
     if not ready:
-        return {"merged": [], "skipped": skipped, "failed": []}
+        return {"merged": [], "returned": [], "skipped": skipped, "failed": []}
     if not _interactive_terminal():
         code = "MERGE_NEEDS_OWNER"
         raise core.BifrostError(owner.terminal_refusal(code), code=code)
-    order = ", ".join(phase for phase, _ in ready)
+    order = ", ".join(phase for phase, _, _ in ready)
     question = f"Authorize the merge of {len(ready)} approved phase(s), in this order: {order}? "
     if not owner.ask_terminal(question + "[y/N]: "):
         raise core.BifrostError("not confirmed; nothing was stored")
-    if args.batch:
-        for phase, review in ready:
+    if batch:
+        for phase, review, _ in ready:
             owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
-        result = merge.merge_batch(con, repo, cfg, [phase for phase, _ in ready])
+        result = merge.merge_batch(
+            con, repo, cfg, [phase for phase, _, _ in ready],
+            confirmed={phase: (review, head) for phase, review, head in ready}, locked=True,
+        )  # fmt: skip
         log(f"merge --queue --batch: merged {result['merged'] or 'nothing'}")
         return {**result, "skipped": skipped + result["skipped"]}
+    return {**_merge_in_turn(con, repo, cfg, ready), "skipped": skipped}
+
+
+def _merge_in_turn(
+    con: sqlite3.Connection, repo: Path, cfg: Config, ready: list[tuple[str, int, str]]
+) -> dict[str, Any]:
+    """`--queue` without `--batch`: one native merge after the other."""
     merged: list[str] = []
     failed: list[dict[str, str]] = []
-    for phase, review in ready:
+    for phase, review, head in ready:
         owner.record_confirmed(con, phase, review, system_user=_system_user(), tty=True)
         try:
-            merge.merge_phase(con, repo, cfg, phase)
+            res = merge.merge_phase(
+                con, repo, cfg, phase, confirmed=(review, head), locked=True
+            )
         except core.BifrostError as e:
-            if e.code == "MERGE_HOOK_FAILED":  # raised after the phase was merged and pushed
-                log(f"merge --queue: {phase} merged, but a hook after it failed: {e}")
-                merged.append(phase)
-                failed.append({"phase": phase, "code": e.code, "reason": str(e)})
-                continue
-            left = [p for p, _ in ready if p not in merged and p != phase]
-            raise core.BifrostError(
-                f"the queue stopped at {phase}: {e}\nmerged before it: {merged or 'none'}; "
-                f"not tried: {left or 'none'}",
-                code=e.code,
-            ) from e
-        log(f"merge --queue: {phase} merged")
+            if e.code != "MERGE_HOOK_FAILED":  # that one is raised after the merge and the push
+                left = [p for p, _, _ in ready if p not in merged and p != phase]
+                raise core.BifrostError(
+                    f"the queue stopped at {phase}: {e}\nmerged before it: {merged or 'none'}; "
+                    f"not tried: {left or 'none'}",
+                    code=e.code,
+                ) from e
+            log(f"merge --queue: {phase} merged, but a hook after it failed: {e}")
+            failed.append({"phase": phase, "code": e.code, "reason": str(e)})
+        else:
+            if "warning" in res:
+                failed.append(merge.warned(phase, res["warning"]))
+            log(f"merge --queue: {phase} merged")
         merged.append(phase)
-    return {"merged": merged, "skipped": skipped, "failed": failed}
+    return {"merged": merged, "returned": [], "failed": failed}
 
 
 def _mergeable(
-    con: sqlite3.Connection, repo: Path, *, user_ok: bool
-) -> tuple[list[tuple[str, int]], list[dict[str, str]]]:
-    """The approved phases that pass the pre-flight, as (phase, approved review), and the ones
-    that do not, with the reason."""
-    ready: list[tuple[str, int]] = []
+    con: sqlite3.Connection, repo: Path
+) -> tuple[list[tuple[str, int, str]], list[dict[str, str]]]:
+    """The approved phases that pass the pre-flight, as (phase, approved review, head), parents
+    first, and the ones that do not, with the reason."""
+    ready: list[tuple[str, int, str]] = []
     skipped: list[dict[str, str]] = []
     for phase in _parents_first(con, core.status(con)["phases"]):
+        together = frozenset(p for p, _, _ in ready)
         try:
-            _, r = owner.merge_gate(con, phase, user_ok=user_ok)
-            merge.prepare(con, repo, phase, together=frozenset(p for p, _ in ready))
+            _, r = owner.merge_gate(con, phase, user_ok=False)
+            f, _ = merge.prepare(con, repo, phase, together=together)
+            merge.check_parent(con, f, r, together=together)
         except core.BifrostError as e:
-            skipped.append({"phase": phase, "reason": str(e)})
+            reason = str(e)
+            if reason.startswith("critical phase"):
+                reason = f"critical phase: merge it alone with `bifrost merge {phase} --user-ok`"
+            skipped.append({"phase": phase, "reason": reason})
             continue
-        ready.append((phase, r["id"]))
+        ready.append((phase, r["id"], r["head_sha"]))
     return ready, skipped
 
 
@@ -429,14 +522,16 @@ def _parents_first(con: sqlite3.Connection, phases: list[dict[str, Any]]) -> lis
     comes after it (its branch carries the parent's commits)."""
     approved = [f["id"] for f in phases if f["status"] == "APPROVED"]
     parent = {
-        r["id"]: r["stack_on"]
-        for r in con.execute("SELECT id, stack_on FROM phases WHERE stack_on IS NOT NULL")
+        r["id"]: r["stacked_on"]
+        for r in con.execute("SELECT id, stacked_on FROM phases WHERE stacked_on IS NOT NULL")
     }
     ordered: list[str] = []
+    seen: set[str] = set()  # also what ends a `stacked_on` cycle a legacy database may hold
 
     def place(phase: str) -> None:
-        if phase in ordered:
+        if phase in seen:
             return
+        seen.add(phase)
         if parent.get(phase) in approved:
             place(parent[phase])
         ordered.append(phase)
@@ -465,12 +560,36 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     cfg = config_module.load(repo)
     native = not args.script and cfg.integration_script is None
     if native:
-        owner.confirm_merge(
-            con, repo, args.phase, r["id"], interactive=_interactive_terminal(),
-            confirm=owner.ask_terminal, system_user=_system_user(),
-        )  # fmt: skip
-        log(f"merge {args.phase}: native")
-        return merge.merge_phase(con, repo, cfg, args.phase, message=args.message or "")
+        if cfg.merge.strategy == "pr":
+            raise core.BifrostError(
+                f'this repository uses [merge] strategy = "pr"; '
+                f"run `bifrost pr open {args.phase}` instead",
+                code="MERGE_STRATEGY_IS_PR",
+            )
+        with merge.lock(repo):
+            merge.check_parent(con, f, r)  # refuse before asking the owner
+            owner.confirm_merge(
+                con, repo, args.phase, r["id"], interactive=_interactive_terminal(),
+                confirm=owner.ask_terminal, system_user=_system_user(),
+            )  # fmt: skip
+            log(f"merge {args.phase}: native")
+            return merge.merge_phase(
+                con, repo, cfg, args.phase, message=args.message or "",
+                confirmed=(r["id"], r["head_sha"]), locked=True,
+            )  # fmt: skip
+    with merge.lock(repo):
+        return _run_script(con, repo, args, cfg, (f, r))
+
+
+def _run_script(
+    con: sqlite3.Connection,
+    repo: Path,
+    args: argparse.Namespace,
+    cfg: Config,
+    item: tuple[sqlite3.Row, sqlite3.Row],
+) -> Any:
+    """The legacy path of `_merge_command`: the project's script does the merge."""
+    f, r = item
     phase = config_module.branch_phase(cfg.branch_pattern, f["branch"])
     if phase is None:
         raise core.BifrostError(
@@ -487,12 +606,14 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
                 f"{repo / config_module.FILE} resolves to {script.resolve()}, outside the "
                 "repository; use a script inside the repo or --script"
             )
+    merge.check_parent(con, f, r)  # the script merges by itself: refuse before running it
     msg = args.message or f"merge: UT {f['phase']} {f['title']}"
     # Nobody merges but the owner: any phase needs a person answering `y` at a terminal.
     _confirm_human_ok(con, r["id"], action="the merge", code="MERGE_NEEDS_OWNER")
     owner.record_confirmed(
         con, args.phase, r["id"], system_user=_system_user(), tty=_interactive_terminal()
     )
+    merge.check_confirmed(con, repo, f, r)
     log(f"merge {args.phase}: {script.name} {phase} {r['id']}")
     # both spellings of each variable, so scripts written for the old names keep working
     script_env = {
@@ -508,6 +629,37 @@ def _merge_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace
     if rc != 0:
         raise core.BifrostError(f"the integration script {script.name} exited with code {rc}")
     return {"phase": args.phase, "review": r["id"], "merge": "ok"}
+
+
+def _pr_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost pr open|sync|mark-merged`: pull-request workflow for APPROVED phases."""
+    if args.pr_action == "sync":
+        return pr.sync_prs(con, repo)
+    if args.pr_action == "mark-merged":
+        return pr.mark_pr_merged(con, repo, args.phase, sha=args.sha or "")
+    cfg = config_module.load(repo)
+    f, r = owner.merge_gate(con, args.phase, user_ok=args.user_ok or not cfg.merge.pr_require_owner)
+    if cfg.merge.pr_require_owner:
+        owner.confirm_merge(
+            con,
+            repo,
+            args.phase,
+            r["id"],
+            interactive=_interactive_terminal(),
+            confirm=owner.ask_terminal,
+            system_user=_system_user(),
+            action="opening the PR",
+        )
+    log(f"pr open {args.phase}: pushing {f['branch']} -> {core.pr_base(con, f)}")
+    return pr.open_pr(
+        con,
+        repo,
+        cfg,
+        args.phase,
+        title=args.title or "",
+        body=args.body or "",
+        draft=True if args.draft else None,
+    )
 
 
 def _state(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
@@ -593,8 +745,98 @@ def _review_command(con: sqlite3.Connection, repo: Path, args: argparse.Namespac
     )  # fmt: skip
 
 
+def _reconcile_item(item: reconcile.Item) -> dict[str, Any]:
+    found = {"phase": item.phase, "branch": item.branch, "base": item.base, "status": item.status}
+    if item.proof is not None and item.recordable:
+        return {
+            **found, "merge_sha": item.proof.sha, "merged_at": item.proof.merged_at,
+            "proved_by": item.proof.method,
+            "detail": item.detail,
+        }  # fmt: skip
+    return {**found, "reason": item.reason, "detail": item.detail}
+
+
+def _reconcile(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost reconcile`: the phases already merged in git; `--apply` records them after the
+    owner's answer at a terminal (refused without one before anything is opened)."""
+    if not args.no_fetch:
+        fetched = subprocess.run(
+            ["git", "-C", str(repo), "fetch", "--quiet", "origin"],
+            capture_output=True, text=True, check=False,
+        )  # fmt: skip
+        if fetched.returncode != 0:
+            log(f"reconcile: fetch failed, reading the local refs: {fetched.stderr.strip()}")
+    items = reconcile.report(con, repo)
+    ready = [x for x in items if x.recordable]
+    refused = [x for x in items if not x.recordable]
+    report = {
+        "recordable": [_reconcile_item(x) for x in ready],
+        "refused": [_reconcile_item(x) for x in refused],
+        "counts": {"recordable": len(ready), "refused": len(refused)},
+    }
+    if not args.apply or not ready:
+        return report
+    _print(report)
+    question = f"Record {len(ready)} phase(s) as merged: {', '.join(x.phase for x in ready)}"
+    if ahead := [x.phase for x in ready if x.ahead]:
+        question += f" (commits of {', '.join(ahead)} not in the base are left out)"
+    named = [x.phase for x in ready if x.proof is not None and x.proof.method == "subject"]
+    if named:
+        question += f" (only a merge message says so for {', '.join(named)})"
+    if not owner.ask_terminal(question + "? [y/N]: "):
+        raise core.BifrostError("not confirmed; nothing was stored")
+    done = reconcile.apply(con, repo, ready)
+    return {
+        "recorded": done.recorded,
+        "skipped": [{"phase": phase, "reason": why} for phase, why in done.skipped],
+    }
+
+
+def _run_factory(con: sqlite3.Connection, repo: Path, args: argparse.Namespace) -> Any:
+    """`bifrost run`: the configured clients over the queue. A client failure is an error."""
+    if args.reset:
+        return {"phase": args.reset, "reset": factory_run.reset(con, args.reset)}
+    found = factory_config.load(repo)
+    if found is None:
+        raise core.BifrostError(
+            f'the runner is off: declare [factory."{repo}"] in {user_config_path()} '
+            "(docs/factory-runner.md)",
+            code="FACTORY_OFF",
+        )
+    cfg = config_module.load(repo)
+    if args.dry_run:
+        return factory_run.dry_run(con, repo, found, config=cfg)
+    try:
+        report = factory_run.run(con, repo, found, config=cfg)
+    except KeyboardInterrupt as e:
+        raise core.BifrostError("run interrupted", code="RUN_INTERRUPTED") from e
+    if report.stopped.startswith("client failure"):
+        _print(dataclasses.asdict(report))
+        raise core.BifrostError(report.stopped, code="RUN_CLIENT_FAILURE")
+    return dataclasses.asdict(report)
+
+
+def _owner_only(args: argparse.Namespace) -> str:
+    """The code a command is refused with when there is no terminal; "" for one anybody may run.
+    The commands that ask a question check for themselves."""
+    match args.command:
+        case "mark-merged":
+            return "MERGE_NEEDS_OWNER"
+        case "pr" if args.pr_action == "mark-merged":
+            return "MERGE_NEEDS_OWNER"
+        case "reconcile" if args.apply:
+            return "RECONCILE_NEEDS_OWNER"
+        # it starts clients unattended: the owner alone decides when, `--dry-run` shows what
+        case "run" if not args.dry_run:
+            return "RUN_NEEDS_OWNER"
+        case _:
+            return ""
+
+
 def _execute(args: argparse.Namespace) -> Any:
     repo = _repo(args)
+    if (code := _owner_only(args)) and not _interactive_terminal():
+        raise core.BifrostError(owner.terminal_refusal(code), code=code)
     con = core.open_db(args.db or os.environ.get("BIFROST_DB") or core.state_path(repo))
     try:
         match args.command:
@@ -611,9 +853,20 @@ def _execute(args: argparse.Namespace) -> Any:
                     con, repo, args
                 )
             case (
-                "grant-round" | "abandon" | "reassign" | "stats" | "merge" | "state" | "gc"
-                | "requests" | "plan-review"
-            ):  # fmt: skip
+                "grant-round"
+                | "abandon"
+                | "reconcile"
+                | "mark-merged"
+                | "reassign"
+                | "stats"
+                | "merge"
+                | "pr"
+                | "state"
+                | "run"
+                | "gc"
+                | "requests"
+                | "plan-review"
+            ):
                 return _extras(con, repo, args)
             case "seed" | "export":
                 return _data_command(con, repo, args)
@@ -690,7 +943,7 @@ def _manage(args: argparse.Namespace) -> int:
 
 
 def _sync_destination(
-    repo: Path, cfg: config_module.Config
+    repo: Path, cfg: Config
 ) -> tuple[config_module.SyncCfg, sync.Destination]:
     if cfg.sync is None:
         raise core.BifrostError(
@@ -863,6 +1116,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("guard", help="pre-commit: refuses a staged file outside the phase's `touches`")
     sub.add_parser("install-hook", help="writes .git/hooks/pre-commit calling `bifrost guard`")
+    reconcile_cmd = sub.add_parser(
+        "reconcile", help="phases already merged in git: reports them; --apply records them"
+    )
+    reconcile_cmd.add_argument(
+        "--apply", action="store_true", help="records them, after your answer at a terminal"
+    )
+    reconcile_cmd.add_argument(
+        "--no-fetch", action="store_true", help="reads the local refs as they are"
+    )
+    run_cmd = sub.add_parser(
+        "run", help="starts the configured clients over the queue (docs/factory-runner.md)"
+    )
+    only = run_cmd.add_mutually_exclusive_group()
+    only.add_argument("--dry-run", action="store_true", help="shows what would start")
+    only.add_argument("--reset", metavar="PHASE", help="forgets the failed attempts of a phase")
     sub.add_parser("status", help="phases and derived status")
     sub.add_parser("pending", help="reviews waiting for a reviewer")
     sub.add_parser("agents", help="agents connected right now")
@@ -918,12 +1186,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     abandon_cmd.add_argument("phase")
     abandon_cmd.add_argument("--reason", required=True, help="why the phase leaves the plan")
+    mark_cmd = sub.add_parser(
+        "mark-merged",
+        help="records a phase whose work reached the base outside the flow (MERGED)",
+    )
+    mark_cmd.add_argument("phase")
+    mark_cmd.add_argument("--sha", required=True, help="commit on the phase's base branch")
+    mark_cmd.add_argument(
+        "--no-fetch", action="store_true", help="verify against the local refs, without fetching"
+    )
     reassign_cmd = sub.add_parser(
         "reassign", help="hands a phase's claim to another agent (keeps branch, worktree, commits)"
     )
     reassign_cmd.add_argument("phase")
     reassign_cmd.add_argument("agent", help="agent that takes the phase (e.g. claude-5)")
-    sub.add_parser("stats", help="numbers per agent: phases, returns, findings by severity")
+    sub.add_parser("stats", help="numbers per agent and per plan: returns, findings, flow times")
     merge_cmd = sub.add_parser(
         "merge",
         help="merges the APPROVED phase (native; `integration_script`/--script = legacy script)",
@@ -931,7 +1208,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_cmd.add_argument("phase", nargs="?")
     merge_cmd.add_argument(
         "--queue", action="store_true",
-        help="every APPROVED phase, in queue order, after one confirmation; stops at a failure",
+        help="every APPROVED phase, parents first, after one confirmation; stops at a failure",
     )  # fmt: skip
     merge_cmd.add_argument(
         "--batch", action="store_true",
@@ -967,6 +1244,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     plan_review_cmd.add_argument("id", nargs="?", type=int)
     plan_review_cmd.add_argument("--notes", help="what the plan must change (required to return)")
+    pr_cmd = sub.add_parser(
+        "pr",
+        help="pull-request workflow for APPROVED phases (open, sync, mark-merged)",
+    )
+    pr_sub = pr_cmd.add_subparsers(dest="pr_action", required=True)
+    pr_open = pr_sub.add_parser("open", help="pushes the APPROVED branch and opens a PR via gh")
+    pr_open.add_argument("phase")
+    pr_open.add_argument("--title", help="custom PR title")
+    pr_open.add_argument("--body", help="custom PR body")
+    pr_open.add_argument("--draft", action="store_true", help="open PR as draft")
+    pr_open.add_argument(
+        "--user-ok", action="store_true", help="owner's go-ahead for a critical phase"
+    )
+    pr_sub.add_parser("sync", help="checks open PRs via gh and marks merged ones as MERGED")
+    pr_mark = pr_sub.add_parser(
+        "mark-merged",
+        help="manually marks a PR_OPEN/APPROVED phase as MERGED (supports squash/rebase merges)",
+    )
+    pr_mark.add_argument("phase")
+    pr_mark.add_argument("--sha", help="merge commit SHA (defaults to the PR's approved head SHA)")
     state_cmd = sub.add_parser(
         "state", help="mirror of the state in .bifrost/state.jsonl (to resume on another PC)"
     )
@@ -1124,6 +1421,8 @@ def _tui(args: argparse.Namespace) -> int:
     poll_interval = tui_themes.read_poll_interval(config)
     if args.project is not None and not _known_project(args.project):
         raise core.BifrostError(f"unknown project: {args.project}", code="PROJECT_UNKNOWN")
+    # the merge runs in a thread: its checks are stopped and its clean-up gets time to end
+    signals.stop_commands_first(merge.wait_idle)
     _launch_tui(appearance=appearance, project=args.project, poll_interval=poll_interval)
     return 0
 

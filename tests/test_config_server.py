@@ -7,7 +7,7 @@ import pytest
 
 from bifrost import cli, core
 from tests.conftest import commit_file, phase
-from tests.test_server import data, run_session
+from tests.test_server import _session, data, run_session
 from tests.test_server import phase as phase_dict
 
 
@@ -45,8 +45,14 @@ def test_mcp_start_phase_respects_repo_agent_limit(repo, tmp_path):
 
         return runbook
 
-    assert run_session(repo, db, "g1", asyncio_run(start, "a")).is_error is False
-    blocked = run_session(repo, db, "g2", asyncio_run(start, "b"))
+    env = {"BIFROST_REPO": str(repo), "BIFROST_DB": str(db), "BIFROST_AGENT": "g2"}
+
+    async def while_g1_is_up(s):
+        first = await asyncio_run(start, "a")(s)
+        return first, await _session(env, asyncio_run(start, "b"))
+
+    first, blocked = run_session(repo, db, "g1", while_g1_is_up)
+    assert first.is_error is False
     assert blocked.is_error is True and "limit of 1 agents" in blocked.content[0].text
 
 

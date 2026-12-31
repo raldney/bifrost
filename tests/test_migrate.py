@@ -3,8 +3,16 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from bifrost import cli, connect, core, guard, migrate
 from tests.conftest import commit_file, git, phase
+
+
+@pytest.fixture(autouse=True)
+def _own_codex_home(monkeypatch):
+    """conftest moves HOME; a `CODEX_HOME` from the shell would still point at the real one."""
+    monkeypatch.delenv("CODEX_HOME", raising=False)
 
 
 class Falso:
@@ -205,8 +213,9 @@ def test_opencode_swaps_key_and_keeps_rest(repo):
     p = _steps(repo, lookup=lambda c: "/bin/opencode" if c == "opencode" else None)
     assert p["opencode: registration"].action == "migrated"
     parsed = json.loads(file.read_text())
-    assert set(parsed["mcp"]) == {"bifrost", "outro"} and parsed["theme"] == "x"
-    assert parsed["mcp"]["bifrost"]["environment"]["BIFROST_AGENT"] == "oc-9"
+    assert set(parsed["mcp"]) == {"servers", "outro"} and parsed["theme"] == "x"
+    assert set(parsed["mcp"]["servers"]) == {"bifrost"}
+    assert parsed["mcp"]["servers"]["bifrost"]["environment"]["BIFROST_AGENT"] == "oc-9"
 
 
 def test_mentions_leftovers_without_rewriting(repo, monkeypatch):

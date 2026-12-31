@@ -27,10 +27,10 @@ import time
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from bifrost import core, frontmatter
-from bifrost.config import Config
+from bifrost.config import Config, command_list
 from bifrost.log import log
 
 MARKER_START = "<!-- bifrost:queue:start -->"
@@ -52,6 +52,7 @@ _SEAL = {
     "IN_PROGRESS": "🔄 in progress",
     "IN_REVIEW": "👀 in review",
     "APPROVED": "☑️ approved (awaiting merge)",
+    "PR_OPEN": "🔀 PR open",
     "CHANGES_REQUESTED": "🔁 being fixed",
     "BLOCKED": "⛔ blocked",
     "ABANDONED": "♻️ abandoned",
@@ -93,17 +94,19 @@ def _front_matter_message(error: str) -> str:
     return "front matter without the closing '+++' line"
 
 
+def _checks(name: str, meta: dict[str, Any]) -> tuple[str, ...]:
+    """A string here would become one command per letter, so only a list of commands passes."""
+    try:
+        return command_list("checks", meta.get("checks", []))
+    except ValueError as e:
+        raise core.BifrostError(f"{name}: {e}", code="INVALID_CHECKS") from e
+
+
 def _check_types(name: str, meta: dict[str, Any]) -> None:
     """`checks`, `plan_review` and `stack_on` in the type the queue stores. Built without this,
     `checks = "true"` became four commands (one per letter) and `plan_review = "false"` asked
     for a plan."""
-    checks = meta.get("checks", [])
-    if not isinstance(checks, list) or not all(
-        isinstance(c, str) for c in cast("list[Any]", checks)
-    ):
-        raise core.BifrostError(
-            f'{name}: checks must be a list of commands, e.g. ["uv run pytest"]'
-        )
+    _checks(name, meta)
     if not isinstance(meta.get("plan_review", False), bool):
         raise core.BifrostError(f"{name}: plan_review must be true or false")
     if not isinstance(meta.get("stack_on", ""), str):
@@ -138,7 +141,7 @@ def read_unit(file: Path) -> Unit | None:
         priority=int(meta.get("priority", 2)), depends_on=tuple(meta.get("depends_on", ())),
         touches=tuple(meta.get("touches", ())), branch=meta.get("branch"),
         critical=bool(meta.get("critical", False)), plan=meta.get("plan_file"),
-        absorbs=tuple(meta.get("absorbs", ())), checks=tuple(meta.get("checks", ())),
+        absorbs=tuple(meta.get("absorbs", ())), checks=_checks(file.name, meta),
         stack_on=meta.get("stack_on"), plan_review=bool(meta.get("plan_review", False)),
         review=str(meta.get("review", "agent")),
     )  # fmt: skip
@@ -251,8 +254,11 @@ def synchronize(
             r["base_branch"],
             sorted(json.loads(r["touches"])),
             r["priority"],
+            json.loads(r["checks"]),
         )
-        for r in con.execute("SELECT id, title, lane, base_branch, touches, priority FROM phases")
+        for r in con.execute(
+            "SELECT id, title, lane, base_branch, touches, priority, checks FROM phases"
+        )
     }
     deps_before = {
         r["to_id"]: sorted(x["from_id"] for x in con.execute(
@@ -267,7 +273,10 @@ def synchronize(
         if existing is None:
             new_ids.append(d["id"])
             continue
-        current = (d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"])
+        current = (
+            d["title"], d["lane"], d["base_branch"], sorted(d["touches"]), d["priority"],
+            d["checks"],
+        )  # fmt: skip
         if existing != current or deps_before.get(d["id"], []) != sorted(d["blocked_by"]):
             updated.append(d["id"])
     log(

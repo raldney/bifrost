@@ -69,6 +69,12 @@ def require_owner(
         raise core.BifrostError("not confirmed; nothing was stored")
 
 
+def is_critical(phase_row: sqlite3.Row, review_row: sqlite3.Row) -> bool:
+    """A phase is critical by its own flag, or because its approved review is (a critical path)."""
+    level = core._criticality(review_row["criticality"])  # pyright: ignore[reportPrivateUsage]
+    return bool(phase_row["critical"]) or level == "critical"
+
+
 def merge_gate(
     con: sqlite3.Connection, phase_id: str, *, user_ok: bool
 ) -> tuple[sqlite3.Row, sqlite3.Row]:
@@ -84,8 +90,7 @@ def merge_gate(
         "SELECT * FROM reviews WHERE phase_id=? AND verdict='approved' ORDER BY id DESC LIMIT 1",
         (phase_id,),
     ).fetchone()
-    critical = f["critical"] or core._criticality(r["criticality"]) == "critical"  # pyright: ignore[reportPrivateUsage]
-    if critical and not user_ok:
+    if is_critical(f, r) and not user_ok:
         raise core.BifrostError(
             "critical phase: the merge requires --user-ok (the owner's go-ahead)"
         )
@@ -101,6 +106,7 @@ def confirm_merge(
     interactive: bool,
     confirm: Confirm,
     system_user: str,
+    action: str = "the merge",
 ) -> None:
     """The native merge's pre-flight and the owner's answer, in the CLI's order: the approved
     head is checked in git before asking; the answer is recorded as `merge_confirmed` only after
@@ -108,7 +114,7 @@ def confirm_merge(
     merge.prepare(con, repo, phase_id)  # head == approved review, before asking the owner
     require_owner(
         con, review_id, interactive=interactive, confirm=confirm,
-        action="the merge", code="MERGE_NEEDS_OWNER",
+        action=action, code="MERGE_NEEDS_OWNER",
     )  # fmt: skip
     record_confirmed(con, phase_id, review_id, system_user=system_user, tty=interactive)
 

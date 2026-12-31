@@ -543,3 +543,18 @@ def test_default_state_root_follows_xdg_state_home(
     projects = overview.discover(registry=tmp_path / "no-registry.toml")
 
     assert [p.id for p in projects] == ["alpha-0f0f0f0f"]
+
+
+def test_discover_keeps_legacy_projects_when_xdg_state_home_is_set(monkeypatch, tmp_path):
+    monkeypatch.setattr(overview.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setattr(overview.core.Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg"))
+    legacy_db = _db(tmp_path / "home" / ".local" / "state" / "bifrost", "old-11111111")
+    xdg_db = _db(tmp_path / "xdg" / "bifrost", "new-22222222")
+
+    projects = overview.discover(registry=tmp_path / "no-registry.toml")
+
+    assert [(p.id, p.db) for p in projects] == [
+        ("new-22222222", xdg_db),
+        ("old-11111111", legacy_db),
+    ]

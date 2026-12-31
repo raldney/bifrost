@@ -199,3 +199,29 @@ def test_dash_all_projects_toggle_and_narrow_no_color(tmp_path: Path) -> None:
     assert proj_rows == 2
     assert after_enter == "queue"
     assert selected_name in ("alpha", "beta")
+
+
+def test_front_key_groups_audit_and_feature_fronts() -> None:
+    assert dash.front_key("aud-e12") == "aud-e"
+    assert dash.front_key("aud-p3") == "aud-p"
+    assert dash.front_key("split-4") == "split"
+    assert dash.front_key("pjc-8") == "pjc"
+
+
+def test_compute_fronts_excludes_dropped_and_sorts_by_left() -> None:
+    queue = (
+        overview.QueueItem("aud-e1", "e1", 1, None, "MERGED", None, "b1"),
+        overview.QueueItem("aud-e2", "e2", 2, None, "OPEN", None, "b2"),
+        overview.QueueItem("aud-p1", "p1", 1, None, "IN_PROGRESS", None, "b3"),
+        overview.QueueItem("aud-p2", "p2", 2, None, "BLOCKED", None, "b4"),
+        overview.QueueItem("ocr-1", "o1", 1, None, "DROPPED", None, "b5"),
+        overview.QueueItem("split-1", "s1", 1, None, "MERGED", None, "b6"),
+    )
+    fronts = dash.compute_fronts(queue)
+    assert [(f.front, f.left, f.merged, f.alive) for f in fronts] == [
+        ("aud-p", 2, 0, 2),
+        ("aud-e", 1, 1, 2),
+        ("split", 0, 1, 1),
+    ]
+    assert fronts[0].in_progress == 1
+    assert fronts[0].blocked == 1

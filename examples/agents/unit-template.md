@@ -8,6 +8,8 @@ priority = 1
 depends_on = []
 touches = ["src/module/**", "tests/test_module.py"]
 # critical = false
+# checks = ["pytest tests/test_module.py -q"]   # run by request_review for this phase
+# stack_on = "app-1.0"                          # start from that phase once it is APPROVED
 +++
 
 # Unit app-1.1 — <Title>

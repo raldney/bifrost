@@ -50,7 +50,9 @@ _QUEUE_PHASE_COLUMNS = frozenset(
      "dropped_at", "lease_until"}
 )  # fmt: skip
 _REVIEW_COLUMNS = frozenset({"id", "phase_id", "verdict"})
-_PENDING_PHASE_COLUMNS = frozenset({"id", "title", "branch", "base_branch"})
+_PENDING_PHASE_COLUMNS = frozenset(
+    {"id", "title", "branch", "base_branch", "merged_sha", "dropped_at"}
+)
 _PENDING_REVIEW_COLUMNS = frozenset(
     {"id", "phase_id", "verdict", "status", "claim_until", "implemented_by", "head_sha",
      "summary", "tests", "changed_files", "stat", "criticality"}
@@ -63,6 +65,8 @@ _VERDICT_COLUMNS = frozenset({"id", "phase_id", "verdict", "implemented_by", "fi
 _DETAIL_REVIEW_COLUMNS = frozenset(
     {"id", "verdict", "implemented_by", "summary", "findings", "phase_id"}
 )
+# What `core.status` reads that a database written by an older version may lack.
+_STATUS_COLUMNS = {"phases": {"pr_url"}, "events": {"kind", "ref", "ts"}}
 
 
 @dataclass(frozen=True)
@@ -83,6 +87,8 @@ class QueueItem:
     status: str
     agent: str | None
     branch: str
+    pr_url: str | None = None
+    stacked_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -165,7 +171,7 @@ class LastReview:
     implemented_by: str
     summary: str
     findings: tuple[Finding, ...]
-    evidence: tuple[str, ...] = ()  # what bifrost saw: one line per check run or removed test
+    evidence: tuple[str, ...] = ()  # what the gate saw: one line per check run or test removed
 
 
 @dataclass(frozen=True)
@@ -184,6 +190,8 @@ class PhaseDetail:
     instructions: str
     last_review: LastReview | None
     plan_path: str | None = None  # where the unit came from (`plan sync`), as written
+    pr_url: str | None = None
+    stacked_on: str | None = None
     # what `bifrost status` adds for this phase, one line each: stalled, waiting for an answer,
     # the plan's state, the phase it stacks on, a person as the reviewer
     notes: tuple[str, ...] = ()
@@ -202,6 +210,10 @@ def _default_state_root() -> Path:
     return core.state_root()
 
 
+def _legacy_state_root() -> Path:
+    return Path.home() / ".local" / "state" / "bifrost"
+
+
 def _default_registry() -> Path:
     return Path.home() / ".config" / "bifrost" / "projects.toml"
 
@@ -212,17 +224,27 @@ def _default_registry() -> Path:
 def discover(state_root: Path | None = None, registry: Path | None = None) -> list[Project]:
     """Every project: each folder with a `state.db`, plus each registry entry (with or without a
     database). Sorted by id."""
-    root = _default_state_root() if state_root is None else state_root
+    if state_root is None:
+        root = _default_state_root()
+        legacy = _legacy_state_root()
+        roots = (root,) if root == legacy else (root, legacy)
+    else:
+        roots = (state_root,)
     entries = _read_registry(_default_registry() if registry is None else registry)
     ids = set(entries)
-    if root.is_dir():
-        ids |= {d.name for d in root.iterdir() if (d / "state.db").is_file()}
-    return [_project(root, pid, entries.get(pid)) for pid in sorted(ids)]
+    for base in roots:
+        if base.is_dir():
+            ids |= {d.name for d in base.iterdir() if (d / "state.db").is_file()}
+    return [_project(roots, pid, entries.get(pid)) for pid in sorted(ids)]
 
 
-def _project(root: Path, pid: str, registered: Path | None) -> Project:
-    db = root / pid / "state.db"
-    has_db = db.is_file()
+def _project(roots: tuple[Path, ...], pid: str, registered: Path | None) -> Project:
+    db = next(
+        (base / pid / "state.db" for base in roots if (base / pid / "state.db").is_file()), None
+    )
+    has_db = db is not None
+    if db is None:
+        db = roots[0] / pid / "state.db"
     repo = _existing(registered)
     if repo is None and has_db:
         repo = _recover_repo(db)
@@ -345,12 +367,17 @@ def queue(project: Project, now: float | None = None) -> list[QueueItem]:
             return []
         rows = con.execute("SELECT * FROM phases ORDER BY priority, id").fetchall()
         cfg = _config(project)
+        cols = _columns(con, "phases")
+        has_pr = "pr_url" in cols
+        has_stack = "stacked_on" in cols
         return [
             QueueItem(
                 id=row["id"], title=row["title"], priority=row["priority"], lane=row["lane"],
                 status=core.phase_status(con, row["id"], now, config=cfg),
                 agent=row["claimed_by"],
                 branch=row["branch"],
+                pr_url=row["pr_url"] if has_pr else None,
+                stacked_on=row["stacked_on"] if has_stack else None,
             )
             for row in rows
         ]  # fmt: skip
@@ -633,6 +660,7 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         card = core.phase_card(con, phase_id, now, config=_config(project))
         last = _last_review(con, phase_id)
         plan_path = _plan_path(con, phase_id)
+        pr_url, stacked_on = _pr_meta(con, phase_id)
         notes = _status_notes(con, project, phase_id, now)
     finally:
         con.close()
@@ -641,14 +669,16 @@ def phase_detail(project: Project, phase_id: str, now: float | None = None) -> P
         branch=card["branch"], base_branch=card["base_branch"],
         touches=tuple(card["touches"]), blocked_by=tuple(card["blocked_by"]),
         agent=card["agent"], priority=card["priority"], critical=card["critical"],
-        instructions=card["instructions"], last_review=last, plan_path=plan_path, notes=notes,
+        instructions=card["instructions"], last_review=last, plan_path=plan_path,
+        pr_url=pr_url, stacked_on=stacked_on, notes=notes,
     )  # fmt: skip
 
 
 _STATUS_TABLES = {
-    "phases": {"stack_on", "plan_review", "review_mode"},
+    "phases": {"stacked_on", "plan_review", "review_mode"},
     "requests": {"kind", "status", "payload"},
     "plans": {"status"},
+    "events": {"kind", "ref", "ts"},
 }
 
 
@@ -693,6 +723,23 @@ def _plan_path(con: sqlite3.Connection, phase_id: str) -> str | None:
     return None if row is None or row[0] is None else str(row[0])
 
 
+def _pr_meta(con: sqlite3.Connection, phase_id: str) -> tuple[str | None, str | None]:
+    cols = _columns(con, "phases")
+    if "pr_url" not in cols and "stacked_on" not in cols:
+        return None, None
+    pr_col = "pr_url" if "pr_url" in cols else "NULL"
+    stack_col = "stacked_on" if "stacked_on" in cols else "NULL"
+    row = con.execute(
+        f"SELECT {pr_col}, {stack_col} FROM phases WHERE id = ?", (phase_id,)
+    ).fetchone()
+    if row is None:
+        return None, None
+    return (
+        None if row[0] is None else str(row[0]),
+        None if row[1] is None else str(row[1]),
+    )
+
+
 def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
     if not _has(con, "reviews", _DETAIL_REVIEW_COLUMNS):
         return None
@@ -712,19 +759,22 @@ def _last_review(con: sqlite3.Connection, phase_id: str) -> LastReview | None:
 
 
 def _evidence(raw: str | None) -> tuple[str, ...]:
-    """The review's evidence as lines: each check bifrost ran, then each test file removed."""
-    decoded: object = json.loads(raw or "{}")
+    """The review's evidence as lines: each check the gate ran, then each test file the branch
+    removed. Evidence that cannot be read gives no line: it must not hide the rest of the phase."""
+    try:
+        decoded: object = json.loads(raw or "{}")
+    except ValueError:
+        return ()
     if not _is_table(decoded):
         return ()
-    lines: list[str] = []
-    checks = decoded.get("checks")
-    for check in checks if _is_list(checks) else []:
-        if _is_table(check):
-            mark = "ok" if check.get("exit_code") == 0 else f"exit {check.get('exit_code')}"
-            lines.append(f"check {mark} ({check.get('seconds')}s): {check.get('command')}")
-    removed = decoded.get("removed_tests")
-    lines += [f"removed test: {a}" for a in (removed if _is_list(removed) else [])]
-    return tuple(lines)
+    checks, removed = decoded.get("checks"), decoded.get("removed_tests")
+    lines = [
+        f"check exit {check.get('exit_code')} ({check.get('seconds')}s): {check.get('command')}"
+        for check in (checks if _is_list(checks) else [])
+        if _is_table(check)
+    ]
+    lines += [f"removed test: {path}" for path in (removed if _is_list(removed) else [])]
+    return tuple(" ".join(line.split()) for line in lines)
 
 
 def _findings(raw: str | None) -> tuple[Finding, ...]:

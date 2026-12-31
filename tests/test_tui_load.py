@@ -20,6 +20,7 @@ KNOWN_KINDS = {
     "review_requested": {"queue", "reviews", "events"},
     "review_claimed": {"queue", "reviews", "events"},
     "review_decided": {"queue", "reviews", "events"},
+    "phase_merged": {"queue", "reviews", "events"},
     "agent_connected": {"agents", "queue", "events"},
     "agent_disconnected": {"agents", "queue", "events"},
     "agent_lost": {"agents", "queue", "events"},

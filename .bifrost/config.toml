@@ -4,6 +4,9 @@ critical_paths = [
   "bifrost/server.py",
   "bifrost/core.py",
   "bifrost/guard.py",
+  "bifrost/merge.py",
+  "bifrost/owner.py",
+  "bifrost/factory_run.py",
 ]
 
 protected_branches = ["main", "master"]
@@ -22,12 +25,12 @@ extensions = [".py"]
 timeout_s = 300
 
 [merge]
-checks = ["uv run --with pytest-xdist python -m pytest -n auto -q", "uv run --all-extras python -m pyright", "uv run ruff check bifrost tests"]
+checks = ["uv run --all-extras --with pytest-xdist python -m pytest -n auto -q", "uv run --all-extras python -m pyright", "uv run --all-extras ruff check bifrost tests"]
 cwd = "."
 
 [docs]
 plans_glob = ["docs/plans/*.md"]
-units_glob = ["docs/plans/brain/ut-*.md", "docs/plans/unidades/ut-*.md"]
+units_glob = ["docs/plans/brain/ut-*.md", "docs/plans/factory/ut-*.md", "docs/plans/unidades/ut-*.md"]
 specs_glob = ["docs/specs/*/SPEC-*.md"]
 decisions_glob = ["docs/decisions/*.md"]
 runbooks_glob = ["docs/runbooks/*.md"]

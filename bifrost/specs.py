@@ -189,6 +189,12 @@ def _references(by_id: dict[str, _Unit]) -> list[Problem]:
                         "error", u.file, name,
                         f"field {name} cites '{target}', which does not exist",
                     ))  # fmt: skip
+        parent = u.meta.get("stack_on")
+        if isinstance(parent, str) and parent not in by_id:
+            name = u.name("stack_on")
+            findings.append(_finding(
+                "error", u.file, name, f"field {name} cites '{parent}', which does not exist"
+            ))  # fmt: skip
         if u.id in _str_list(u.meta, "absorbs"):
             name = u.name("absorbs")
             findings.append(_finding(
@@ -248,6 +254,11 @@ def _scope(graph: dict[str, list[str]], start: str) -> set[str]:
     return seen
 
 
+def _stack_on(u: _Unit) -> list[str]:
+    parent = u.meta.get("stack_on")
+    return [parent] if isinstance(parent, str) else []
+
+
 def _matches(p: str, q: str) -> bool:
     return p == q or fnmatch.fnmatchcase(p, q) or fnmatch.fnmatchcase(q, p)
 
@@ -262,7 +273,7 @@ def _conflicts(by_id: dict[str, _Unit], merged: Collection[str] = ()) -> list[Pr
     }  # fmt: skip
     queue = {i: u for i, u in by_id.items() if i not in owner_of}
     graph = {
-        i: sorted({n for d in _str_list(u.meta, "depends_on")
+        i: sorted({n for d in [*_str_list(u.meta, "depends_on"), *_stack_on(u)]
                    if (n := owner_of.get(d, d)) in queue and n != i})
         for i, u in queue.items()
     }  # fmt: skip
